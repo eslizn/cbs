@@ -1,0 +1,173 @@
+package exec
+
+import (
+	"encoding/hex"
+	"strings"
+	"testing"
+
+	"github.com/eslizn/cbs/engine/format"
+)
+
+// jsonbHex encodes JSON text to a blob and returns hex (test helper).
+func jsonbHex(t *testing.T, text string) []byte {
+	t.Helper()
+	blob, err := jsonbFromText(text)
+	if err != nil {
+		t.Fatalf("jsonbFromText(%q): %v", text, err)
+	}
+	return blob
+}
+
+// TestJSONBSetEdits checks jsonb_set/replace/insert/remove byte-exactness
+// against values captured from the reference runner.
+func TestJSONBSetEdits(t *testing.T) {
+	cases := []struct {
+		name string
+		mode int
+		doc  string
+		path string
+		val  format.Value
+		want string
+	}{
+		{"set float", jsonbEditSet, "{}", "$.a", format.Value{Kind: format.ValueFloat, Float: 2.0}, "6c1a6135322e30"},
+		{"set text", jsonbEditSet, "{}", "$.a", format.Value{Kind: format.ValueText, Bytes: []byte("txt")}, "6c1a613a747874"},
+		{"set blob", jsonbEditSet, "{}", "$.a", format.Value{Kind: format.ValueBlob, Bytes: jsonbHex(t, `{"a":1}`)}, "7c1a614c17611331"},
+		{"set int", jsonbEditSet, "{}", "$.a", format.Value{Kind: format.ValueInt, Int: 42}, "5c1a61233432"},
+		{"set null", jsonbEditSet, "{}", "$.a", format.Value{Kind: format.ValueNull}, "3c1a6100"},
+		{"set deep", jsonbEditSet, `{"a":1}`, "$.b.c", format.Value{Kind: format.ValueInt, Int: 5}, "bc176113311a624c1a631335"},
+		{"set overwrite", jsonbEditSet, `{"a":1}`, "$.a", format.Value{Kind: format.ValueInt, Int: 5}, "4c17611335"},
+		{"replace missing", jsonbEditReplace, `{"a":1}`, "$.b", format.Value{Kind: format.ValueInt, Int: 5}, "4c17611331"},
+		{"insert exists", jsonbEditInsert, `{"a":1}`, "$.a", format.Value{Kind: format.ValueInt, Int: 5}, "4c17611331"},
+		{"insert new", jsonbEditInsert, `{"a":1}`, "$.b", format.Value{Kind: format.ValueInt, Int: 5}, "8c176113311a621335"},
+		{"insert arr exists", jsonbEditInsert, `[1,2]`, "$[1]", format.Value{Kind: format.ValueInt, Int: 9}, "4b13311332"},
+		{"insert arr beyond", jsonbEditInsert, `[1,2]`, "$[5]", format.Value{Kind: format.ValueInt, Int: 9}, "4b13311332"},
+		{"insert arr end", jsonbEditInsert, `[1,2]`, "$[2]", format.Value{Kind: format.ValueInt, Int: 9}, "6b133113321339"},
+		{"insert arr hash", jsonbEditInsert, `[1,2]`, "$[#]", format.Value{Kind: format.ValueInt, Int: 9}, "6b133113321339"},
+		{"remove key", jsonbEditRemove, `{"a":1,"b":2}`, "$.a", format.Value{}, "4c17621332"},
+		{"remove arr", jsonbEditRemove, `[1,2,3]`, "$[1]", format.Value{}, "4b13311333"},
+		{"remove beyond", jsonbEditRemove, `[1,2,3]`, "$[9]", format.Value{}, "6b133113321333"},
+		{"remove missing", jsonbEditRemove, `{"a":1}`, "$.x", format.Value{}, "4c17611331"},
+	}
+	for _, tc := range cases {
+		doc := jsonbHex(t, tc.doc)
+		var v []byte
+		var err error
+		if tc.mode == jsonbEditRemove {
+			v = nil
+		} else {
+			v, err = jsonbValueToNode(tc.val)
+			if err != nil {
+				t.Fatalf("%s: valueToNode: %v", tc.name, err)
+			}
+		}
+		var got []byte
+		if tc.mode == jsonbEditRemove {
+			paths := []string{tc.path}
+			got, _, err = jsonbRemoveEdits(doc, paths)
+		} else {
+			got, err = jsonbEdit(doc, tc.path, v, tc.mode)
+		}
+		if err != nil {
+			t.Errorf("%s: %v", tc.name, err)
+			continue
+		}
+		if h := hex.EncodeToString(got); h != tc.want {
+			t.Errorf("%s = %s, want %s", tc.name, h, tc.want)
+		}
+	}
+}
+
+// TestJSONBPatch checks the merge-patch port.
+func TestJSONBPatch(t *testing.T) {
+	cases := []struct {
+		name   string
+		target string
+		patch  string
+		want   string
+	}{
+		{"merge", `{"a":1,"b":2}`, `{"b":9,"c":3}`, "cc0c176113311762133917631333"},
+		{"null patch", `{"a":1}`, `null`, "00"},
+		{"delete key", `{"a":1}`, `{"a":null}`, "0c"},
+		{"scalar target", `1`, `{"a":1}`, "4c17611331"},
+		{"nested", `{"a":{"b":1}}`, `{"a":{"b":2,"c":3}}`, "bc17618c1762133217631333"},
+		{"array patch value", `{"a":1}`, `{"b":[1,2]}`, "bc1761133117624b13311332"},
+		{"no-op patch", `{"a":1}`, `{}`, "4c17611331"},
+	}
+	for _, tc := range cases {
+		target := jsonbHex(t, tc.target)
+		patch := jsonbHex(t, tc.patch)
+		got, err := jsonbMergePatch(target, 0, patch, 0, 0)
+		if err != nil {
+			t.Errorf("%s: %v", tc.name, err)
+			continue
+		}
+		if h := hex.EncodeToString(got); h != tc.want {
+			t.Errorf("%s = %s, want %s", tc.name, h, tc.want)
+		}
+	}
+}
+
+// TestJSONBExtractNodes checks path extraction.
+func TestJSONBExtractNodes(t *testing.T) {
+	blob := jsonbHex(t, `{"a":{"b":2},"c":[10,20]}`)
+	cases := []struct {
+		path string
+		want string // hex of the extracted node; "" for missing
+	}{
+		{"$", "cc1017614c1762133217636b233130233230"},
+		{"$.a", "4c17621332"},
+		{"$.a.b", "1332"},
+		{"$.c[1]", "233230"},
+		{"$.x", ""},
+		{"$.c[5]", ""},
+		{"$.c[#]", ""},
+		{"$[0]", ""},
+	}
+	for _, tc := range cases {
+		node, ok, err := jsonbExtractNodes(blob, tc.path)
+		if err != nil {
+			t.Errorf("%s: %v", tc.path, err)
+			continue
+		}
+		if !ok {
+			if tc.want != "" {
+				t.Errorf("%s: missing, want %s", tc.path, tc.want)
+			}
+			continue
+		}
+		if h := hex.EncodeToString(node); h != tc.want {
+			t.Errorf("%s = %s, want %s", tc.path, h, tc.want)
+		}
+	}
+}
+
+// TestJSONBEditEscapedKeys checks label comparison with escapes.
+func TestJSONBEditEscapedKeys(t *testing.T) {
+	doc := jsonbHex(t, `{"a\u0041":1}`) // key "aA" encoded as TEXTJ
+	got, err := jsonbEdit(doc, `$.a\u0041`, jsonbAppendNodeBytes(jsonbInt, 1, []byte("9")), jsonbEditSet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(hex.EncodeToString(got), "1339") {
+		t.Errorf("escaped-key set did not overwrite: %s", hex.EncodeToString(got))
+	}
+	// A raw key decodes on both sides of the comparison, so "aA"
+	// matches the escaped label (SQLite jsonLabelCompareEscaped).
+	got2, err := jsonbEdit(doc, `$.aA`, jsonbAppendNodeBytes(jsonbInt, 1, []byte("9")), jsonbEditSet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(hex.EncodeToString(got2), "1339") {
+		t.Errorf("raw key should match escaped label: %s", hex.EncodeToString(got2))
+	}
+	// A literal-backslash label ("a\\u0041" decoded) must NOT match "aA":
+	// the reference appends a fresh pair (verified against 3.53.4).
+	docLit := jsonbHex(t, `{"a\\u0041":1}`)
+	got3, err := jsonbEdit(docLit, `$.aA`, jsonbAppendNodeBytes(jsonbInt, 1, []byte("9")), jsonbEditSet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h := hex.EncodeToString(got3); h != "cc1088615c5c753030343113312a61411339" {
+		t.Errorf("literal-backslash label: %s", h)
+	}
+}

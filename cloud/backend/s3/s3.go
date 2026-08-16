@@ -1,0 +1,395 @@
+// Package s3 implements backend.Backend on top of AWS S3 (or any
+// S3-compatible service: MinIO, Cloudflare R2, Wasabi, ...).
+//
+//   - Auth: aws-sdk-go-v2 default chain (env / IMDS / shared config) by
+//     default; explicit static credentials supported via Config.
+//   - If-Match: PutIfMatch sets the IfMatch / IfNoneMatch SDK option;
+//     412 maps to backend.ErrPreconditionFailed.
+//   - Retries / timeouts: caller-side via ctx; SDK retry policy is the
+//     SDK default.
+//   - Multipart upload: not implemented. Blocks are ≤ 4 MiB so single Put
+//     is sufficient; manifests are small.
+//   - KeyPrefix: optional, all operations transparently prepend it so
+//     multi-tenant single-bucket layouts work without caller changes.
+package s3
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"iter"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	awsConfig "github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/credentials"
+	awsS3 "github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/smithy-go"
+
+	"github.com/eslizn/cbs/cloud/backend"
+)
+
+// Config carries the parameters needed to construct an S3 Backend.
+type Config struct {
+	Region          string // required, e.g. "us-east-1"
+	Bucket          string // required
+	Endpoint        string // optional: MinIO / R2 / custom
+	UsePathStyle    bool   // MinIO / many on-prem deployments
+	DisableSSL      bool   // local testing only
+	AWSAccessKeyID  string // optional: prefer chain provider when empty
+	AWSSecretKey    string
+	AWSSessionToken string
+	KeyPrefix       string        // multi-tenant prefix; "" == bucket root
+	HTTPTimeout     time.Duration // unused today; reserved for future hook
+}
+
+// Backend is the S3-backed implementation of backend.Backend.
+type Backend struct {
+	cfg    Config
+	client *awsS3.Client
+	prefix string // normalised KeyPrefix (always ends with "/" if non-empty)
+}
+
+// New constructs a Backend. Returns an error if the SDK config cannot be
+// loaded; does NOT make any network call (auth / capability probes are
+// the caller's responsibility).
+func New(ctx context.Context, cfg Config) (*Backend, error) {
+	if cfg.Region == "" {
+		return nil, errors.New("s3 backend: Region is required")
+	}
+	if cfg.Bucket == "" {
+		return nil, errors.New("s3 backend: Bucket is required")
+	}
+
+	loadOpts := []func(*awsConfig.LoadOptions) error{
+		awsConfig.WithRegion(cfg.Region),
+	}
+	if cfg.AWSAccessKeyID != "" {
+		loadOpts = append(loadOpts, awsConfig.WithCredentialsProvider(
+			credentials.NewStaticCredentialsProvider(
+				cfg.AWSAccessKeyID, cfg.AWSSecretKey, cfg.AWSSessionToken,
+			),
+		))
+	}
+
+	awsCfg, err := awsConfig.LoadDefaultConfig(ctx, loadOpts...)
+	if err != nil {
+		return nil, fmt.Errorf("s3 backend: load aws config: %w", err)
+	}
+
+	client := awsS3.NewFromConfig(awsCfg, func(o *awsS3.Options) {
+		if cfg.Endpoint != "" {
+			o.BaseEndpoint = aws.String(cfg.Endpoint)
+		}
+		o.UsePathStyle = cfg.UsePathStyle
+	})
+
+	prefix := cfg.KeyPrefix
+	if prefix != "" && !strings.HasSuffix(prefix, "/") {
+		prefix += "/"
+	}
+
+	return &Backend{
+		cfg:    cfg,
+		client: client,
+		prefix: prefix,
+	}, nil
+}
+
+// Compile-time: Backend satisfies backend.Backend.
+var _ backend.Backend = (*Backend)(nil)
+
+// keyOf prepends the configured prefix.
+func (b *Backend) keyOf(key string) string {
+	if b.prefix == "" {
+		return key
+	}
+	return b.prefix + key
+}
+
+// validateKey enforces the cross-backend key constraints. Mirrors the fs
+// backend so the contract test passes uniformly: no slashes, no leading
+// dot, no traversal, no empty.
+func validateKey(key string) error {
+	if key == "" {
+		return backend.ErrInvalidKey
+	}
+	if strings.ContainsAny(key, "/\\") {
+		return backend.ErrInvalidKey
+	}
+	if key == "." || key == ".." || strings.HasPrefix(key, ".") {
+		return backend.ErrInvalidKey
+	}
+	return nil
+}
+
+// Capabilities advertises CBS-relevant features. PutIfMatch / DeleteIfMatch
+// rely on backend support; users facing older MinIO / OSS variants must
+// run a probe (caller responsibility) and surface a fatal error.
+func (b *Backend) Capabilities() backend.Capabilities {
+	return backend.Capabilities{
+		ConditionalPut:    true,
+		ConditionalDelete: true,
+		BatchDelete:       false,
+	}
+}
+
+func (b *Backend) Get(ctx context.Context, key string) (*backend.Object, error) {
+	if err := validateKey(key); err != nil {
+		return nil, err
+	}
+	out, err := b.client.GetObject(ctx, &awsS3.GetObjectInput{
+		Bucket: aws.String(b.cfg.Bucket),
+		Key:    aws.String(b.keyOf(key)),
+	})
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	return &backend.Object{
+		ObjectInfo: backend.ObjectInfo{
+			Key:          key,
+			Size:         deref(out.ContentLength),
+			ETag:         backend.ETag(strings.Trim(deref(out.ETag), `"`)),
+			Date:         derefTime(out.LastModified),
+			LastModified: derefTime(out.LastModified),
+		},
+		Body: out.Body,
+	}, nil
+}
+
+func (b *Backend) GetIfNoneMatch(ctx context.Context, key string, ifNoneMatch backend.ETag) (*backend.Object, error) {
+	if err := validateKey(key); err != nil {
+		return nil, err
+	}
+	out, err := b.client.GetObject(ctx, &awsS3.GetObjectInput{
+		Bucket:      aws.String(b.cfg.Bucket),
+		Key:         aws.String(b.keyOf(key)),
+		IfNoneMatch: aws.String(quoteETag(string(ifNoneMatch))),
+	})
+	if err != nil {
+		// 304 maps to ErrNotModified.
+		var apiErr smithy.APIError
+		if errors.As(err, &apiErr) {
+			if apiErr.ErrorCode() == "NotModified" || isHTTPStatus(err, http.StatusNotModified) {
+				return nil, backend.ErrNotModified
+			}
+		}
+		return nil, mapErr(err)
+	}
+	return &backend.Object{
+		ObjectInfo: backend.ObjectInfo{
+			Key:          key,
+			Size:         deref(out.ContentLength),
+			ETag:         backend.ETag(strings.Trim(deref(out.ETag), `"`)),
+			Date:         derefTime(out.LastModified),
+			LastModified: derefTime(out.LastModified),
+		},
+		Body: out.Body,
+	}, nil
+}
+
+func (b *Backend) Put(ctx context.Context, key string, body io.Reader, opts backend.PutOptions) (backend.ETag, error) {
+	if err := validateKey(key); err != nil {
+		return "", err
+	}
+	data, err := io.ReadAll(body)
+	if err != nil {
+		return "", err
+	}
+	out, err := b.client.PutObject(ctx, &awsS3.PutObjectInput{
+		Bucket:      aws.String(b.cfg.Bucket),
+		Key:         aws.String(b.keyOf(key)),
+		Body:        bytes.NewReader(data),
+		ContentType: ptrIfNotEmpty(opts.ContentType),
+	})
+	if err != nil {
+		return "", mapErr(err)
+	}
+	return backend.ETag(strings.Trim(deref(out.ETag), `"`)), nil
+}
+
+func (b *Backend) PutIfMatch(ctx context.Context, key string, body io.Reader, opts backend.PutOptions, ifMatch backend.ETag) (backend.ETag, error) {
+	if err := validateKey(key); err != nil {
+		return "", err
+	}
+	data, err := io.ReadAll(body)
+	if err != nil {
+		return "", err
+	}
+	in := &awsS3.PutObjectInput{
+		Bucket:      aws.String(b.cfg.Bucket),
+		Key:         aws.String(b.keyOf(key)),
+		Body:        bytes.NewReader(data),
+		ContentType: ptrIfNotEmpty(opts.ContentType),
+	}
+	if ifMatch == backend.ETagAny {
+		// "only create if absent"
+		in.IfNoneMatch = aws.String("*")
+	} else {
+		in.IfMatch = aws.String(quoteETag(string(ifMatch)))
+	}
+	out, err := b.client.PutObject(ctx, in)
+	if err != nil {
+		return "", mapErr(err)
+	}
+	return backend.ETag(strings.Trim(deref(out.ETag), `"`)), nil
+}
+
+func (b *Backend) Delete(ctx context.Context, key string) error {
+	if err := validateKey(key); err != nil {
+		return err
+	}
+	_, err := b.client.DeleteObject(ctx, &awsS3.DeleteObjectInput{
+		Bucket: aws.String(b.cfg.Bucket),
+		Key:    aws.String(b.keyOf(key)),
+	})
+	if err != nil {
+		// S3 DeleteObject returns 204 even when missing; only real errors
+		// reach here. Map them through.
+		return mapErr(err)
+	}
+	return nil
+}
+
+func (b *Backend) DeleteIfMatch(ctx context.Context, key string, ifMatch backend.ETag) error {
+	if err := validateKey(key); err != nil {
+		return err
+	}
+	// MinIO (and possibly other S3-compatible servers) do not validate the
+	// DeleteObject IfMatch header server-side. Implement the precondition
+	// client-side via HeadObject so the contract holds across backends.
+	head, err := b.client.HeadObject(ctx, &awsS3.HeadObjectInput{
+		Bucket: aws.String(b.cfg.Bucket),
+		Key:    aws.String(b.keyOf(key)),
+	})
+	if err != nil {
+		if mappedErr := mapErr(err); errors.Is(mappedErr, backend.ErrNotFound) {
+			return backend.ErrPreconditionFailed
+		}
+		return mapErr(err)
+	}
+	currentETag := strings.Trim(deref(head.ETag), `"`)
+	if currentETag != string(ifMatch) {
+		return backend.ErrPreconditionFailed
+	}
+	_, err = b.client.DeleteObject(ctx, &awsS3.DeleteObjectInput{
+		Bucket: aws.String(b.cfg.Bucket),
+		Key:    aws.String(b.keyOf(key)),
+	})
+	return mapErr(err)
+}
+
+// List enumerates objects whose key (after the prefix is stripped) starts
+// with the supplied prefix. Each yield is one object's metadata.
+func (b *Backend) List(ctx context.Context, prefix string) iter.Seq2[backend.ObjectInfo, error] {
+	return func(yield func(backend.ObjectInfo, error) bool) {
+		var continuationToken *string
+		fullPrefix := b.keyOf(prefix)
+		for {
+			if err := ctx.Err(); err != nil {
+				yield(backend.ObjectInfo{}, err)
+				return
+			}
+			out, err := b.client.ListObjectsV2(ctx, &awsS3.ListObjectsV2Input{
+				Bucket:            aws.String(b.cfg.Bucket),
+				Prefix:            aws.String(fullPrefix),
+				ContinuationToken: continuationToken,
+			})
+			if err != nil {
+				yield(backend.ObjectInfo{}, mapErr(err))
+				return
+			}
+			for _, obj := range out.Contents {
+				key := deref(obj.Key)
+				if b.prefix != "" {
+					key = strings.TrimPrefix(key, b.prefix)
+				}
+				info := backend.ObjectInfo{
+					Key:          key,
+					Size:         deref(obj.Size),
+					ETag:         backend.ETag(strings.Trim(deref(obj.ETag), `"`)),
+					LastModified: derefTime(obj.LastModified),
+				}
+				if !yield(info, nil) {
+					return
+				}
+			}
+			if out.IsTruncated == nil || !*out.IsTruncated {
+				return
+			}
+			continuationToken = out.NextContinuationToken
+		}
+	}
+}
+
+// mapErr translates SDK errors into backend.Err* sentinels.
+func mapErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	var nsk *types.NoSuchKey
+	if errors.As(err, &nsk) {
+		return backend.ErrNotFound
+	}
+	if isHTTPStatus(err, http.StatusNotFound) {
+		return backend.ErrNotFound
+	}
+	if isHTTPStatus(err, http.StatusPreconditionFailed) {
+		return backend.ErrPreconditionFailed
+	}
+	if isHTTPStatus(err, http.StatusNotModified) {
+		return backend.ErrNotModified
+	}
+	return err
+}
+
+// isHTTPStatus inspects the SDK error chain for a transport-level HTTP
+// status. SDK wraps responses in *http.Response carriers for some errors.
+func isHTTPStatus(err error, want int) bool {
+	type httpStatusError interface{ HTTPStatusCode() int }
+	var hse httpStatusError
+	if errors.As(err, &hse) && hse.HTTPStatusCode() == want {
+		return true
+	}
+	return false
+}
+
+// quoteETag canonicalises an ETag for the S3 If-Match / If-None-Match
+// header. S3 expects the ETag wrapped in double quotes; our backend.ETag
+// stores the unquoted form for ergonomic comparisons.
+func quoteETag(e string) string {
+	if e == "" {
+		return e
+	}
+	if strings.HasPrefix(e, `"`) {
+		return e
+	}
+	return `"` + e + `"`
+}
+
+func ptrIfNotEmpty(s string) *string {
+	if s == "" {
+		return nil
+	}
+	return aws.String(s)
+}
+
+func deref[T any](p *T) T {
+	if p == nil {
+		var zero T
+		return zero
+	}
+	return *p
+}
+
+func derefTime(p *time.Time) time.Time {
+	if p == nil {
+		return time.Time{}
+	}
+	return *p
+}

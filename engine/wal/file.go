@@ -1,0 +1,508 @@
+package wal
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"sync"
+
+	"github.com/eslizn/cbs/vfs"
+)
+
+// File is a WAL log on top of a vfs.File. Supports recovery + Read;
+// write-side callers can call AppendFrame followed by Commit.
+//
+// The wal-index (pageNo -> latest frameIdx mapping) is kept in memory
+// only. Cross-process readers are supported for read-only access;
+// when a writer is active no other process should be reading.
+type File struct {
+	mu sync.Mutex
+
+	file     vfs.File
+	pageSize int
+
+	header Header
+	// mxFrame is the count of committed frames (0-based indexing:
+	// last frame index = mxFrame-1). 0 means no commits yet.
+	mxFrame uint32
+	// committedSize is the database size in pages recorded by the last
+	// commit marker (SQLite's wal-index nPage); 0 when no commit yet.
+	committedSize uint32
+	pageMap       map[uint32]uint32
+
+	// cksum is the running checksum after folding the last committed
+	// frame. The next AppendFrame chains from here.
+	cksum Checksum
+
+	// scannedFrames is the number of physically valid frames walked during
+	// recovery and live refreshes (may exceed mxFrame when the tail holds
+	// uncommitted frames). scanCksum is the checksum state after the last
+	// scanned frame. Together they let Read re-discover frames appended by
+	// other processes without rescanning from the start.
+	scannedFrames uint32
+	scanCksum     Checksum
+
+	// uncommitted append-buffer: pending[i] is the i-th appended frame
+	// since the last Commit; pendingChain[i] is the cksum state after
+	// folding that frame into the chain.
+	pendingFrames []pendingFrame
+	pendingChain  []Checksum
+
+	closed bool
+}
+
+// Sentinel errors for runtime use of File.
+var (
+	ErrPageSizeMismatch = errors.New("wal: page size in header differs from caller")
+	ErrFileClosed       = errors.New("wal: file closed")
+	ErrNoCommit         = errors.New("wal: read uncommitted frames disallowed")
+	ErrMissingCommit    = errors.New("wal: final frame has no commit marker")
+)
+
+// Open opens (or creates+initialises) a WAL file. pageSize must match the
+// main database page size; callers obtain it from format.DBHeader.
+//
+// Recovery is performed inline:
+//
+//   - If the file is empty, a fresh header with random salt is written.
+//   - Otherwise the header is decoded; if version / magic / cksum reject,
+//     the file is treated as empty (caller should consider it corrupt and
+//     overwrite via fresh init).
+//   - Frames are walked in order; the last frame whose salt and cksum
+//     validate AND whose CommitSize != 0 is the high-water mark mxFrame.
+//     Any later frames are unreachable and will be overwritten on the next
+//     AppendFrame.
+func Open(ctx context.Context, file vfs.File, pageSize int) (*File, error) {
+	if pageSize <= 0 {
+		return nil, fmt.Errorf("wal: invalid pageSize %d", pageSize)
+	}
+	w := &File{
+		file:     file,
+		pageSize: pageSize,
+		pageMap:  make(map[uint32]uint32),
+	}
+	if err := w.recover(ctx); err != nil {
+		return nil, err
+	}
+	return w, nil
+}
+
+// PageSize returns the WAL's page size.
+func (w *File) PageSize() int { return w.pageSize }
+
+// MxFrame returns the count of committed frames. 0 means no committed
+// transaction yet (fresh log). Frame indices are 0-based; the last
+// committed frame is at index MxFrame()-1.
+func (w *File) MxFrame() uint32 {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	_ = w.refreshLocked(context.Background())
+	return w.mxFrame
+}
+
+// Header returns a copy of the current WAL header.
+func (w *File) Header() Header {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.header
+}
+
+// recover reads the file from start to end, building pageMap up to the
+// last commit frame.
+func (w *File) recover(ctx context.Context) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	size, err := w.file.FileSize(ctx)
+	if err != nil {
+		return err
+	}
+	if size == 0 {
+		return w.initFreshLocked(ctx)
+	}
+	if size < int64(HeaderSize) {
+		return ErrShortBuffer
+	}
+
+	hdrBuf := make([]byte, HeaderSize)
+	if _, err := w.file.ReadAt(ctx, hdrBuf, 0); err != nil {
+		return err
+	}
+	h, err := DecodeHeader(hdrBuf)
+	if err != nil {
+		// Corrupt header -> reinitialise as fresh.
+		return w.initFreshLocked(ctx)
+	}
+	if uint32(w.pageSize) != h.PageSize {
+		return ErrPageSizeMismatch
+	}
+	w.header = *h
+	w.cksum = Checksum{S1: h.HeaderCksum1, S2: h.HeaderCksum2}
+	w.pageMap = make(map[uint32]uint32)
+	w.mxFrame = 0
+	w.scannedFrames = 0
+	w.scanCksum = w.cksum
+	return w.scanFramesLocked(ctx, h)
+}
+
+// scanFramesLocked walks frames from the current scan position, validating
+// salt and rolling checksum, and promotes committed frames into pageMap.
+// Frames after the last commit boundary are ignored (a concurrent writer
+// may still be appending them). Caller holds w.mu.
+func (w *File) scanFramesLocked(ctx context.Context, h *Header) error {
+	frameSize := int64(FrameSize(w.pageSize))
+	size, err := w.file.FileSize(ctx)
+	if err != nil {
+		return err
+	}
+	maxFrames := uint32(0)
+	if size >= int64(HeaderSize) {
+		maxFrames = uint32((size - int64(HeaderSize)) / frameSize)
+	}
+	if w.scannedFrames >= maxFrames {
+		return nil
+	}
+	order := byteOrderForMagic(h.Magic)
+	frameBuf := make([]byte, frameSize)
+	pendingMap := make(map[uint32]uint32)
+	c := w.scanCksum
+	for i := w.scannedFrames; i < maxFrames; i++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		off := FrameOffset(w.pageSize, i)
+		if _, err := w.file.ReadAt(ctx, frameBuf, off); err != nil {
+			break
+		}
+		fh, err := DecodeFrameHeader(frameBuf[:FrameHeaderSize])
+		if err != nil {
+			break
+		}
+		if fh.Salt1 != h.Salt1 || fh.Salt2 != h.Salt2 {
+			break
+		}
+		// Continue cksum.
+		probe := c
+		probe.Update(frameBuf[:8], order)
+		probe.Update(frameBuf[FrameHeaderSize:], order)
+		if probe.S1 != fh.Cksum1 || probe.S2 != fh.Cksum2 {
+			break
+		}
+		pendingMap[fh.PageNo] = i
+		c = probe
+		w.scannedFrames = i + 1
+		w.scanCksum = c
+		if fh.CommitSize != 0 {
+			// Commit boundary: promote pendingMap into pageMap.
+			for k, v := range pendingMap {
+				w.pageMap[k] = v
+			}
+			pendingMap = make(map[uint32]uint32)
+			w.mxFrame = i + 1
+			w.committedSize = fh.CommitSize
+			w.cksum = c
+		}
+	}
+	return nil
+}
+
+// fileReplacement is the optional interface osvfs.File implements for
+// detecting that another process unlinked and recreated the file (a WAL
+// checkpoint). Declared locally to keep vfs.File free of path concerns.
+type fileReplacement interface {
+	Replaced() bool
+	Reopen() error
+}
+
+// refreshLocked re-discovers frames appended by other processes. A header
+// salt change means the WAL was reset by a checkpoint elsewhere; rescan from
+// the start in that case. Caller holds w.mu.
+func (w *File) refreshLocked(ctx context.Context) error {
+	// Another process may have unlinked the WAL during a checkpoint and a
+	// new one created at the same path; our fd would keep reading the
+	// deleted inode forever. Detect and re-open so reads follow the file.
+	if replacer, ok := w.file.(fileReplacement); ok && replacer.Replaced() {
+		if err := replacer.Reopen(); err != nil {
+			return nil // keep the current view on reopen failure
+		}
+	}
+	hdrBuf := make([]byte, HeaderSize)
+	if _, err := w.file.ReadAt(ctx, hdrBuf, 0); err != nil {
+		return nil // header unreadable: keep current view
+	}
+	h, err := DecodeHeader(hdrBuf)
+	if err != nil {
+		return nil
+	}
+	if uint32(w.pageSize) != h.PageSize {
+		return ErrPageSizeMismatch
+	}
+	if h.Salt1 != w.header.Salt1 || h.Salt2 != w.header.Salt2 {
+		// Foreign reset (checkpoint elsewhere): full rescan.
+		w.header = *h
+		w.cksum = Checksum{S1: h.HeaderCksum1, S2: h.HeaderCksum2}
+		w.pageMap = make(map[uint32]uint32)
+		w.mxFrame = 0
+		w.scannedFrames = 0
+		w.scanCksum = w.cksum
+	}
+	return w.scanFramesLocked(ctx, h)
+}
+
+// initFreshLocked writes a brand-new WAL header (caller holds w.mu).
+func (w *File) initFreshLocked(ctx context.Context) error {
+	if err := w.file.Truncate(ctx, 0); err != nil {
+		return err
+	}
+	var saltBytes [8]byte
+	if _, err := rand.Read(saltBytes[:]); err != nil {
+		return err
+	}
+	w.header = Header{
+		Magic:         MagicLE,
+		FormatVersion: FormatVersion,
+		PageSize:      uint32(w.pageSize),
+		CheckpointSeq: 0,
+		Salt1:         binary.BigEndian.Uint32(saltBytes[0:4]),
+		Salt2:         binary.BigEndian.Uint32(saltBytes[4:8]),
+	}
+	hdrBuf := make([]byte, HeaderSize)
+	if err := w.header.Encode(hdrBuf); err != nil {
+		return err
+	}
+	if _, err := w.file.WriteAt(ctx, hdrBuf, 0); err != nil {
+		return err
+	}
+	if err := w.file.Sync(ctx, vfs.SyncNormal); err != nil {
+		return err
+	}
+	w.cksum = Checksum{S1: w.header.HeaderCksum1, S2: w.header.HeaderCksum2}
+	w.mxFrame = 0
+	w.pageMap = make(map[uint32]uint32)
+	return nil
+}
+
+// AppendFrame writes one (pageNo, content) frame at the end of the log.
+// commitSize == 0 marks a non-commit frame; non-zero finalises the
+// transaction (caller must Sync afterwards via Commit).
+//
+// content must be exactly w.pageSize bytes.
+//
+// AppendFrame does NOT promote pageMap: only Commit does, so concurrent
+// readers continue to see the previous snapshot until commit.
+func (w *File) AppendFrame(ctx context.Context, pageNo uint32, content []byte, commitSize uint32) (uint32, error) {
+	if len(content) != w.pageSize {
+		return 0, fmt.Errorf("wal: page content must be %d bytes, got %d", w.pageSize, len(content))
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return 0, ErrFileClosed
+	}
+
+	idx := w.uncommittedFrameCountLocked()
+	off := FrameOffset(w.pageSize, idx)
+	frameSize := FrameSize(w.pageSize)
+	buf := make([]byte, frameSize)
+
+	fh := FrameHeader{
+		PageNo:     pageNo,
+		CommitSize: commitSize,
+		Salt1:      w.header.Salt1,
+		Salt2:      w.header.Salt2,
+	}
+	// Compute cksum chained from current accumulator.
+	order := byteOrderForMagic(w.header.Magic)
+	c := w.uncommittedCksumLocked()
+	c.Update(frameHeaderForChecksum(&fh), order) // first 8 bytes
+	copy(buf[FrameHeaderSize:], content)
+	c.Update(buf[FrameHeaderSize:], order)
+
+	fh.Cksum1 = c.S1
+	fh.Cksum2 = c.S2
+	if err := fh.Encode(buf[:FrameHeaderSize]); err != nil {
+		return 0, err
+	}
+	if _, err := w.file.WriteAt(ctx, buf, off); err != nil {
+		return 0, err
+	}
+
+	w.appendUncommittedLocked(pageNo, idx, commitSize, c)
+	return idx, nil
+}
+
+// frameHeaderForChecksum returns the first 8 bytes (PageNo+CommitSize) used
+// in cksum continuation. Salt + cksum fields are NOT included.
+func frameHeaderForChecksum(fh *FrameHeader) []byte {
+	out := make([]byte, 8)
+	binary.BigEndian.PutUint32(out[0:4], fh.PageNo)
+	binary.BigEndian.PutUint32(out[4:8], fh.CommitSize)
+	return out
+}
+
+// uncommitted state (mu held) ---------------------------------------------
+
+// We track frames written since the last Commit in tentative slices on
+// the File so that Commit can atomically promote them.
+
+type pendingFrame struct {
+	idx        uint32
+	pageNo     uint32
+	commitSize uint32
+}
+
+// (We embed these as fields on File via separate methods rather than
+// declaring a sub-struct, to keep the file shape flat.)
+
+// extra fields appended via setters below for clarity.
+
+func (w *File) uncommittedFrameCountLocked() uint32 {
+	return w.mxFrame + uint32(len(w.pendingFrames))
+}
+
+func (w *File) uncommittedCksumLocked() Checksum {
+	if len(w.pendingFrames) == 0 {
+		return w.cksum
+	}
+	return w.pendingChain[len(w.pendingChain)-1]
+}
+
+func (w *File) appendUncommittedLocked(pageNo, idx, commitSize uint32, c Checksum) {
+	w.pendingFrames = append(w.pendingFrames, pendingFrame{idx: idx, pageNo: pageNo, commitSize: commitSize})
+	w.pendingChain = append(w.pendingChain, c)
+}
+
+// Commit promotes pending frames into the wal-index and Syncs the underlying
+// file. The last appended frame's CommitSize must already be non-zero
+// (callers should pass commitSize > 0 on the final AppendFrame).
+//
+// Returns the new mxFrame.
+func (w *File) Commit(ctx context.Context) (uint32, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return 0, ErrFileClosed
+	}
+	if len(w.pendingFrames) == 0 {
+		return w.mxFrame, nil
+	}
+	if w.pendingFrames[len(w.pendingFrames)-1].commitSize == 0 {
+		return 0, ErrMissingCommit
+	}
+	if err := w.file.Sync(ctx, vfs.SyncFull); err != nil {
+		return 0, err
+	}
+	// Promote.
+	last := w.pendingFrames[len(w.pendingFrames)-1]
+	for _, pf := range w.pendingFrames {
+		w.pageMap[pf.pageNo] = pf.idx
+	}
+	w.mxFrame = last.idx + 1
+	if last.commitSize != 0 {
+		w.committedSize = last.commitSize
+	}
+	w.cksum = w.pendingChain[len(w.pendingChain)-1]
+	w.pendingFrames = w.pendingFrames[:0]
+	w.pendingChain = w.pendingChain[:0]
+	return w.mxFrame, nil
+}
+
+// Rollback discards any uncommitted appended frames. The underlying bytes
+// remain on disk but are unreachable: subsequent AppendFrame overwrites
+// them, and recovery skips them because they're past mxFrame.
+func (w *File) Rollback() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.pendingFrames = w.pendingFrames[:0]
+	w.pendingChain = w.pendingChain[:0]
+}
+
+// MaxPageNo returns the largest pageNo seen in any committed frame, or 0
+// if the wal-index is empty. Used by pager.PageCount to extend the
+// "logical db page count" beyond the main file's size when commits have
+// not yet been checkpointed back to the file.
+
+// CommittedSize returns the database size in pages recorded by the most
+// recent commit marker, or 0 when nothing has committed. After an
+// auto-vacuum truncation this is smaller than MaxPageNo.
+func (w *File) CommittedSize() uint32 {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.committedSize
+}
+func (w *File) MaxPageNo() uint32 {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	max := uint32(0)
+	for k := range w.pageMap {
+		if k > max {
+			max = k
+		}
+	}
+	return max
+}
+
+// Read returns the page bytes for pageNo from the WAL if a committed frame
+// exists, plus a flag indicating presence. ok==false means the caller
+// should fall back to the main db file.
+func (w *File) Read(ctx context.Context, pageNo uint32) ([]byte, bool, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if err := w.refreshLocked(ctx); err != nil {
+		return nil, false, err
+	}
+	idx, ok := w.pageMap[pageNo]
+	if !ok {
+		return nil, false, nil
+	}
+	off := FrameOffset(w.pageSize, idx) + int64(FrameHeaderSize)
+	buf := make([]byte, w.pageSize)
+	if _, err := w.file.ReadAt(ctx, buf, off); err != nil {
+		return nil, false, err
+	}
+	return buf, true, nil
+}
+
+// CommittedPages returns the list of (pageNo, latest-frameIdx) entries
+// currently visible in the WAL's wal-index. The returned slice is a
+// snapshot; mutating it does not affect WAL state. Used by the cbs
+// upload path to drain committed frames into the main file.
+func (w *File) CommittedPages() []uint32 {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	out := make([]uint32, 0, len(w.pageMap))
+	for k := range w.pageMap {
+		out = append(out, k)
+	}
+	return out
+}
+
+// Close releases the WAL. Pending frames are discarded.
+func (w *File) Close() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.closed = true
+	w.pendingFrames = nil
+	w.pendingChain = nil
+	return nil
+}
+
+// Reset truncates the WAL file and re-initialises the header with a fresh
+// salt. After Reset the WAL behaves like a freshly Open'd one: mxFrame is 0
+// and pageMap is empty. Used by writers that have just persisted the
+// committed frames to the main db file (the cbs upload path) so that
+// subsequent reads bypass WAL entirely and go straight to the main file.
+func (w *File) Reset(ctx context.Context) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return ErrFileClosed
+	}
+	w.pendingFrames = w.pendingFrames[:0]
+	w.pendingChain = w.pendingChain[:0]
+	w.pageMap = make(map[uint32]uint32)
+	w.mxFrame = 0
+	return w.initFreshLocked(ctx)
+}

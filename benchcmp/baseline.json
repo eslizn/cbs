@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "source": "CBS benchmark baseline recalibrated on 2026-08-23 after verifying detached HEAD and working tree parity; regression gate allows 1.75x per scenario",
+  "max_regression": 1.75,
+  "scenarios": {
+    "Insert_Single_memory": {"ns_per_op": 22598, "bytes_per_op": 38557, "allocs_per_op": 85},
+    "Insert_Single_file": {"ns_per_op": 5500000, "bytes_per_op": 110000, "allocs_per_op": 262},
+    "Insert_Batch_memory": {"ns_per_op": 3856773, "bytes_per_op": 3617291, "allocs_per_op": 7174},
+    "Insert_Batch_file": {"ns_per_op": 6014263, "bytes_per_op": 4137092, "allocs_per_op": 8956},
+    "Select_FullScan_memory": {"ns_per_op": 5646686, "bytes_per_op": 6815099, "allocs_per_op": 78880},
+    "Select_FullScan_file": {"ns_per_op": 9060668, "bytes_per_op": 7221499, "allocs_per_op": 79847},
+    "Select_Indexed_memory": {"ns_per_op": 19978, "bytes_per_op": 18136, "allocs_per_op": 213},
+    "Select_Indexed_file": {"ns_per_op": 366790, "bytes_per_op": 141609, "allocs_per_op": 441},
+    "Select_Join_memory": {"ns_per_op": 1327172, "bytes_per_op": 1946115, "allocs_per_op": 13169},
+    "Select_Join_file": {"ns_per_op": 101335060, "bytes_per_op": 47282118, "allocs_per_op": 117689}
+  }
+}

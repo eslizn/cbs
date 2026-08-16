@@ -1,0 +1,860 @@
+package btree
+
+import (
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+
+	"github.com/eslizn/cbs/engine/format"
+	"github.com/eslizn/cbs/engine/pager"
+)
+
+// SplittingInserter is a write path with leaf split + multi-level parent
+// propagation.,
+//
+//   - Empty / partial leaf: hand off to Inserter (no split).
+//   - Leaf full: split into two leaves; if root was a leaf, grow root into
+//     an interior page pointing at both halves.
+//   - Parent also full: split the interior page recursively upward using
+//     splitInteriorTable; if ancestors are exhausted and still full, growRoot.
+//
+// The (oldRoot, newRoot) page-number relationship is tricky: SQLite keeps
+// the root pgno stable across grow events to avoid invalidating
+// sqlite_schema.rootpage references. To do that, on grow we:
+//
+//  1. Allocate a new pgno X.
+//  2. Copy oldRoot's bytes (now treated as a leaf) into X.
+//  3. Rewrite oldRoot's bytes as an InteriorTable header pointing at X
+//     (left child) and a sibling leaf Y (right-most).
+type SplittingInserter struct {
+	Tx       *pager.Tx
+	RootPage pager.PageNo
+	PageSize uint32
+	Reserved uint32
+
+	// Descent cache for sequential inserts.
+	cachedLeaf      pager.PageNo
+	cachedLeafMax   int64
+	cachedAncestors []pager.PageNo
+
+	// Cached PageBuilder: reusing across rows in the same batch avoids
+	// re-parsing the page (LoadPageBuilder) and re-defragmenting on
+	// every insert. Invalidated on split/root grow.
+	cachedPB     *format.PageBuilder
+	cachedPBLeaf pager.PageNo
+}
+
+// ErrParentFull is returned when an interior page cannot accommodate a new
+// divider cell. The caller (SplittingInserter.Insert) handles this by splitting
+// the interior page and propagating upward.
+var ErrParentFull = errors.New("btree: parent interior page full")
+
+// Insert places one row into the table B-Tree, splitting leaves as needed.
+// when the parent is also full, the split propagates upward
+// (multi-level split). ancestors is consumed from leaf-side inward;
+// exhausted ancestors + still-full → growRoot.
+func (in *SplittingInserter) Insert(ctx context.Context, rowID int64, payload []byte) error {
+	if in.Tx == nil {
+		return errors.New("btree: nil tx")
+	}
+
+	leafPgno, ancestors, err := in.descend(ctx, rowID)
+	if err != nil {
+		return err
+	}
+
+	if err := in.insertIntoLeafFast(ctx, leafPgno, rowID, payload); err == nil {
+		return nil
+	} else if !errors.Is(err, ErrPageFull) {
+		return err
+	}
+
+	dividerRowID, newPgno, err := in.splitLeaf(ctx, leafPgno, rowID, payload)
+	if err != nil {
+		return err
+	}
+	// Split invalidates caches.
+	in.cachedLeaf = 0
+	in.cachedPB = nil
+
+	leftChild := leafPgno
+	rightChild := newPgno
+
+	for len(ancestors) > 0 {
+		parentPgno := ancestors[len(ancestors)-1]
+		ancestors = ancestors[:len(ancestors)-1]
+
+		err := in.placeDividerOnParent(ctx, parentPgno, leftChild, dividerRowID, rightChild)
+		if err == nil {
+			// The new right sibling is now referenced from parentPgno.
+			if err := in.Tx.PtrmapSet(ctx, rightChild, pager.PtrmapBTree, uint32(parentPgno)); err != nil {
+				return err
+			}
+			return nil
+		}
+		if !errors.Is(err, ErrParentFull) {
+			return err
+		}
+
+		// Parent full — split it and continue upward.
+		dividerRowID, rightChild, err = in.splitInteriorTable(ctx, parentPgno,
+			leftChild, dividerRowID, rightChild)
+		if err != nil {
+			return err
+		}
+		leftChild = parentPgno
+	}
+
+	if in.RootPage == 1 {
+		return errors.New("btree: cannot grow root when root is page 1 limit")
+	}
+	in.cachedLeaf = 0 // root split invalidates descent cache
+	in.cachedPB = nil
+	return in.growRoot(ctx, leftChild, dividerRowID, rightChild)
+}
+
+// Upsert inserts the row, replacing an existing row with the same rowID
+// (INSERT OR REPLACE semantics, which SQLite's rtree shadow-table writes
+// rely on). Caches are invalidated around the delete so a later insert
+// never reuses a stale PageBuilder or descent path.
+func (in *SplittingInserter) Upsert(ctx context.Context, rowID int64, payload []byte) error {
+	err := in.Insert(ctx, rowID, payload)
+	if err == nil || !errors.Is(err, ErrUniqueViolation) {
+		return err
+	}
+	in.cachedLeaf = 0
+	in.cachedPB = nil
+	de := &Deleter{Tx: in.Tx, RootPage: in.RootPage, PageSize: in.PageSize, Reserved: in.Reserved}
+	if err := de.Delete(ctx, rowID); err != nil {
+		return err
+	}
+	in.cachedLeaf = 0
+	in.cachedPB = nil
+	return in.Insert(ctx, rowID, payload)
+}
+
+// descend walks from root, returning (leafPgno, ancestors). ancestors is
+// the list of pgnos on the path *excluding* the leaf itself; len(ancestors)
+// == 0 means the leaf IS the root.
+//
+// Fast path: caches the last leaf and descent path. For sequential
+// ascending inserts (the common batch case), subsequent inserts target
+// the same leaf until it splits. We verify the leaf is still a leaf
+// (one page read) and skip the full descent.
+func (in *SplittingInserter) descend(ctx context.Context, rowID int64) (pager.PageNo, []pager.PageNo, error) {
+	// Fast path: cached leaf + sequential ascending rowID.
+	if in.cachedLeaf != 0 && rowID > in.cachedLeafMax {
+		raw, err := in.Tx.Page(ctx, in.cachedLeaf)
+		if err == nil {
+			// Quick check: read page type byte without full DecodeBTreePage.
+			off := 0
+			if in.cachedLeaf == 1 {
+				off = int(format.HeaderSize)
+			}
+			if off < len(raw) && format.PageType(raw[off]).IsTable() && format.PageType(raw[off]) == format.LeafTable {
+				// The fast path is only valid while the cached leaf is the
+				// tree's rightmost child: sequential ascending inserts then
+				// provably land in it. A middle leaf can be followed by
+				// siblings owning higher rowIDs (an UPDATE re-inserts rows
+				// through the same inserter after deleting them), so the
+				// cached leaf must be re-derived in that case.
+				if in.cachedIsRightmostLeaf(ctx) {
+					return in.cachedLeaf, in.cachedAncestors, nil
+				}
+			}
+		}
+		in.cachedLeaf = 0 // invalidated
+	}
+
+	pgno := in.RootPage
+	var ancestors []pager.PageNo
+	for {
+		raw, err := in.Tx.Page(ctx, pgno)
+		if err != nil {
+			return 0, nil, err
+		}
+		var hdrOff uint16
+		if pgno == 1 {
+			hdrOff = format.HeaderSize
+		}
+		bt, err := format.DecodeBTreePage(raw, uint32(pgno), hdrOff)
+		if err != nil {
+			return 0, nil, err
+		}
+		if bt.Type == format.LeafTable {
+			in.cachedLeaf = pgno
+			in.cachedLeafMax = rowID
+			in.cachedAncestors = append(in.cachedAncestors[:0], ancestors...)
+			return pgno, ancestors, nil
+		}
+		if bt.Type != format.InteriorTable {
+			return 0, nil, ErrNotTableBTree
+		}
+		ancestors = append(ancestors, pgno)
+		nextChild := bt.RightMost
+		for i := 0; i < int(bt.CellCount); i++ {
+			cellBuf, err := bt.CellSlice(i)
+			if err != nil {
+				return 0, nil, err
+			}
+			cell, _, err := format.DecodeTableInteriorCell(cellBuf)
+			if err != nil {
+				return 0, nil, err
+			}
+			if rowID <= cell.RowID {
+				nextChild = cell.LeftChild
+				break
+			}
+		}
+		pgno = pager.PageNo(nextChild)
+	}
+}
+
+// cachedIsRightmostLeaf reports whether the cached leaf is the tree's
+// rightmost child (or the root itself), which is the invariant the
+// descent fast path relies on.
+func (in *SplittingInserter) cachedIsRightmostLeaf(ctx context.Context) bool {
+	if len(in.cachedAncestors) == 0 {
+		return true // leaf is the root: single-leaf tree
+	}
+	parentPgno := in.cachedAncestors[len(in.cachedAncestors)-1]
+	raw, err := in.Tx.Page(ctx, parentPgno)
+	if err != nil {
+		return false
+	}
+	var hdrOff uint16
+	if parentPgno == 1 {
+		hdrOff = format.HeaderSize
+	}
+	bt, err := format.DecodeBTreePage(raw, uint32(parentPgno), hdrOff)
+	if err != nil {
+		return false
+	}
+	return bt.Type == format.InteriorTable && bt.RightMost == uint32(in.cachedLeaf)
+}
+
+// insertIntoLeafFast inserts a cell into leafPgno, reusing a cached
+// PageBuilder when the leaf hasn't changed since the last insert.
+// This avoids LoadPageBuilder + FindLeafTablePosition + Defragment
+// overhead for sequential batch inserts.
+func (in *SplittingInserter) insertIntoLeafFast(ctx context.Context, leafPgno pager.PageNo, rowID int64, payload []byte) error {
+	dirty, err := in.Tx.DirtyPage(ctx, leafPgno)
+	if err != nil {
+		return err
+	}
+	var hdrOff uint16
+	if leafPgno == 1 {
+		hdrOff = format.HeaderSize
+	}
+	totalPayload := uint64(len(payload))
+	cellSize, overflow := format.TableLeafCellSize(rowID, uint32(totalPayload), in.PageSize, in.Reserved)
+	needSpace := int(cellSize) + 2
+
+	// Fast path: reuse cached PageBuilder for ascending inserts.
+	// The descent cache guarantees rowID > cachedLeafMax for sequential
+	// inserts, so the new row goes at the end of the same leaf.
+	if in.cachedPB == nil || in.cachedPBLeaf != leafPgno || rowID <= in.cachedLeafMax {
+		in.cachedPB = nil // cache miss — fall through to cold path
+	} else if int(hdrOff)+5 <= len(dirty) &&
+		binary.BigEndian.Uint16(dirty[hdrOff+3:hdrOff+5]) != uint16(in.cachedPB.CellCount()) {
+		// The page changed under the cached builder (an UPDATE deletes the
+		// row before re-inserting it through this inserter); the builder's
+		// cell layout is stale and must be rebuilt.
+		in.cachedPB = nil
+	}
+	if in.cachedPB != nil {
+		pb := in.cachedPB
+
+		if pb.FreeSpace() < needSpace {
+			if err := pb.Defragment(in.PageSize, in.Reserved); err != nil {
+				return err
+			}
+			if pb.FreeSpace() < needSpace {
+				in.cachedPB = nil
+				return ErrPageFull
+			}
+		}
+
+		var inlineBytes []byte
+		var firstOverflowPgno uint32
+		if overflow == 0 {
+			inlineBytes = payload
+		} else {
+			inlineLen, _ := format.PayloadSplit(format.LeafTable, in.PageSize, in.Reserved, uint32(totalPayload))
+			inlineBytes = payload[:inlineLen]
+			tail := payload[inlineLen:]
+			var err error
+			firstOverflowPgno, err = writeOverflowChain(ctx, in.Tx, tail, in.PageSize, in.Reserved, uint32(leafPgno))
+			if err != nil {
+				return err
+			}
+		}
+		cw := format.EncodeTableLeafCell(rowID, totalPayload, inlineBytes, firstOverflowPgno)
+		if err := pb.InsertLeafCell(int(pb.CellCount()), cw.Bytes); err != nil {
+			return err
+		}
+		in.cachedLeafMax = rowID
+		return nil
+	}
+
+	// Cold path: full parse with LoadPageBuilder.
+	in.cachedPB = nil
+	bt, err := format.DecodeBTreePage(dirty, uint32(leafPgno), hdrOff)
+	if err != nil {
+		return err
+	}
+	if bt.Type != format.LeafTable {
+		return ErrNotTableBTree
+	}
+
+	pb := format.LoadPageBuilder(bt, dirty)
+	idx, exact, err := pb.FindLeafTablePosition(rowID, in.PageSize, in.Reserved)
+	if err != nil {
+		return err
+	}
+	if exact {
+		return ErrUniqueViolation
+	}
+
+	if pb.FreeSpace() < needSpace {
+		if err := pb.Defragment(in.PageSize, in.Reserved); err != nil {
+			return err
+		}
+		if pb.FreeSpace() < needSpace {
+			return ErrPageFull
+		}
+	}
+
+	var inlineBytes []byte
+	var firstOverflowPgno uint32
+	if overflow == 0 {
+		inlineBytes = payload
+	} else {
+		inlineLen, _ := format.PayloadSplit(format.LeafTable, in.PageSize, in.Reserved, uint32(totalPayload))
+		inlineBytes = payload[:inlineLen]
+		tail := payload[inlineLen:]
+		firstOverflowPgno, err = writeOverflowChain(ctx, in.Tx, tail, in.PageSize, in.Reserved, uint32(leafPgno))
+		if err != nil {
+			return err
+		}
+	}
+
+	cw := format.EncodeTableLeafCell(rowID, totalPayload, inlineBytes, firstOverflowPgno)
+	if err := pb.InsertLeafCell(idx, cw.Bytes); err != nil {
+		return err
+	}
+
+	// Cache for next insert (only for ascending — position at end).
+	if idx == int(pb.CellCount())-1 {
+		in.cachedPB = pb
+		in.cachedPBLeaf = leafPgno
+	}
+	return nil
+}
+
+// splitLeaf splits the leaf at oldPgno into two pages. Cells with rowID <=
+// dividerRowID stay; cells with rowID > dividerRowID move to newPgno. The
+// new (rowID, payload) lands in whichever page accepts it.
+//
+// Returns (dividerRowID, newPgno) so the caller can place the divider in
+// the parent.
+func (in *SplittingInserter) splitLeaf(ctx context.Context, oldPgno pager.PageNo, newRowID int64, newPayload []byte) (int64, pager.PageNo, error) {
+	// 1. Allocate new leaf page.
+	newPgno, newRaw, err := in.Tx.Allocate(ctx)
+	if err != nil {
+		return 0, 0, err
+	}
+	if _, err := format.NewLeafPage(format.LeafTable, newRaw, uint32(newPgno)); err != nil {
+		return 0, 0, err
+	}
+
+	// 2. Read all cells (including the new one) sorted by rowID.
+	type entry struct {
+		rowID       int64
+		payloadSize uint64
+		payload     []byte // full payload (new cells) or inline slice (existing overflow cells)
+		overflow    uint32
+	}
+	dirty, err := in.Tx.DirtyPage(ctx, oldPgno)
+	if err != nil {
+		return 0, 0, err
+	}
+	var hdrOff uint16
+	if oldPgno == 1 {
+		hdrOff = format.HeaderSize
+	}
+	bt, err := format.DecodeBTreePage(dirty, uint32(oldPgno), hdrOff)
+	if err != nil {
+		return 0, 0, err
+	}
+
+	cells := make([]entry, 0, int(bt.CellCount)+1)
+	for i := 0; i < int(bt.CellCount); i++ {
+		cellBuf, err := bt.CellSlice(i)
+		if err != nil {
+			return 0, 0, err
+		}
+		cell, _, err := format.DecodeTableLeafCell(cellBuf, in.PageSize, in.Reserved)
+		if err != nil {
+			return 0, 0, err
+		}
+		// Make a copy: the source slice is about to be overwritten when
+		// we re-init the page below.
+		buf := make([]byte, len(cell.InlinePayload))
+		copy(buf, cell.InlinePayload)
+		cells = append(cells, entry{rowID: cell.RowID, payloadSize: cell.PayloadSize, payload: buf, overflow: cell.OverflowFirstPage})
+	}
+	// Insert new entry maintaining ascending order.
+	idx := 0
+	for ; idx < len(cells); idx++ {
+		if cells[idx].rowID == newRowID {
+			return 0, 0, ErrUniqueViolation
+		}
+		if cells[idx].rowID > newRowID {
+			break
+		}
+	}
+	cells = append(cells, entry{})
+	copy(cells[idx+1:], cells[idx:])
+	cells[idx] = entry{rowID: newRowID, payloadSize: uint64(len(newPayload)), payload: append([]byte(nil), newPayload...)}
+
+	// 3. Pick split point ≈ half. Then re-init both pages and refill.
+	mid := len(cells) / 2
+	if mid == 0 && len(cells) >= 2 {
+		mid = 1
+	}
+	if mid == 0 {
+		return 0, 0, errors.New("btree: cannot split single-cell page (need overflow chain)")
+	}
+	left := cells[:mid]
+	right := cells[mid:]
+
+	// Re-init old leaf as empty.
+	for j := range dirty {
+		dirty[j] = 0
+	}
+	pbOld, err := format.NewLeafPage(format.LeafTable, dirty, uint32(oldPgno))
+	if err != nil {
+		return 0, 0, err
+	}
+	// encodeCell re-encodes one entry, preserving an existing overflow
+	// chain or allocating a fresh one when the payload exceeds the leaf
+	// inline capacity (the previous code dropped both).
+	encodeCell := func(pgno pager.PageNo, e entry) (format.CellWriter, error) {
+		if e.overflow != 0 {
+			return format.EncodeTableLeafCell(e.rowID, e.payloadSize, e.payload, e.overflow), nil
+		}
+		_, overflowBytes := format.TableLeafCellSize(e.rowID, uint32(e.payloadSize), in.PageSize, in.Reserved)
+		if overflowBytes == 0 {
+			return format.EncodeTableLeafCell(e.rowID, e.payloadSize, e.payload, 0), nil
+		}
+		inlineLen, _ := format.PayloadSplit(format.LeafTable, in.PageSize, in.Reserved, uint32(e.payloadSize))
+		fp, err := writeOverflowChain(ctx, in.Tx, e.payload[inlineLen:], in.PageSize, in.Reserved, uint32(pgno))
+		if err != nil {
+			return format.CellWriter{}, err
+		}
+		return format.EncodeTableLeafCell(e.rowID, e.payloadSize, e.payload[:inlineLen], fp), nil
+	}
+	for i, e := range left {
+		cw, err := encodeCell(oldPgno, e)
+		if err != nil {
+			return 0, 0, err
+		}
+		if err := pbOld.InsertLeafCell(i, cw.Bytes); err != nil {
+			return 0, 0, err
+		}
+	}
+
+	// Fill new leaf.
+	pbNew, err := format.NewLeafPage(format.LeafTable, newRaw, uint32(newPgno))
+	if err != nil {
+		return 0, 0, err
+	}
+	for i, e := range right {
+		cw, err := encodeCell(newPgno, e)
+		if err != nil {
+			return 0, 0, err
+		}
+		if err := pbNew.InsertLeafCell(i, cw.Bytes); err != nil {
+			return 0, 0, err
+		}
+	}
+
+	// Divider rowID = last rowID of left page; that's the largest rowID on
+	// the left side, so InteriorTable's "rowID <= cell.RowID" descent rule
+	// routes correctly.
+	dividerRowID := left[len(left)-1].rowID
+	return dividerRowID, newPgno, nil
+}
+
+// ictEntry is an interior-table cell in-flight during multi-level split.
+type ictEntry struct{ leftChild, rowID int64 }
+
+// splitInteriorTable splits a full InteriorTable page at parentPgno after
+// inserting references for a leaf-split's (leftChild, rowID, newChild).
+//
+// This mirrors the work placeDividerOnParent would do if the page weren't
+// full: the old reference to leftChild (cell or rightMost) is removed, and
+// two cells are inserted — (leftChild, rowID) and, when leftChild was in a
+// cell, (newChild, oldRowID).  When leftChild was the rightMost, newChild
+// becomes the rightMost of whichever half owns the pointer.
+//
+// Returns the divider rowID and the new sibling's pgno for the next level up.
+func (in *SplittingInserter) splitInteriorTable(ctx context.Context, parentPgno pager.PageNo,
+	leftChild pager.PageNo, rowID int64, newChild pager.PageNo) (int64, pager.PageNo, error) {
+
+	dirty, err := in.Tx.DirtyPage(ctx, parentPgno)
+	if err != nil {
+		return 0, 0, err
+	}
+	var hdrOff uint16
+	if parentPgno == 1 {
+		hdrOff = format.HeaderSize
+	}
+	bt, err := format.DecodeBTreePage(dirty, uint32(parentPgno), hdrOff)
+	if err != nil {
+		return 0, 0, err
+	}
+
+	wasRightMost := bt.RightMost == uint32(leftChild)
+	var oldRowID int64
+
+	var cells []ictEntry
+	for i := 0; i < int(bt.CellCount); i++ {
+		cb, err := bt.CellSlice(i)
+		if err != nil {
+			return 0, 0, err
+		}
+		cell, _, err := format.DecodeTableInteriorCell(cb)
+		if err != nil {
+			return 0, 0, err
+		}
+		// Remove the cell that referenced leftChild — it is being replaced
+		// by (leftChild, rowID) and (newChild, oldRowID).
+		if !wasRightMost && int64(cell.LeftChild) == int64(leftChild) {
+			oldRowID = cell.RowID
+			continue
+		}
+		cells = append(cells, ictEntry{int64(cell.LeftChild), cell.RowID})
+	}
+
+	// Insert (leftChild, rowID) in rowID order.
+	idx := 0
+	for ; idx < len(cells); idx++ {
+		if cells[idx].rowID > rowID {
+			break
+		}
+	}
+	cells = append(cells, ictEntry{})
+	copy(cells[idx+1:], cells[idx:])
+	cells[idx] = ictEntry{int64(leftChild), rowID}
+
+	// Case B: leftChild was in the cell array — also insert (newChild, oldRowID).
+	if !wasRightMost {
+		idx2 := 0
+		for ; idx2 < len(cells); idx2++ {
+			if cells[idx2].rowID > oldRowID {
+				break
+			}
+		}
+		cells = append(cells, ictEntry{})
+		copy(cells[idx2+1:], cells[idx2:])
+		cells[idx2] = ictEntry{int64(newChild), oldRowID}
+	}
+
+	mid := len(cells) / 2
+	if mid == 0 && len(cells) >= 2 {
+		mid = 1
+	}
+	divider := cells[mid]
+	left := cells[:mid]
+	right := cells[mid+1:]
+
+	// Sanity check.
+	if len(left)+len(right)+1 != len(cells) {
+		return 0, 0, fmt.Errorf("splitInteriorTable: cell count mismatch: %d left + %d right + 1 divider != %d total",
+			len(left), len(right), len(cells))
+	}
+
+	// Allocate new sibling page.
+	newPgno, newRaw, err := in.Tx.Allocate(ctx)
+	if err != nil {
+		return 0, 0, err
+	}
+
+	// Rewrite old page with left half.
+	oldRightMost := divider.leftChild
+	writeInteriorTablePage(dirty, uint32(parentPgno), uint32(oldRightMost), left)
+	if _, err := format.DecodeBTreePage(dirty, uint32(parentPgno), hdrOff); err != nil {
+		return 0, 0, fmt.Errorf("splitInteriorTable: corrupt left page pgno=%d: %w", parentPgno, err)
+	}
+
+	// Determine the right-most pointer for the new sibling.
+	newRightMost := bt.RightMost
+
+	// Case A: leftChild was the old rightMost.  The old rightMost has been
+	// replaced, so whoever ends up with the rightmost pointer should point
+	// to newChild instead.
+	if wasRightMost {
+		// The rightmost cell (if any) now belongs to either left or right.
+		// The new sibling (right page) inherits bt.RightMost.  Since we
+		// replaced bt.RightMost, we need to set it to newChild on whichever
+		// side owns the final rightmost reference.
+		//
+		// After the split, the *right* half gets the rightmost pointer.
+		// Update it to newChild.
+		newRightMost = uint32(newChild)
+	}
+
+	writeInteriorTablePage(newRaw, uint32(newPgno), newRightMost, right)
+	if _, err := format.DecodeBTreePage(newRaw, uint32(newPgno), 0); err != nil {
+		return 0, 0, fmt.Errorf("splitInteriorTable: corrupt right page pgno=%d: %w", newPgno, err)
+	}
+
+	// The children that moved to the new sibling are now referenced from
+	// the new page, so their pointer-map parents change.
+	for _, c := range right {
+		if err := in.Tx.PtrmapSet(ctx, pager.PageNo(c.leftChild), pager.PtrmapBTree, uint32(newPgno)); err != nil {
+			return 0, 0, err
+		}
+	}
+	if err := in.Tx.PtrmapSet(ctx, pager.PageNo(newRightMost), pager.PtrmapBTree, uint32(newPgno)); err != nil {
+		return 0, 0, err
+	}
+
+	return divider.rowID, newPgno, nil
+}
+
+// writeInteriorTablePage fills a raw page buffer with an InteriorTable
+// header and the given cell list and rightMost pointer.
+func writeInteriorTablePage(raw []byte, pgno uint32, rightMost uint32, cells []ictEntry) {
+	var hdrOff int
+	if pgno == 1 {
+		hdrOff = int(format.HeaderSize)
+	}
+	for i := range raw {
+		raw[i] = 0
+	}
+	pageSize := uint32(len(raw))
+	csb := pageSize
+	if csb == 65536 {
+		csb = 0
+	}
+	raw[hdrOff] = byte(format.InteriorTable)
+	cellCount := uint16(len(cells))
+	raw[hdrOff+3] = byte(cellCount >> 8)
+	raw[hdrOff+4] = byte(cellCount)
+	raw[hdrOff+5] = byte(csb >> 8)
+	raw[hdrOff+6] = byte(csb)
+	raw[hdrOff+8] = byte(rightMost >> 24)
+	raw[hdrOff+9] = byte(rightMost >> 16)
+	raw[hdrOff+10] = byte(rightMost >> 8)
+	raw[hdrOff+11] = byte(rightMost)
+
+	contentStart := int(pageSize)
+	ptrStart := hdrOff + 12
+	ptrs := make([]uint16, cellCount)
+	for i := len(cells) - 1; i >= 0; i-- {
+		cw := format.EncodeTableInteriorCell(uint32(cells[i].leftChild), cells[i].rowID)
+		contentStart -= len(cw.Bytes)
+		copy(raw[contentStart:contentStart+len(cw.Bytes)], cw.Bytes)
+		ptrs[i] = uint16(contentStart)
+	}
+	for i := uint16(0); i < cellCount; i++ {
+		off := ptrStart + int(i)*2
+		raw[off] = byte(ptrs[i] >> 8)
+		raw[off+1] = byte(ptrs[i])
+	}
+
+	// Update CellContentStart to the actual content area start.
+	csb = uint32(contentStart)
+	if csb == 65536 {
+		csb = 0
+	}
+	raw[hdrOff+5] = byte(csb >> 8)
+	raw[hdrOff+6] = byte(csb)
+}
+
+// growRoot is invoked when the leaf at root pgno splits and there is no
+// parent yet. We:
+//
+//   - copy root's current bytes into a freshly allocated page X (X
+//     becomes the new "left leaf"),
+//   - rewrite root in place as InteriorTable with one cell
+//     (leftChild=X, rowID=dividerRowID) and rightMost=newSibling.
+//
+// This keeps RootPage stable, which the analyzer / catalog rely on.
+//
+// IMPORTANT: when we copy oldRoot bytes into X, the b-tree header in X is
+// still at offset 0 because X is not pgno==1. But oldRoot may have been at
+// pgno 1 with header at offset 100. We handle the special case by not
+// supporting growRoot when oldPgno == 1 -- callers wishing to use page 1
+// as root must reserve a child page from the start. This is OK for our
+// test setup which always allocates root on pgno >= 2.
+func (in *SplittingInserter) growRoot(ctx context.Context, oldRootPgno pager.PageNo, dividerRowID int64, newSiblingPgno pager.PageNo) error {
+	if oldRootPgno == 1 {
+		return errors.New("btree: cannot grow root when root is page 1; allocate root on pgno>=2")
+	}
+
+	// 1. Allocate new "X" page; copy oldRoot bytes into it.
+	xPgno, xRaw, err := in.Tx.Allocate(ctx)
+	if err != nil {
+		return err
+	}
+	oldRootDirty, err := in.Tx.DirtyPage(ctx, oldRootPgno)
+	if err != nil {
+		return err
+	}
+	copy(xRaw, oldRootDirty)
+
+	// 2. Re-init oldRoot bytes as an InteriorTable page.
+	for j := range oldRootDirty {
+		oldRootDirty[j] = 0
+	}
+	pbRoot, err := newInteriorPage(format.InteriorTable, oldRootDirty, uint32(oldRootPgno))
+	if err != nil {
+		return err
+	}
+	if err := pbRoot.SetRightMost(uint32(newSiblingPgno)); err != nil {
+		return err
+	}
+	cw := format.EncodeTableInteriorCell(uint32(xPgno), dividerRowID)
+	if err := pbRoot.InsertLeafCell(0, cw.Bytes); err != nil {
+		return err
+	}
+	// The copied page X and the new sibling are children of oldRoot.
+	if err := in.Tx.PtrmapSet(ctx, xPgno, pager.PtrmapBTree, uint32(oldRootPgno)); err != nil {
+		return err
+	}
+	if err := in.Tx.PtrmapSet(ctx, newSiblingPgno, pager.PtrmapBTree, uint32(oldRootPgno)); err != nil {
+		return err
+	}
+	return nil
+}
+
+// placeDividerOnParent inserts (leftChild=oldLeafPgno, rowID=dividerRowID)
+// at the right position in the parent and updates rightMost if necessary.
+//
+// Behaviour:
+//
+//   - If parent's previous rightMost == oldLeafPgno, the parent's
+//     rightMost moves to newSiblingPgno and the divider becomes the new
+//     last cell.
+//   - Otherwise we find the cell whose leftChild was oldLeafPgno (it must
+//     exist in this scheme), and replace it with two cells:
+//     (leftChild=oldLeafPgno, rowID=divider) and (leftChild=newSibling,
+//     rowID=existingCell.rowID). This keeps the divider invariants intact.
+//
+// Returns ErrParentFull if parent doesn't have room.
+func (in *SplittingInserter) placeDividerOnParent(ctx context.Context, parentPgno, oldLeafPgno pager.PageNo, dividerRowID int64, newSiblingPgno pager.PageNo) error {
+	dirty, err := in.Tx.DirtyPage(ctx, parentPgno)
+	if err != nil {
+		return err
+	}
+	var hdrOff uint16
+	if parentPgno == 1 {
+		hdrOff = format.HeaderSize
+	}
+	bt, err := format.DecodeBTreePage(dirty, uint32(parentPgno), hdrOff)
+	if err != nil {
+		return err
+	}
+	if bt.Type != format.InteriorTable {
+		return ErrNotTableBTree
+	}
+	pb := format.LoadPageBuilder(bt, dirty)
+
+	// Case A: oldLeaf is parent's rightMost child.
+	if bt.RightMost == uint32(oldLeafPgno) {
+		cw := format.EncodeTableInteriorCell(uint32(oldLeafPgno), dividerRowID)
+		if pb.FreeSpace() < len(cw.Bytes)+2 {
+			if err := pb.Defragment(in.PageSize, in.Reserved); err != nil {
+				return err
+			}
+			if pb.FreeSpace() < len(cw.Bytes)+2 {
+				return ErrParentFull
+			}
+		}
+		if err := pb.InsertLeafCell(int(pb.CellCount()), cw.Bytes); err != nil {
+			return err
+		}
+		if err := pb.SetRightMost(uint32(newSiblingPgno)); err != nil {
+			return err
+		}
+		return nil
+	}
+
+	// Case B: oldLeaf is referenced by an interior cell.
+	for i := 0; i < int(bt.CellCount); i++ {
+		cellBuf, err := bt.CellSlice(i)
+		if err != nil {
+			return err
+		}
+		cell, oldCellSize, err := format.DecodeTableInteriorCell(cellBuf)
+		if err != nil {
+			return err
+		}
+		if cell.LeftChild != uint32(oldLeafPgno) {
+			continue
+		}
+		// Replace cell at i: (oldLeaf, divider) and insert new cell at i+1
+		// (newSibling, cell.RowID). Check room BEFORE mutating: deleting
+		// the old cell frees oldCellSize content bytes plus its 2-byte
+		// pointer slot, and defragmenting makes them contiguous.
+		cw1 := format.EncodeTableInteriorCell(uint32(oldLeafPgno), dividerRowID)
+		cw2 := format.EncodeTableInteriorCell(uint32(newSiblingPgno), cell.RowID)
+		if pb.FreeSpace()+oldCellSize+2 < len(cw1.Bytes)+len(cw2.Bytes)+4 {
+			if err := pb.Defragment(in.PageSize, in.Reserved); err != nil {
+				return err
+			}
+			if pb.FreeSpace()+oldCellSize+2 < len(cw1.Bytes)+len(cw2.Bytes)+4 {
+				return ErrParentFull
+			}
+		}
+		if err := pb.DeleteCell(i); err != nil {
+			return err
+		}
+		if err := pb.InsertLeafCell(i, cw1.Bytes); err != nil {
+			return err
+		}
+		if err := pb.InsertLeafCell(i+1, cw2.Bytes); err != nil {
+			return err
+		}
+		return nil
+	}
+	return errors.New("btree: parent does not reference old leaf (state machine bug)")
+}
+
+// newInteriorPage initialises an InteriorTable page header on raw.
+func newInteriorPage(pt format.PageType, raw []byte, pgno uint32) (*format.PageBuilder, error) {
+	if !pt.IsInterior() {
+		return nil, format.ErrUnknownPageType
+	}
+	// Use a temporary leaf header just so PageBuilder writes an 8-byte
+	// header; then patch flag + rightMost. Simpler: build a fresh decoded
+	// view that says "interior with 0 cells".
+	// Easiest approach: write the header bytes ourselves, then LoadPageBuilder.
+	hdrOff := uint16(0)
+	if pgno == 1 {
+		hdrOff = format.HeaderSize
+	}
+	raw[hdrOff] = byte(pt)
+	// CellCount=0, CellContentStart=pageSize, FirstFreeblock=0, Frag=0
+	// (default zero bytes already), RightMost=0.
+	// CellContentStart at offset hdrOff+5..7 = encoded as 0 means 65536; we
+	// want pageSize. For pageSize=4096 BE u16 is 0x10 0x00.
+	pageSize := uint32(len(raw))
+	csb := pageSize
+	if csb == 65536 {
+		csb = 0
+	}
+	raw[hdrOff+5] = byte(csb >> 8)
+	raw[hdrOff+6] = byte(csb)
+	// RightMost zero already.
+	bt, err := format.DecodeBTreePage(raw, pgno, hdrOff)
+	if err != nil {
+		return nil, err
+	}
+	return format.LoadPageBuilder(bt, raw), nil
+}

@@ -1,0 +1,305 @@
+package cachefile
+
+import (
+	"container/list"
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+)
+
+var ErrBlockNotCached = errors.New("cachefile: block is not cached")
+var ErrAllBlocksPinned = errors.New("cachefile: all cache blocks are pinned")
+
+// Manager adds the official daemon's in-memory index and lease/LRU policy on
+// top of CacheFile. The persistent blocksdb/cachefile pair remains the source
+// of truth across daemon restarts.
+type Manager struct {
+	file       *CacheFile
+	mu         sync.Mutex
+	maxSlots   int64
+	nextPos    int64
+	byID       map[string]*runtimeEntry
+	byPos      map[int64]*runtimeEntry
+	lru        *list.List // front = MRU, back = LRU
+	generation uint64
+	// acquireReadHook is test-only synchronization for the disk-read race
+	// regression. It is nil in production.
+	acquireReadHook func()
+}
+
+type runtimeEntry struct {
+	meta       BlockMeta
+	data       []byte
+	refs       int
+	key        []byte
+	elem       *list.Element
+	generation uint64
+}
+
+// Lease is a read-only reference to a cached block. Release is idempotent and
+// must be called when the corresponding SQLite read transaction ends.
+type Lease struct {
+	manager *Manager
+	entry   *runtimeEntry
+	Data    []byte
+	one     sync.Once
+}
+
+func (l *Lease) Position() int64 {
+	if l == nil || l.entry == nil {
+		return -1
+	}
+	return l.entry.meta.Position
+}
+
+func (l *Lease) Release() {
+	if l == nil || l.manager == nil || l.entry == nil {
+		return
+	}
+	l.one.Do(func() {
+		l.manager.mu.Lock()
+		if l.entry.refs > 0 {
+			l.entry.refs--
+		}
+		l.manager.touchLocked(l.entry)
+		l.manager.mu.Unlock()
+	})
+}
+
+func NewManager(file *CacheFile, maxBytes int64) (*Manager, error) {
+	if file == nil {
+		return nil, errors.New("cachefile: nil file")
+	}
+	if maxBytes <= 0 {
+		maxBytes = file.blockSize
+	}
+	m := &Manager{
+		file:     file,
+		maxSlots: maxBytes / file.blockSize,
+		byID:     make(map[string]*runtimeEntry),
+		byPos:    make(map[int64]*runtimeEntry),
+		lru:      list.New(),
+	}
+	if m.maxSlots <= 0 {
+		m.maxSlots = 1
+	}
+	rows, err := file.listBlocks(context.Background())
+	if err != nil {
+		return nil, err
+	}
+	for _, meta := range rows {
+		if meta.Position >= m.nextPos {
+			m.nextPos = meta.Position + 1
+		}
+		entry := &runtimeEntry{meta: meta}
+		m.byPos[meta.Position] = entry
+		if len(meta.BlockID) > 0 {
+			m.byID[string(meta.BlockID)] = entry
+		}
+		m.lru.PushBack(entry)
+	}
+	return m, nil
+}
+
+func (m *Manager) Put(ctx context.Context, meta BlockMeta, data []byte) (*Lease, error) {
+	return m.put(ctx, meta, data, nil)
+}
+
+// PutSecure writes an encrypted daemon-only entry. Its metadata is not
+// persisted, matching the official daemon behavior when a secure cache key is
+// unavailable after restart.
+func (m *Manager) PutSecure(ctx context.Context, meta BlockMeta, data, key []byte) (*Lease, error) {
+	return m.put(ctx, meta, data, key)
+}
+
+func (m *Manager) put(ctx context.Context, meta BlockMeta, data, key []byte) (*Lease, error) {
+	if len(data) > int(m.file.blockSize) {
+		return nil, errors.New("cachefile: block exceeds block size")
+	}
+	m.mu.Lock()
+	if meta.Position < 0 {
+		if int64(len(m.byPos)) < m.maxSlots {
+			meta.Position = m.allocateLocked()
+		} else {
+			e, err := m.evictOneLocked()
+			if err != nil {
+				m.mu.Unlock()
+				return nil, err
+			}
+			meta.Position = e.meta.Position
+		}
+	}
+	if old := m.byPos[meta.Position]; old != nil && len(old.meta.BlockID) > 0 {
+		delete(m.byID, string(old.meta.BlockID))
+	}
+	entry := m.byPos[meta.Position]
+	if entry == nil {
+		entry = &runtimeEntry{meta: meta}
+		entry.elem = m.lru.PushFront(entry)
+		m.byPos[meta.Position] = entry
+	} else {
+		entry.meta = meta
+		m.touchLocked(entry)
+	}
+	m.generation++
+	entry.generation = m.generation
+	entry.data = pad(data, int(m.file.blockSize))
+	entry.key = append(entry.key[:0], key...)
+	entry.refs++
+	if len(meta.BlockID) > 0 {
+		m.byID[string(meta.BlockID)] = entry
+	}
+	lease := &Lease{manager: m, entry: entry, Data: entry.data}
+	m.mu.Unlock()
+	if len(key) > 0 {
+		// A secure entry cannot leave a plaintext metadata row pointing at an
+		// encrypted slot after restart. Official secure entries are therefore
+		// process-local and remove any prior persistent slot metadata.
+		if err := m.file.DeletePosition(ctx, meta.Position); err != nil {
+			lease.Release()
+			return nil, err
+		}
+	}
+	if err := m.file.PutBlockWithKey(ctx, meta, data, key, len(key) == 0); err != nil {
+		lease.Release()
+		return nil, err
+	}
+	return lease, nil
+}
+
+// Acquire returns a lease for a cached block. A metadata entry may exist on
+// disk while its bytes are not resident in memory; it is loaded lazily.
+func (m *Manager) Acquire(ctx context.Context, blockID []byte) (*Lease, error) {
+	for {
+		m.mu.Lock()
+		entry := m.byID[string(blockID)]
+		if entry == nil {
+			m.mu.Unlock()
+			return nil, ErrBlockNotCached
+		}
+		if entry.data == nil {
+			data := make([]byte, m.file.blockSize)
+			meta := entry.meta
+			key := append([]byte(nil), entry.key...)
+			generation := entry.generation
+			m.mu.Unlock()
+			if m.acquireReadHook != nil {
+				m.acquireReadHook()
+			}
+			if err := m.file.GetBlockWithKey(meta, data, key); err != nil {
+				return nil, err
+			}
+			m.mu.Lock()
+			// The slot may have been evicted and reused while the disk read
+			// was in flight. Never install stale bytes into the new entry.
+			if current := m.byPos[meta.Position]; current != entry || entry.generation != generation || string(entry.meta.BlockID) != string(blockID) {
+				m.mu.Unlock()
+				continue
+			}
+			entry.data = data
+		}
+		entry.refs++
+		m.touchLocked(entry)
+		lease := &Lease{manager: m, entry: entry, Data: entry.data}
+		m.mu.Unlock()
+		return lease, nil
+	}
+}
+
+// Ensure returns a lease for blockID, fetching it through fetch when it is
+// absent from the persistent cache. The returned Position is the official
+// cachefile slot to place in READ_REPLY's 1-based block map.
+func (m *Manager) Ensure(ctx context.Context, meta BlockMeta, fetch func(context.Context) ([]byte, error)) (*Lease, error) {
+	if len(meta.BlockID) > 0 {
+		if lease, err := m.Acquire(ctx, meta.BlockID); err == nil {
+			return lease, nil
+		}
+	}
+	data, err := fetch(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return m.Put(ctx, meta, data)
+}
+
+func (m *Manager) EnsureSecure(ctx context.Context, meta BlockMeta, key []byte, fetch func(context.Context) ([]byte, error)) (*Lease, error) {
+	if len(meta.BlockID) > 0 {
+		if lease, err := m.Acquire(ctx, meta.BlockID); err == nil {
+			return lease, nil
+		}
+	}
+	data, err := fetch(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return m.PutSecure(ctx, meta, data, key)
+}
+
+// Position returns the current cachefile slot for a block without acquiring
+// a client lease. It is used to construct an official READ_REPLY map.
+func (m *Manager) Position(blockID []byte) (int64, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	e := m.byID[string(blockID)]
+	if e == nil || e.data == nil {
+		return 0, false
+	}
+	return e.meta.Position, true
+}
+
+func (m *Manager) Stats() (slots, resident, pinned int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	slots = len(m.byPos)
+	for _, e := range m.byPos {
+		if e.data != nil {
+			resident++
+		}
+		if e.refs > 0 {
+			pinned++
+		}
+	}
+	return
+}
+
+func (m *Manager) allocateLocked() int64 {
+	for pos := int64(0); pos < m.nextPos; pos++ {
+		if m.byPos[pos] == nil {
+			return pos
+		}
+	}
+	pos := m.nextPos
+	m.nextPos++
+	return pos
+}
+
+func (m *Manager) touchLocked(e *runtimeEntry) {
+	if e.elem == nil {
+		e.elem = m.lru.PushFront(e)
+		return
+	}
+	m.lru.MoveToFront(e.elem)
+}
+
+func (m *Manager) evictOneLocked() (*runtimeEntry, error) {
+	for el := m.lru.Back(); el != nil; el = el.Prev() {
+		e := el.Value.(*runtimeEntry)
+		if e.refs != 0 {
+			continue
+		}
+		if len(e.meta.BlockID) > 0 {
+			delete(m.byID, string(e.meta.BlockID))
+		}
+		e.meta.BlockID = nil
+		e.meta.Container = nil
+		e.data = nil
+		m.generation++
+		e.generation = m.generation
+		m.lru.MoveToFront(el)
+		return e, nil
+	}
+	return nil, fmt.Errorf("%w: %d entries", ErrAllBlocksPinned, len(m.byPos))
+}
+
+func pad(data []byte, n int) []byte { out := make([]byte, n); copy(out, data); return out }

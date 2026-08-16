@@ -1,0 +1,84 @@
+package s3_test
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/eslizn/cbs/cloud/backend/backendtest"
+	"github.com/eslizn/cbs/cloud/backend/s3"
+)
+
+// requireS3 returns a fresh Backend configured against an env-supplied
+// S3-compatible endpoint, or skips the test if the environment is not
+// set up. Recognised env vars (set them in CI / dev shell):
+//
+//	S3_TEST_ENDPOINT       MinIO/R2 endpoint URL (e.g. http://localhost:9000)
+//	S3_TEST_REGION         e.g. us-east-1 (MinIO doesn't care)
+//	S3_TEST_BUCKET         existing bucket name
+//	S3_TEST_ACCESS_KEY_ID  static creds
+//	S3_TEST_SECRET_KEY     static creds
+//	S3_TEST_PATH_STYLE     "1" to enable path-style addressing (MinIO needs it)
+//
+// Each test allocates its own KeyPrefix so parallel runs don't collide.
+func requireS3(t *testing.T) *s3.Backend {
+	t.Helper()
+	endpoint := os.Getenv("S3_TEST_ENDPOINT")
+	bucket := os.Getenv("S3_TEST_BUCKET")
+	if endpoint == "" || bucket == "" {
+		t.Skipf("S3_TEST_ENDPOINT / S3_TEST_BUCKET not set; skipping S3 contract tests")
+	}
+
+	prefix := uniquePrefix(t)
+	cfg := s3.Config{
+		Region:         envOr("S3_TEST_REGION", "us-east-1"),
+		Bucket:         bucket,
+		Endpoint:       endpoint,
+		AWSAccessKeyID: os.Getenv("S3_TEST_ACCESS_KEY_ID"),
+		AWSSecretKey:   os.Getenv("S3_TEST_SECRET_KEY"),
+		UsePathStyle:   os.Getenv("S3_TEST_PATH_STYLE") == "1",
+		KeyPrefix:      prefix,
+		HTTPTimeout:    30 * time.Second,
+	}
+	bk, err := s3.New(context.Background(), cfg)
+	require.NoError(t, err)
+
+	t.Cleanup(func() {
+		// Best-effort cleanup of objects we wrote during the test run.
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		for info, err := range bk.List(ctx, "") {
+			if err != nil {
+				return
+			}
+			_ = bk.Delete(ctx, info.Key)
+		}
+	})
+	return bk
+}
+
+func uniquePrefix(t *testing.T) string {
+	var rnd [8]byte
+	_, _ = rand.Read(rnd[:])
+	return "cbs-test-" + hex.EncodeToString(rnd[:]) + "/"
+}
+
+func envOr(key, fallback string) string {
+	v := os.Getenv(key)
+	if v == "" {
+		return fallback
+	}
+	return v
+}
+
+// TestS3_Contract runs the shared backend contract suite against a live
+// S3-compatible endpoint. Skipped by default; set S3_TEST_ENDPOINT etc.
+func TestS3_Contract(t *testing.T) {
+	bk := requireS3(t)
+	backendtest.RunContract(t, bk)
+}

@@ -1,0 +1,37 @@
+# Build artifacts
+/cbs
+/bin/
+/dist/
+
+# Go test artifacts
+*.test
+*.out
+*.prof
+coverage.txt
+
+# Vendored conformance corpus (these are test inputs, not binaries).
+!internal/conformance/corpus/testdata/
+!internal/conformance/corpus/testdata/**/*.test
+
+# Benchmark results (generated output lives under tmp/)
+/benchcmp/results/
+/tmp/benchcmp/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Local development
+/tmp/
+.env
+.env.local
+
+# Debug binaries
+debug*
+__debug*

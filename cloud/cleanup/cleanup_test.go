@@ -1,0 +1,317 @@
+package cleanup_test
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/eslizn/cbs/cloud/backend"
+	fsbk "github.com/eslizn/cbs/cloud/backend/fs"
+	"github.com/eslizn/cbs/cloud/cleanup"
+	"github.com/eslizn/cbs/cloud/manifest"
+)
+
+// idHex generates a deterministic 24-byte BlockID from a label.
+func idHex(label byte) manifest.BlockID {
+	out := make(manifest.BlockID, 24)
+	for i := range out {
+		out[i] = label
+	}
+	return out
+}
+
+type conflictManifestCAS struct {
+	backend.Backend
+	cancel  context.CancelFunc
+	deletes int
+}
+
+func (b *conflictManifestCAS) PutIfMatch(ctx context.Context, key string, body io.Reader,
+	opts backend.PutOptions, ifMatch backend.ETag) (backend.ETag, error) {
+	if key == manifest.ManifestFile {
+		if b.cancel != nil {
+			b.cancel()
+		}
+		return "", backend.ErrPreconditionFailed
+	}
+	return b.Backend.PutIfMatch(ctx, key, body, opts, ifMatch)
+}
+
+func (b *conflictManifestCAS) Delete(ctx context.Context, key string) error {
+	if strings.HasSuffix(key, ".bcv") && key != manifest.ManifestFile && key != manifest.KVFile && key != "cleanup-lock.bcv" {
+		b.deletes++
+	}
+	return b.Backend.Delete(ctx, key)
+}
+
+func putManifest(t *testing.T, b backend.Backend, m *manifest.Manifest) {
+	t.Helper()
+	enc, err := m.Encode()
+	require.NoError(t, err)
+	etag, err := b.Put(context.Background(), manifest.ManifestFile,
+		bytes.NewReader(enc), backend.PutOptions{ContentLength: int64(len(enc))})
+	require.NoError(t, err)
+	m.ETag = string(etag)
+}
+
+func putBlock(t *testing.T, b backend.Backend, id manifest.BlockID) {
+	t.Helper()
+	body := make([]byte, 16)
+	copy(body, id)
+	_, err := b.Put(context.Background(), id.Filename(),
+		bytes.NewReader(body), backend.PutOptions{ContentLength: int64(len(body))})
+	require.NoError(t, err)
+}
+
+func TestCleanup_DeletesExpiredDelBlocks(t *testing.T) {
+	dir := t.TempDir()
+	b, err := fsbk.New(dir)
+	require.NoError(t, err)
+
+	live := idHex('L')
+	expired := idHex('E')
+	putBlock(t, b, live)
+	putBlock(t, b, expired)
+
+	now := time.Now()
+	expiredEntry := manifest.GCEntry{
+		BlockID: expired,
+		Time:    uint64(now.Add(-2 * time.Hour).UnixMilli()),
+	}
+	m := &manifest.Manifest{
+		Version: manifest.Version, BlockSize: 4096, NameBytes: 24, MaxDbID: 1,
+		DBs: []manifest.DB{{
+			DbID: 1, Version: 1, Name: "app",
+			BlocksOrig: []manifest.BlockID{live},
+		}},
+		DelBlocks: []manifest.GCEntry{expiredEntry},
+	}
+	putManifest(t, b, m)
+
+	stats, err := cleanup.Run(context.Background(), b, cleanup.Options{
+		Now: func() time.Time { return now },
+	})
+	require.NoError(t, err)
+	require.Equal(t, 1, stats.DelEntriesCleared)
+
+	_, err = b.Get(context.Background(), expired.Filename())
+	require.ErrorIs(t, err, backend.ErrNotFound, "expired block must be deleted")
+	_, err = b.Get(context.Background(), live.Filename())
+	require.NoError(t, err, "live block must remain")
+}
+
+func TestCleanup_DoesNotDeleteBlockWhenManifestCASConflicts(t *testing.T) {
+	dir := t.TempDir()
+	base, err := fsbk.New(dir)
+	require.NoError(t, err)
+
+	expired := idHex('C')
+	putBlock(t, base, expired)
+	now := time.Now()
+	putManifest(t, base, &manifest.Manifest{
+		Version: manifest.Version, BlockSize: 4096, NameBytes: 24, MaxDbID: 1,
+		DBs:       []manifest.DB{{DbID: 1, Version: 1, Name: "app"}},
+		DelBlocks: []manifest.GCEntry{{BlockID: expired, Time: uint64(now.Add(-time.Hour).UnixMilli())}},
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	b := &conflictManifestCAS{Backend: base, cancel: cancel}
+	_, err = cleanup.Run(ctx, b, cleanup.Options{Now: func() time.Time { return now }})
+	require.ErrorIs(t, err, context.Canceled)
+	require.Equal(t, 0, b.deletes, "CAS conflict must happen before any block deletion")
+	_, err = base.Get(context.Background(), expired.Filename())
+	require.NoError(t, err, "block must remain when manifest CAS did not land")
+}
+
+func TestCleanup_HonoursGracePeriod(t *testing.T) {
+	dir := t.TempDir()
+	b, _ := fsbk.New(dir)
+
+	pending := idHex('P')
+	putBlock(t, b, pending)
+
+	now := time.Now()
+	pendingEntry := manifest.GCEntry{
+		BlockID: pending,
+		Time:    uint64(now.Add(-30 * time.Second).UnixMilli()),
+	}
+	m := &manifest.Manifest{
+		Version: manifest.Version, BlockSize: 4096, NameBytes: 24, MaxDbID: 1,
+		DBs:       []manifest.DB{{DbID: 1, Version: 1, Name: "app"}},
+		DelBlocks: []manifest.GCEntry{pendingEntry},
+	}
+	putManifest(t, b, m)
+
+	stats, err := cleanup.Run(context.Background(), b, cleanup.Options{
+		GracePeriod: 60 * time.Second,
+		Now:         func() time.Time { return now },
+	})
+	require.NoError(t, err)
+	require.Equal(t, 0, stats.DelEntriesCleared, "still within grace period")
+
+	_, err = b.Get(context.Background(), pending.Filename())
+	require.NoError(t, err)
+}
+
+func TestCleanup_FindsAndDeletesStrayBlocks(t *testing.T) {
+	dir := t.TempDir()
+	b, _ := fsbk.New(dir)
+
+	live := idHex('L')
+	stray := idHex('S')
+	putBlock(t, b, live)
+	putBlock(t, b, stray)
+
+	m := &manifest.Manifest{
+		Version: manifest.Version, BlockSize: 4096, NameBytes: 24, MaxDbID: 1,
+		DBs: []manifest.DB{{
+			DbID: 1, Version: 1, Name: "app",
+			BlocksOrig: []manifest.BlockID{live},
+		}},
+	}
+	putManifest(t, b, m)
+
+	stats, err := cleanup.Run(context.Background(), b, cleanup.Options{})
+	require.NoError(t, err)
+	require.Equal(t, 1, stats.StrayBlocksFound)
+	require.Equal(t, 1, stats.StrayBlocksDeleted)
+
+	_, err = b.Get(context.Background(), stray.Filename())
+	require.ErrorIs(t, err, backend.ErrNotFound)
+	_, err = b.Get(context.Background(), live.Filename())
+	require.NoError(t, err)
+}
+
+func TestCleanup_DryRun(t *testing.T) {
+	dir := t.TempDir()
+	b, _ := fsbk.New(dir)
+	stray := idHex('S')
+	putBlock(t, b, stray)
+	m := &manifest.Manifest{
+		Version: manifest.Version, BlockSize: 4096, NameBytes: 24, MaxDbID: 1,
+		DBs: []manifest.DB{{DbID: 1, Version: 1, Name: "app"}},
+	}
+	putManifest(t, b, m)
+
+	stats, err := cleanup.Run(context.Background(), b, cleanup.Options{DryRun: true})
+	require.NoError(t, err)
+	require.Equal(t, 1, stats.StrayBlocksFound)
+	require.Equal(t, 1, stats.StrayBlocksDeleted, "DryRun still reports counts")
+
+	_, err = b.Get(context.Background(), stray.Filename())
+	require.NoError(t, err, "DryRun must not actually delete")
+}
+
+func TestCleanup_LockExclusion(t *testing.T) {
+	dir := t.TempDir()
+	b, _ := fsbk.New(dir)
+	m := &manifest.Manifest{
+		Version: manifest.Version, BlockSize: 4096, NameBytes: 24, MaxDbID: 1,
+		DBs: []manifest.DB{{DbID: 1, Version: 1, Name: "app"}},
+	}
+	putManifest(t, b, m)
+
+	// Plant a non-expired lock.
+	now := time.Now()
+	body := []byte(`9999999999999` + "\nimpostor")
+	_, err := b.Put(context.Background(), "cleanup-lock.bcv",
+		bytes.NewReader(body), backend.PutOptions{})
+	require.NoError(t, err)
+
+	_, err = cleanup.Run(context.Background(), b, cleanup.Options{
+		Now: func() time.Time { return now },
+	})
+	require.ErrorIs(t, err, cleanup.ErrCleanupRunning)
+}
+
+func TestCleanup_StaleLockStolen(t *testing.T) {
+	dir := t.TempDir()
+	b, _ := fsbk.New(dir)
+	m := &manifest.Manifest{
+		Version: manifest.Version, BlockSize: 4096, NameBytes: 24, MaxDbID: 1,
+		DBs: []manifest.DB{{DbID: 1, Version: 1, Name: "app"}},
+	}
+	putManifest(t, b, m)
+
+	// Plant an EXPIRED lock (Until = 1 second after epoch).
+	body := []byte(`1000` + "\ndead-process")
+	_, err := b.Put(context.Background(), "cleanup-lock.bcv",
+		bytes.NewReader(body), backend.PutOptions{})
+	require.NoError(t, err)
+
+	now := time.Now()
+	stats, err := cleanup.Run(context.Background(), b, cleanup.Options{
+		Now: func() time.Time { return now },
+	})
+	require.NoError(t, err)
+	require.NotNil(t, stats)
+}
+
+func TestCleanup_BatchSize_Splits(t *testing.T) {
+	dir := t.TempDir()
+	b, _ := fsbk.New(dir)
+
+	// 5 stray blocks.
+	for i := byte('A'); i <= 'E'; i++ {
+		putBlock(t, b, idHex(i))
+	}
+	m := &manifest.Manifest{
+		Version: manifest.Version, BlockSize: 4096, NameBytes: 24, MaxDbID: 1,
+		DBs: []manifest.DB{{DbID: 1, Version: 1, Name: "app"}},
+	}
+	putManifest(t, b, m)
+
+	var batchCount int
+	stats, err := cleanup.Run(context.Background(), b, cleanup.Options{
+		BatchSize:        2,
+		MaxObjectsPerRun: 0, // default 1024
+		BatchPause:       1 * time.Millisecond,
+		Progress: func(s *cleanup.Stats) {
+			batchCount = s.BatchesProcessed
+		},
+	})
+	require.NoError(t, err)
+	require.Equal(t, 5, stats.StrayBlocksDeleted)
+	require.GreaterOrEqual(t, batchCount, 3, "at least 3 batches for 5 strays at BatchSize=2")
+}
+
+func TestCleanup_Idempotent_NothingToDo(t *testing.T) {
+	dir := t.TempDir()
+	b, _ := fsbk.New(dir)
+	m := &manifest.Manifest{
+		Version: manifest.Version, BlockSize: 4096, NameBytes: 24, MaxDbID: 1,
+		DBs: []manifest.DB{{DbID: 1, Version: 1, Name: "app"}},
+	}
+	putManifest(t, b, m)
+
+	stats, err := cleanup.Run(context.Background(), b, cleanup.Options{})
+	require.NoError(t, err)
+	require.Equal(t, 0, stats.StrayBlocksDeleted)
+	require.Equal(t, 0, stats.DelEntriesCleared)
+}
+
+func TestCleanup_LockReleasedAfterRun(t *testing.T) {
+	dir := t.TempDir()
+	b, _ := fsbk.New(dir)
+	m := &manifest.Manifest{
+		Version: manifest.Version, BlockSize: 4096, NameBytes: 24, MaxDbID: 1,
+		DBs: []manifest.DB{{DbID: 1, Version: 1, Name: "app"}},
+	}
+	putManifest(t, b, m)
+
+	_, err := cleanup.Run(context.Background(), b, cleanup.Options{})
+	require.NoError(t, err)
+
+	// lock should be gone.
+	_, err = b.Get(context.Background(), "cleanup-lock.bcv")
+	require.ErrorIs(t, err, backend.ErrNotFound)
+}
+
+// silence unused imports if the test file shrinks later.
+var _ = io.EOF
+var _ = strings.NewReader

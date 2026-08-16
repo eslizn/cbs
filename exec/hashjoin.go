@@ -1,0 +1,332 @@
+// Package exec — Hash Join operator.
+//
+// HashJoin implements an equi-join: it builds a hash table from the right
+// child, then probes it with rows from the left child. Uses int64 hash
+// keys for single-column integer equi-joins, falling back to string keys.
+//
+// Complexity: O(|left| + |right|) instead of nested loop's O(|left| × |right|).
+package exec
+
+import (
+	"context"
+	"math"
+
+	"github.com/eslizn/cbs/engine/format"
+	valuecmp "github.com/eslizn/cbs/engine/value"
+	"github.com/eslizn/cbs/sql/ast"
+)
+
+type HashJoin struct {
+	Left, Right Iterator
+	LeftKeys    []int
+	RightKeys   []int
+
+	schema   *Schema
+	hashInt  map[int64]hashBucket // fast path: int64 keys → row chain
+	hashStr  map[string]hashBucket
+	intKey   bool
+	probeRow *Row // reusable single-match result
+
+	// The build side is stored in chunked arenas.  The old
+	// map[key][][]Value shape allocated one Value slice and one bucket slice
+	// per input row (thousands of allocations for a modest join).  Entries
+	// keep offsets into valueBlocks and are linked per hash bucket, preserving
+	// right-input order without per-bucket slice allocations.
+	valueBlocks [][]format.Value
+	entries     []hashEntry
+	// Lazy materialization state.
+	curLeft    []format.Value // current left row values being probed
+	matchEntry int            // 1-based index into entries; 0 means none
+
+	// Reusable selected-value buffer for canonical composite keys.
+	keyValues   []format.Value
+	rightClosed bool
+}
+
+type hashBucket struct {
+	head int // 1-based entry index
+	tail int // 1-based entry index
+}
+
+type hashEntry struct {
+	block int
+	off   int
+	len   int
+	next  int // 1-based entry index
+}
+
+func NewHashJoin(left, right Iterator, lKeys, rKeys []int) *HashJoin {
+	lNames := left.Schema().Names
+	rNames := right.Schema().Names
+	names := make([]string, 0, len(lNames)+len(rNames))
+	names = append(names, lNames...)
+	names = append(names, rNames...)
+	return &HashJoin{
+		Left: left, Right: right,
+		LeftKeys: lKeys, RightKeys: rKeys,
+		schema: &Schema{Names: names},
+	}
+}
+
+func (h *HashJoin) Schema() *Schema { return h.schema }
+
+func (h *HashJoin) Open(ctx context.Context) error {
+	h.hashInt = nil
+	h.hashStr = nil
+	h.probeRow = nil
+	h.valueBlocks = nil
+	h.entries = make([]hashEntry, 0, 128)
+	h.matchEntry = 0
+	h.curLeft = nil
+	h.rightClosed = false
+	if err := h.Left.Open(ctx); err != nil {
+		return err
+	}
+	if err := h.build(ctx); err != nil {
+		_ = h.Left.Close(ctx)
+		return err
+	}
+	return nil
+}
+
+func (h *HashJoin) Close(ctx context.Context) error {
+	if err := h.Left.Close(ctx); err != nil {
+		return err
+	}
+	if h.Right != nil && !h.rightClosed {
+		h.Right.Close(ctx)
+		h.rightClosed = true
+	}
+	h.hashInt = nil
+	h.hashStr = nil
+	h.probeRow = nil
+	h.valueBlocks = nil
+	h.entries = nil
+	h.matchEntry = 0
+	return nil
+}
+
+func (h *HashJoin) Next(ctx context.Context) (*Row, error) {
+	for {
+		// Drain the current bucket chain first (lazy materialization).
+		if h.matchEntry != 0 {
+			e := h.entries[h.matchEntry-1]
+			h.matchEntry = e.next
+			rVals := h.valueBlocks[e.block][e.off : e.off+e.len]
+			h.probeRow = h.buildJoined(h.probeRow, h.curLeft, rVals)
+			return h.probeRow, nil
+		}
+
+		lRow, err := h.Left.Next(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if lRow == nil {
+			return nil, nil
+		}
+
+		if h.intKey {
+			key, ok := h.intKeyValue(lRow.Values, h.LeftKeys)
+			if ok {
+				h.matchEntry = h.hashInt[key].head
+			}
+		}
+		if h.matchEntry == 0 && h.hashStr != nil {
+			key, ok := h.encodeKey(lRow.Values, h.LeftKeys)
+			if ok {
+				h.matchEntry = h.hashStr[key].head
+			}
+		}
+		if h.matchEntry == 0 {
+			continue
+		}
+		h.curLeft = lRow.Values
+	}
+}
+
+func (h *HashJoin) buildJoined(dst *Row, left, right []format.Value) *Row {
+	need := len(left) + len(right)
+	if dst == nil || cap(dst.Values) < need {
+		v := make([]format.Value, 0, need)
+		v = append(v, left...)
+		v = append(v, right...)
+		return &Row{Values: v}
+	}
+	dst.Values = dst.Values[:0]
+	dst.Values = append(dst.Values, left...)
+	dst.Values = append(dst.Values, right...)
+	return dst
+}
+
+func (h *HashJoin) build(ctx context.Context) error {
+	if err := h.Right.Open(ctx); err != nil {
+		return err
+	}
+	// Ensure Right is closed on error.
+	defer func() {
+		if h.Right != nil && !h.rightClosed {
+			h.Right.Close(ctx)
+			h.rightClosed = true
+		}
+	}()
+	first := true
+	var useStr bool
+
+	for {
+		r, err := h.Right.Next(ctx)
+		if err != nil {
+			return err
+		}
+		if r == nil {
+			break
+		}
+		entry := h.storeRightRow(r.Values)
+
+		if first {
+			if len(h.LeftKeys) == 1 {
+				if _, ok := h.intKeyValue(r.Values, h.RightKeys); ok {
+					h.intKey = true
+					h.hashInt = make(map[int64]hashBucket, 256)
+				} else {
+					useStr = true
+				}
+			} else {
+				useStr = true
+			}
+			if useStr {
+				h.hashStr = make(map[string]hashBucket, 256)
+			}
+			first = false
+		}
+
+		if h.intKey {
+			k, ok := h.intKeyValue(r.Values, h.RightKeys)
+			if ok {
+				h.appendInt(k, entry)
+			} else {
+				// Non-int value (e.g. NULL) in a column that previously
+				// had int keys — lazy-init the string hash and store there.
+				if h.hashStr == nil {
+					h.hashStr = make(map[string]hashBucket, 256)
+				}
+				if key, ok := h.encodeKey(r.Values, h.RightKeys); ok {
+					h.appendString(key, entry)
+				}
+			}
+		} else {
+			if k, ok := h.encodeKey(r.Values, h.RightKeys); ok {
+				h.appendString(k, entry)
+			}
+		}
+	}
+	if !h.rightClosed {
+		h.Right.Close(ctx)
+		h.rightClosed = true
+	}
+	return nil
+}
+
+const hashJoinBlockRows = 128
+
+func (h *HashJoin) storeRightRow(values []format.Value) hashEntry {
+	if len(h.valueBlocks) == 0 {
+		h.valueBlocks = append(h.valueBlocks, make([]format.Value, 0, max(len(values)*hashJoinBlockRows, len(values))))
+	}
+	blockIdx := len(h.valueBlocks) - 1
+	block := h.valueBlocks[blockIdx]
+	if cap(block)-len(block) < len(values) {
+		block = make([]format.Value, 0, max(len(values)*hashJoinBlockRows, len(values)))
+		h.valueBlocks = append(h.valueBlocks, block)
+		blockIdx++
+	}
+	off := len(block)
+	for _, value := range values {
+		block = append(block, CloneValue(value))
+	}
+	h.valueBlocks[blockIdx] = block
+	return hashEntry{block: blockIdx, off: off, len: len(values)}
+}
+
+func (h *HashJoin) appendInt(key int64, entry hashEntry) {
+	b := h.hashInt[key]
+	h.appendEntry(&b, entry)
+	h.hashInt[key] = b
+}
+
+func (h *HashJoin) appendString(key string, entry hashEntry) {
+	b := h.hashStr[key]
+	h.appendEntry(&b, entry)
+	h.hashStr[key] = b
+}
+
+func (h *HashJoin) appendEntry(b *hashBucket, entry hashEntry) {
+	h.entries = append(h.entries, entry)
+	idx := len(h.entries) // 1-based
+	if b.tail == 0 {
+		b.head = idx
+	} else {
+		h.entries[b.tail-1].next = idx
+	}
+	b.tail = idx
+}
+
+func (h *HashJoin) intKeyValue(values []format.Value, cols []int) (int64, bool) {
+	ci := cols[0]
+	if ci < 0 || ci >= len(values) {
+		return 0, false
+	}
+	v := values[ci]
+	if v.Kind == format.ValueInt {
+		return v.Int, true
+	}
+	if v.Kind == format.ValueFloat && !math.IsNaN(v.Float) && v.Float >= -9223372036854775808.0 && v.Float < 9223372036854775808.0 {
+		i := int64(v.Float)
+		if float64(i) == v.Float {
+			return i, true
+		}
+	}
+	return 0, false
+}
+
+func (h *HashJoin) encodeKey(values []format.Value, cols []int) (string, bool) {
+	h.keyValues = h.keyValues[:0]
+	for _, ci := range cols {
+		if ci < 0 || ci >= len(values) {
+			return "", false
+		}
+		h.keyValues = append(h.keyValues, values[ci])
+	}
+	return valuecmp.JoinKey(h.keyValues)
+}
+
+func CanHashJoin(on ast.Expr, leftBase, rightBase int) (lKeys, rKeys []int, ok bool) {
+	for {
+		p, ok := on.(*ast.ParenExpr)
+		if !ok {
+			break
+		}
+		on = p.Expr
+	}
+	be, ok := on.(*ast.BinaryOp)
+	if !ok || be.Op != "=" {
+		return nil, nil, false
+	}
+	lCol, ok := be.Left.(*ast.ColumnRef)
+	if !ok || lCol.Resolved == nil {
+		return nil, nil, false
+	}
+	rCol, ok := be.Right.(*ast.ColumnRef)
+	if !ok || rCol.Resolved == nil {
+		return nil, nil, false
+	}
+	li := lCol.Resolved.SlotIndex
+	ri := rCol.Resolved.SlotIndex
+
+	if (li < rightBase) == (ri < rightBase) {
+		return nil, nil, false
+	}
+	if li < rightBase {
+		return []int{li - leftBase}, []int{ri - rightBase}, true
+	}
+	return []int{ri - leftBase}, []int{li - rightBase}, true
+}
