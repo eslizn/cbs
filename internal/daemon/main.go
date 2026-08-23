@@ -36,10 +36,7 @@ func DefaultCacheDirectory() string {
 }
 
 // Run starts the daemon and blocks until its server exits.
-func Run(args []string, stdout, stderr io.Writer) error {
-	if stdout == nil {
-		stdout = os.Stdout
-	}
+func Run(args []string, stderr io.Writer) error {
 	if stderr == nil {
 		stderr = os.Stderr
 	}
@@ -50,7 +47,6 @@ func Run(args []string, stdout, stderr io.Writer) error {
 	port := flags.Int("port", 0, "TCP port (default: first available port from 22002)")
 	cacheSize := flags.String("cachesize", "1G", "maximum cache size (for example 1G or 512M)")
 	cacheDir := flags.String("cache-dir", DefaultCacheDirectory(), "shared cache directory")
-	ready := flags.Bool("readymessage", false, "print ready after initialization")
 	if err := flags.Parse(args); err != nil {
 		if err == flag.ErrHelp {
 			return nil
@@ -124,10 +120,7 @@ func Run(args []string, stdout, stderr io.Writer) error {
 	if err := os.WriteFile(filepath.Join(dir, "portnumber.bcv"), []byte(actualAddr), 0o600); err != nil {
 		return err
 	}
-	logger.Info("daemon ready", "addr", actualAddr, "cache_dir", dir)
-	if *ready {
-		fmt.Fprintln(stdout, "ready")
-	}
+	logger.Info("daemon started", "addr", actualAddr, "cache_dir", dir)
 	return (&server.Server{Listener: listener, Handler: svc}).Serve(context.Background())
 }
 

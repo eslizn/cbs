@@ -37,7 +37,7 @@ s3:///path/to/container?db=name&daemon=/path/to/cache daemon 只读容器
 启动共享缓存 daemon：
 
 ```bash
-cbs daemon -readymessage
+cbs daemon
 ```
 
 daemon 默认使用系统临时目录下的 `cbs-daemon` 子目录，也可以通过 `--cache-dir` 显式指定共享缓存目录。

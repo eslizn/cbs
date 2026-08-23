@@ -46,7 +46,7 @@ func TestDaemonCommandValidatesFlagsBeforeStarting(t *testing.T) {
 	cmd.ErrWriter = &bytes.Buffer{}
 	err := cmd.Run(context.Background(), []string{
 		"cbs", "daemon", "--addr", "127.0.0.1", "--port", "1234",
-		"--cachesize", "invalid", "--cache-dir", t.TempDir(), "--readymessage",
+		"--cachesize", "invalid", "--cache-dir", t.TempDir(),
 	})
 	if err == nil || !strings.Contains(err.Error(), "invalid cache size") {
 		t.Fatalf("daemon validation error = %v", err)

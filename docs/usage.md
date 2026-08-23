@@ -58,13 +58,13 @@ _, err = db.Exec("INSERT INTO users(name) VALUES(?)", "alice")
 
 ```bash
 go build -o cbs ./cmd/cbs
-cbs daemon -readymessage
-cbs daemon -readymessage --cache-dir /path/to/cache
+cbs daemon
+cbs daemon --cache-dir /path/to/cache
 ```
 
 不指定 `--cache-dir` 时，daemon 默认使用系统临时目录下的 `cbs-daemon` 子目录。
 
-daemon 的进程日志使用 Go 标准库 `log/slog` 的 text 格式输出到 stderr；CLI 错误遵循 SQLite 客户端风格输出 `Error: <message>`；`--readymessage` 输出的 `ready` 仍是 stdout 上的独立机器就绪信号。
+daemon 的进程日志使用 Go 标准库 `log/slog` 的 text 格式输出到 stderr；CLI 错误遵循 SQLite 客户端风格输出 `Error: <message>`。
 
 客户端使用 `daemon=<cache-directory>` 连接同一目录。daemon 只服务 VFS block
 读取，SQL 仍在客户端执行；`mode=rw`/`rwc` 不允许与 daemon 参数同时使用。

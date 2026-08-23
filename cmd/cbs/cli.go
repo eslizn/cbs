@@ -35,7 +35,6 @@ func newCommand() *cli.Command {
 					&cli.IntFlag{Name: "port", Aliases: []string{"p"}, Value: 0, Usage: "TCP port; 0 selects the first available port in 22002-23001"},
 					&cli.StringFlag{Name: "cachesize", Aliases: []string{"c"}, Value: "1G", Usage: "maximum shared cache size, for example 1G or 512M"},
 					&cli.StringFlag{Name: "cache-dir", Aliases: []string{"d"}, Value: daemonapp.DefaultCacheDirectory(), Usage: "shared cache directory"},
-					&cli.BoolFlag{Name: "readymessage", Aliases: []string{"r"}, Usage: "print ready after the daemon initializes"},
 				},
 				Action: runDaemonCommand,
 			},
@@ -63,10 +62,7 @@ func runDaemonCommand(_ context.Context, cmd *cli.Command) error {
 		"-cachesize", cmd.String("cachesize"),
 		"-cache-dir", cmd.String("cache-dir"),
 	}
-	if cmd.Bool("readymessage") {
-		args = append(args, "-readymessage")
-	}
-	return daemonapp.Run(args, cmd.Root().Writer, cmd.Root().ErrWriter)
+	return daemonapp.Run(args, cmd.Root().ErrWriter)
 }
 
 func runREPL(dsn string) error {
