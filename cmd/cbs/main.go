@@ -24,16 +24,18 @@ import (
 	"database/sql"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"strings"
 	"unicode"
 
 	_ "github.com/eslizn/cbs"
+	"github.com/eslizn/cbs/internal/logging"
 )
 
 func main() {
 	if err := newCommand().Run(context.Background(), os.Args); err != nil {
-		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		logging.New(os.Stderr, slog.LevelInfo, "cbs").Error("command failed", "error", err)
 		os.Exit(1)
 	}
 }

@@ -71,7 +71,7 @@ cbs --log-level debug daemon
 cbs --log-level warn daemon --cache-dir /tmp/cbs-daemon
 ```
 
-daemon 的进程日志使用 Go 标准库 `log/slog` 的 text 格式输出到 stderr；CLI 错误遵循 SQLite 客户端风格输出 `Error: <message>`。
+daemon 和命令级 CLI 错误使用 Go 标准库 `log/slog` 的 text 格式输出到 stderr；进入 client 后的 SQL 执行错误继续遵循 SQLite 客户端风格输出 `Error: <message>`。
 
 客户端使用 `daemon=<cache-directory>` 连接同一目录。daemon 只服务 VFS block
 读取，SQL 仍在客户端执行；`mode=rw`/`rwc` 不允许与 daemon 参数同时使用。
