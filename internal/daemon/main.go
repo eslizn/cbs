@@ -25,6 +25,7 @@ import (
 	"github.com/eslizn/cbs/cloud/backend/s3"
 	"github.com/eslizn/cbs/internal/daemon/server"
 	"github.com/eslizn/cbs/internal/daemon/service"
+	"github.com/eslizn/cbs/internal/logging"
 )
 
 const defaultCacheDirectoryName = "cbs-daemon"
@@ -40,13 +41,13 @@ func Run(args []string, stderr io.Writer) error {
 	if stderr == nil {
 		stderr = os.Stderr
 	}
-	logger := slog.New(slog.NewTextHandler(stderr, nil)).With("component", "daemon")
 	flags := flag.NewFlagSet("daemon", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	addr := flags.String("addr", "127.0.0.1", "IPv4 address for the daemon")
 	port := flags.Int("port", 0, "TCP port (default: first available port from 22002)")
 	cacheSize := flags.String("cachesize", "1G", "maximum cache size (for example 1G or 512M)")
 	cacheDir := flags.String("cache-dir", DefaultCacheDirectory(), "shared cache directory")
+	logLevel := flags.String("log-level", "info", "log level: debug, info, warn, or error")
 	if err := flags.Parse(args); err != nil {
 		if err == flag.ErrHelp {
 			return nil
@@ -55,6 +56,10 @@ func Run(args []string, stderr io.Writer) error {
 	}
 	if flags.NArg() != 0 {
 		return fmt.Errorf("usage: cbs daemon [options]")
+	}
+	logger, err := newDaemonLogger(stderr, *logLevel)
+	if err != nil {
+		return err
 	}
 	dir := *cacheDir
 	size, err := parseSize(*cacheSize)
@@ -120,8 +125,20 @@ func Run(args []string, stderr io.Writer) error {
 	if err := os.WriteFile(filepath.Join(dir, "portnumber.bcv"), []byte(actualAddr), 0o600); err != nil {
 		return err
 	}
-	logger.Info("daemon started", "addr", actualAddr, "cache_dir", dir)
+	logDaemonStarted(logger, actualAddr, dir)
 	return (&server.Server{Listener: listener, Handler: svc}).Serve(context.Background())
+}
+
+func newDaemonLogger(stderr io.Writer, value string) (*slog.Logger, error) {
+	level, err := logging.ParseLevel(value)
+	if err != nil {
+		return nil, err
+	}
+	return logging.New(stderr, level, "daemon"), nil
+}
+
+func logDaemonStarted(logger *slog.Logger, addr, dir string) {
+	logger.Info("daemon started", "addr", addr, "cache_dir", dir)
 }
 
 func listen(addr string, port int) (net.Listener, string, error) {

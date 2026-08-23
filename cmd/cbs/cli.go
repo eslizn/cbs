@@ -23,6 +23,7 @@ func newCommand() *cli.Command {
 		ErrWriter:    os.Stderr,
 		Flags: []cli.Flag{
 			&cli.StringFlag{Name: "source", Aliases: []string{"s"}, Value: ":memory:", Usage: "database path or DSN (default: :memory:)"},
+			&cli.StringFlag{Name: "log-level", Value: "info", Usage: "log level: debug, info, warn, or error"},
 		},
 		Commands: []*cli.Command{
 			{
@@ -61,6 +62,7 @@ func runDaemonCommand(_ context.Context, cmd *cli.Command) error {
 		"-port", strconv.Itoa(cmd.Int("port")),
 		"-cachesize", cmd.String("cachesize"),
 		"-cache-dir", cmd.String("cache-dir"),
+		"-log-level", cmd.String("log-level"),
 	}
 	return daemonapp.Run(args, cmd.Root().ErrWriter)
 }

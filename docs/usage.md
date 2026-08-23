@@ -64,6 +64,13 @@ cbs daemon --cache-dir /path/to/cache
 
 不指定 `--cache-dir` 时，daemon 默认使用系统临时目录下的 `cbs-daemon` 子目录。
 
+全局日志级别默认是 `info`，可通过 `--log-level` 设置为 `debug`、`info`、`warn` 或 `error`：
+
+```bash
+cbs --log-level debug daemon
+cbs --log-level warn daemon --cache-dir /tmp/cbs-daemon
+```
+
 daemon 的进程日志使用 Go 标准库 `log/slog` 的 text 格式输出到 stderr；CLI 错误遵循 SQLite 客户端风格输出 `Error: <message>`。
 
 客户端使用 `daemon=<cache-directory>` 连接同一目录。daemon 只服务 VFS block

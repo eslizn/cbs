@@ -62,3 +62,13 @@ func TestDaemonCommandAllowsDefaultDirectory(t *testing.T) {
 		t.Fatalf("daemon default directory validation = %v", err)
 	}
 }
+
+func TestDaemonCommandRejectsInvalidLogLevel(t *testing.T) {
+	cmd := newCommand()
+	cmd.Writer = &bytes.Buffer{}
+	cmd.ErrWriter = &bytes.Buffer{}
+	err := cmd.Run(context.Background(), []string{"cbs", "--log-level", "verbose", "daemon"})
+	if err == nil || !strings.Contains(err.Error(), "invalid log level") {
+		t.Fatalf("invalid log level error = %v", err)
+	}
+}
