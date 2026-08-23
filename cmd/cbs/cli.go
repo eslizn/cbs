@@ -14,20 +14,22 @@ import (
 
 func newCommand() *cli.Command {
 	return &cli.Command{
-		Name:        "cbs",
-		Usage:       "Cloud Backed SQLite command-line client",
-		Description: "Open a local database or CBS container and execute SQL interactively.\n\nUse the daemon subcommand to start the shared CloudSQLite block-cache daemon.",
-		Suggest:     true,
-		Writer:      os.Stdout,
-		ErrWriter:   os.Stderr,
+		Name:         "cbs",
+		Usage:        "Cloud Backed SQLite command-line client",
+		Description:  "Open a local database or CBS container and execute SQL interactively.\n\nUse the daemon subcommand to start the shared CloudSQLite block-cache daemon.",
+		Suggest:      true,
+		OnUsageError: quietUsageError,
+		Writer:       os.Stdout,
+		ErrWriter:    os.Stderr,
 		Flags: []cli.Flag{
 			&cli.StringFlag{Name: "source", Aliases: []string{"s"}, Value: ":memory:", Usage: "database path or DSN (default: :memory:)"},
 		},
 		Commands: []*cli.Command{
 			{
-				Name:        "daemon",
-				Usage:       "start the CloudSQLite-compatible read-only block-cache daemon",
-				Description: "Serve block-cache protocol requests while SQL remains in client processes.\n\nThe daemon owns the shared cache directory. Use --cache-dir to override the default system temporary directory subdirectory cbs-daemon.",
+				Name:         "daemon",
+				Usage:        "start the CloudSQLite-compatible read-only block-cache daemon",
+				Description:  "Serve block-cache protocol requests while SQL remains in client processes.\n\nThe daemon owns the shared cache directory. Use --cache-dir to override the default system temporary directory subdirectory cbs-daemon.",
+				OnUsageError: quietUsageError,
 				Flags: []cli.Flag{
 					&cli.StringFlag{Name: "addr", Aliases: []string{"a"}, Value: "127.0.0.1", Usage: "IPv4 address to listen on"},
 					&cli.IntFlag{Name: "port", Aliases: []string{"p"}, Value: 0, Usage: "TCP port; 0 selects the first available port in 22002-23001"},
@@ -45,6 +47,10 @@ func newCommand() *cli.Command {
 			return runREPL(cmd.String("source"))
 		},
 	}
+}
+
+func quietUsageError(_ context.Context, _ *cli.Command, err error, _ bool) error {
+	return err
 }
 
 func runDaemonCommand(_ context.Context, cmd *cli.Command) error {
