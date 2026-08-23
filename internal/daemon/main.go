@@ -10,6 +10,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"os"
 	"path/filepath"
@@ -42,6 +43,7 @@ func Run(args []string, stdout, stderr io.Writer) error {
 	if stderr == nil {
 		stderr = os.Stderr
 	}
+	logger := slog.New(slog.NewTextHandler(stderr, nil)).With("component", "daemon")
 	flags := flag.NewFlagSet("daemon", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	addr := flags.String("addr", "127.0.0.1", "IPv4 address for the daemon")
@@ -122,6 +124,7 @@ func Run(args []string, stdout, stderr io.Writer) error {
 	if err := os.WriteFile(filepath.Join(dir, "portnumber.bcv"), []byte(actualAddr), 0o600); err != nil {
 		return err
 	}
+	logger.Info("daemon ready", "addr", actualAddr, "cache_dir", dir)
 	if *ready {
 		fmt.Fprintln(stdout, "ready")
 	}

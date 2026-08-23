@@ -64,6 +64,8 @@ cbs daemon -readymessage --cache-dir /path/to/cache
 
 不指定 `--cache-dir` 时，daemon 默认使用系统临时目录下的 `cbs-daemon` 子目录。
 
+daemon 和 CLI 的诊断日志使用 Go 标准库 `log/slog` 的 text 格式输出到 stderr；`--readymessage` 输出的 `ready` 仍是 stdout 上的独立机器就绪信号。
+
 客户端使用 `daemon=<cache-directory>` 连接同一目录。daemon 只服务 VFS block
 读取，SQL 仍在客户端执行；`mode=rw`/`rwc` 不允许与 daemon 参数同时使用。
 

@@ -24,6 +24,7 @@ import (
 	"database/sql"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"strings"
 	"unicode"
@@ -33,7 +34,7 @@ import (
 
 func main() {
 	if err := newCommand().Run(context.Background(), os.Args); err != nil {
-		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		slog.New(slog.NewTextHandler(os.Stderr, nil)).With("component", "cbs").Error("command failed", "error", err)
 		os.Exit(1)
 	}
 }
