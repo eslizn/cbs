@@ -1,12 +1,20 @@
 # 实施计划
 
+## 当前进度
+
+- Task 1：部分完成，已加入 WAL Snapshot loop-only benchmark 和 `make bench-wal` 入口；driver/exec profile 隔离仍待补齐。
+- Task 2：已完成 copy-on-write WAL page-map、Snapshot 生命周期释放和并发视图回归。
+- Task 3：部分完成，已加入仅针对常量小 LIMIT 的保守 IndexLookup 选择；无 LIMIT 仍保留原 HashJoin/MergeJoin 路径，完整选择性成本模型待后续证据。
+- Task 4：已完成，build arena 已提升为跨查询 `sync.Pool` workspace；JOIN benchmark 已验证收益。
+- Task 6：部分完成 WAL header/frame scratch buffer 复用；Sync/refresh/stat observer 尚未加入。
+
 - [ ] 1. 建立可归因的性能测量层
   - 为 snapshot、index lookup、hash join、table scan 建立预热后的 loop-only benchmark。
   - 添加从 `ResetTimer` 开始、循环结束停止的 profile harness，保留 CPU/alloc profile 路径与场景元数据。
   - 保留现有 cross-driver benchmark，不改变其场景或 baseline 格式。
   - _Requirement: 4, 6_
 
-- [ ] 2. 为 WAL 读视图建立不可变索引边界
+- [x] 2. 为 WAL 读视图建立不可变索引边界
   - 定义带 WAL file epoch 的不可变 `committedIndex`，并让 Snapshot 捕获该索引而不复制 page map。
   - 将 commit、refresh、reset/reopen 的索引替换集中在 WAL mutex 下；维护 Snapshot 的 statement 一致性。
   - 增加 checkpoint/reopen 与并发长期读视图测试，覆盖旧文件 epoch 不能泄漏进新 WAL 的情况。
@@ -20,7 +28,7 @@
   - 用现有 `BenchmarkCBS_Select_Join_*` 和隔离 benchmark 验证计划和性能。
   - _Requirement: 2, 6, 7_
 
-- [ ] 4. 有界复用 HashJoin build 工作区
+- [x] 4. 有界复用 HashJoin build 工作区
   - 将 value、byte、entry arenas 改为 reset-and-reuse，并实现内存上限与超限释放。
   - 保持 TEXT/BLOB 复制、输出顺序和重复 key bucket 语义；为 reopen/close 与大值场景添加测试。
   - 在 HashJoin benchmark 中记录 build rows、retained bytes、B/op 和 allocs/op。

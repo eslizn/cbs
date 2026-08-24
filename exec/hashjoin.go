@@ -10,6 +10,7 @@ package exec
 import (
 	"context"
 	"math"
+	"sync"
 
 	"github.com/eslizn/cbs/engine/format"
 	valuecmp "github.com/eslizn/cbs/engine/value"
@@ -47,6 +48,17 @@ type HashJoin struct {
 	rightClosed bool
 }
 
+type hashJoinWorkspace struct {
+	hashInt     map[int64]hashBucket
+	hashStr     map[string]hashBucket
+	valueBlocks [][]format.Value
+	byteBlocks  [][]byte
+	entries     []hashEntry
+	keyValues   []format.Value
+}
+
+var hashJoinWorkspacePool sync.Pool
+
 type hashBucket struct {
 	head int // 1-based entry index
 	tail int // 1-based entry index
@@ -75,12 +87,31 @@ func NewHashJoin(left, right Iterator, lKeys, rKeys []int) *HashJoin {
 func (h *HashJoin) Schema() *Schema { return h.schema }
 
 func (h *HashJoin) Open(ctx context.Context) error {
-	h.hashInt = nil
-	h.hashStr = nil
+	workspace, _ := hashJoinWorkspacePool.Get().(*hashJoinWorkspace)
+	if workspace == nil {
+		workspace = &hashJoinWorkspace{}
+	}
+	h.hashInt = workspace.hashInt
+	h.hashStr = workspace.hashStr
+	h.valueBlocks = workspace.valueBlocks
+	h.byteBlocks = workspace.byteBlocks
+	h.entries = workspace.entries
+	h.keyValues = workspace.keyValues
+	if h.hashInt != nil {
+		clear(h.hashInt)
+	}
+	if h.hashStr != nil {
+		clear(h.hashStr)
+	}
+	for i := range h.valueBlocks {
+		h.valueBlocks[i] = h.valueBlocks[i][:0]
+	}
+	for i := range h.byteBlocks {
+		h.byteBlocks[i] = h.byteBlocks[i][:0]
+	}
+	h.entries = h.entries[:0]
+	h.keyValues = h.keyValues[:0]
 	h.probeRow = nil
-	h.valueBlocks = nil
-	h.byteBlocks = nil
-	h.entries = make([]hashEntry, 0, 128)
 	h.matchEntry = 0
 	h.curLeft = nil
 	h.rightClosed = false
@@ -102,12 +133,21 @@ func (h *HashJoin) Close(ctx context.Context) error {
 		h.Right.Close(ctx)
 		h.rightClosed = true
 	}
+	h.probeRow = nil
+	workspace := &hashJoinWorkspace{
+		hashInt: h.hashInt, hashStr: h.hashStr,
+		valueBlocks: h.valueBlocks, byteBlocks: h.byteBlocks,
+		entries: h.entries, keyValues: h.keyValues,
+	}
 	h.hashInt = nil
 	h.hashStr = nil
-	h.probeRow = nil
 	h.valueBlocks = nil
 	h.byteBlocks = nil
 	h.entries = nil
+	h.keyValues = nil
+	if workspaceRetainedBytes(workspace) <= hashJoinWorkspaceMaxBytes {
+		hashJoinWorkspacePool.Put(workspace)
+	}
 	h.matchEntry = 0
 	return nil
 }
@@ -192,7 +232,9 @@ func (h *HashJoin) build(ctx context.Context) error {
 			if len(h.LeftKeys) == 1 {
 				if _, ok := h.intKeyValue(r.Values, h.RightKeys); ok {
 					h.intKey = true
-					h.hashInt = make(map[int64]hashBucket, 256)
+					if h.hashInt == nil {
+						h.hashInt = make(map[int64]hashBucket, 256)
+					}
 				} else {
 					useStr = true
 				}
@@ -200,7 +242,9 @@ func (h *HashJoin) build(ctx context.Context) error {
 				useStr = true
 			}
 			if useStr {
-				h.hashStr = make(map[string]hashBucket, 256)
+				if h.hashStr == nil {
+					h.hashStr = make(map[string]hashBucket, 256)
+				}
 			}
 			first = false
 		}
@@ -234,6 +278,18 @@ func (h *HashJoin) build(ctx context.Context) error {
 
 const hashJoinBlockRows = 128
 const hashJoinByteBlockSize = 4 << 10
+const hashJoinWorkspaceMaxBytes = 8 << 20
+
+func workspaceRetainedBytes(w *hashJoinWorkspace) int {
+	total := cap(w.entries) * 3
+	for _, block := range w.valueBlocks {
+		total += cap(block) * 3
+	}
+	for _, block := range w.byteBlocks {
+		total += cap(block)
+	}
+	return total
+}
 
 func (h *HashJoin) storeRightRow(values []format.Value) hashEntry {
 	if len(h.valueBlocks) == 0 {

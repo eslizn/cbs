@@ -82,7 +82,7 @@ func buildPlan(mainPgr pager.Pager, attached map[string]*attachedDB, a *analyzer
 			return nil, err
 		}
 		idx := 0
-		joined, err := buildFromItem(mainPgr, attached, a.JoinTree, a.Sources, a.ColumnOffsets, &idx, params, cteScans)
+		joined, err := buildFromItem(mainPgr, attached, a.JoinTree, a.Sources, a.ColumnOffsets, &idx, params, cteScans, limitIsSmall(a.Stmt.Limit))
 		if err != nil {
 			return nil, err
 		}
@@ -728,7 +728,7 @@ func buildValuesScan(tbl *analyzer.Table, params *exec.EvalContext) (exec.Iterat
 	return exec.NewValuesScan(rows, colNames), nil
 }
 
-func buildFromItem(mainPgr pager.Pager, attached map[string]*attachedDB, fi ast.FromItem, tables []*analyzer.Table, offsets []int, idx *int, params *exec.EvalContext, cteScans []exec.Iterator) (exec.Iterator, error) {
+func buildFromItem(mainPgr pager.Pager, attached map[string]*attachedDB, fi ast.FromItem, tables []*analyzer.Table, offsets []int, idx *int, params *exec.EvalContext, cteScans []exec.Iterator, preferIndexJoin bool) (exec.Iterator, error) {
 	switch v := fi.(type) {
 	case *ast.SubqueryRef:
 		tbl := tables[*idx]
@@ -792,25 +792,39 @@ func buildFromItem(mainPgr pager.Pager, attached map[string]*attachedDB, fi ast.
 		}
 
 		leftStart := *idx
-		leftIt, err := buildFromItem(mainPgr, attached, physLeft, tables, offsets, idx, params, cteScans)
+		leftIt, err := buildFromItem(mainPgr, attached, physLeft, tables, offsets, idx, params, cteScans, preferIndexJoin)
 		if err != nil {
 			return nil, err
 		}
 		rightStart := *idx
+		var rightIt exec.Iterator
+		if preferIndexJoin && v.Type != ast.JoinFull {
+			if _, ok := physRight.(*ast.TableRef); ok {
+				innerTbl := tables[*idx]
+				il, lookupErr := chooseInnerIndexJoin(mainPgr, attached, innerTbl, *idx, offsets, v.On, params)
+				if lookupErr != nil {
+					return nil, lookupErr
+				}
+				if il != nil {
+					*idx++
+					rightIt = il
+				}
+			}
+		}
 
 		// 1. Try HashJoin for a bounded main-database equi-join.  File-backed
 		// statements now hold a stable WAL snapshot, so repeated build-side
 		// reads are no longer subject to a live WAL refresh.  Keep the
 		// file-backed case bounded because HashJoin has no spill path yet.
 		isInnerJoin := v.Type == ast.JoinInner
-		if isInnerJoin && v.On != nil && rightStart < len(offsets) {
+		if rightIt == nil && isInnerJoin && v.On != nil && rightStart < len(offsets) {
 			lBase := offsets[leftStart]
 			rBase := offsets[rightStart]
 			if lKeys, rKeys, can := exec.CanHashJoin(v.On, lBase, rBase); can {
 				lTable, leftIsMain := physLeft.(*ast.TableRef)
 				rTable, rightIsMain := physRight.(*ast.TableRef)
 				if leftIsMain && rightIsMain && isMainTableRef(lTable) && isMainTableRef(rTable) && hashJoinFitsMemory(mainPgr) {
-					rightIt, err := buildFromItem(mainPgr, attached, physRight, tables, offsets, idx, params, cteScans)
+					rightIt, err := buildFromItem(mainPgr, attached, physRight, tables, offsets, idx, params, cteScans, preferIndexJoin)
 					if err != nil {
 						return nil, err
 					}
@@ -819,7 +833,6 @@ func buildFromItem(mainPgr pager.Pager, attached map[string]*attachedDB, fi ast.
 			}
 		}
 
-		var rightIt exec.Iterator
 		// Large main-database equi-joins without a usable index take the
 		// external sort/merge path below.  It bounds build memory by using the
 		// existing spilling Sort operator instead of retaining all right rows.
@@ -835,7 +848,7 @@ func buildFromItem(mainPgr pager.Pager, attached map[string]*attachedDB, fi ast.
 		}
 		// 2. Try IndexLookup for the inner table (FULL JOIN excluded: it
 		// needs all right rows, not just matching ones).
-		if v.Type != ast.JoinFull {
+		if rightIt == nil && v.Type != ast.JoinFull {
 			if tr, ok := physRight.(*ast.TableRef); ok {
 				innerTbl := tables[*idx]
 				il, err := chooseInnerIndexJoin(mainPgr, attached, innerTbl, *idx, offsets, v.On, params)
@@ -850,7 +863,7 @@ func buildFromItem(mainPgr pager.Pager, attached map[string]*attachedDB, fi ast.
 			}
 		}
 		if rightIt == nil && mergeLeftKey >= 0 {
-			rightIt, err = buildFromItem(mainPgr, attached, physRight, tables, offsets, idx, params, cteScans)
+			rightIt, err = buildFromItem(mainPgr, attached, physRight, tables, offsets, idx, params, cteScans, preferIndexJoin)
 			if err != nil {
 				return nil, err
 			}
@@ -860,7 +873,7 @@ func buildFromItem(mainPgr pager.Pager, attached map[string]*attachedDB, fi ast.
 		}
 		// 3. Fall back to full table scan on right side.
 		if rightIt == nil {
-			rightIt, err = buildFromItem(mainPgr, attached, physRight, tables, offsets, idx, params, cteScans)
+			rightIt, err = buildFromItem(mainPgr, attached, physRight, tables, offsets, idx, params, cteScans, preferIndexJoin)
 			if err != nil {
 				return nil, err
 			}
@@ -874,9 +887,17 @@ func buildFromItem(mainPgr pager.Pager, attached map[string]*attachedDB, fi ast.
 		leftOuter := v.Type == ast.JoinLeft || v.Type == ast.JoinRight || fullOuter
 		return exec.NewNestedLoopJoin(leftIt, rightIt, pred, leftOuter, fullOuter, params), nil
 	case *ast.ParenJoinRef:
-		return buildFromItem(mainPgr, attached, v.Inner, tables, offsets, idx, params, cteScans)
+		return buildFromItem(mainPgr, attached, v.Inner, tables, offsets, idx, params, cteScans, preferIndexJoin)
 	}
 	return nil, fmt.Errorf("driver: unsupported FromItem %T", fi)
+}
+
+// limitIsSmall identifies a conservative case where probing an indexed inner
+// side is preferable to building a full hash table. Parameterized or complex
+// LIMIT expressions remain on the existing cost-neutral plan path.
+func limitIsSmall(e ast.Expr) bool {
+	lit, ok := e.(*ast.Literal)
+	return ok && lit.Kind == ast.LitInt && lit.Int >= 0 && lit.Int <= 64
 }
 
 func columnValueEval(index int) exec.Eval {

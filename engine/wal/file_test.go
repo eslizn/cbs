@@ -13,7 +13,7 @@ import (
 
 const testPageSize = 4096
 
-func openTmpWAL(t *testing.T) (*File, vfs.File) {
+func openTmpWAL(t testing.TB) (*File, vfs.File) {
 	t.Helper()
 	dir := t.TempDir()
 	v := osvfs.New(dir)
@@ -79,6 +79,7 @@ func TestFile_SnapshotRemainsAtCapturedCommit(t *testing.T) {
 
 	snapshot, err := w.Snapshot(ctx)
 	require.NoError(t, err)
+	defer snapshot.Close()
 
 	second := make([]byte, testPageSize)
 	second[0] = 0xB2
@@ -97,6 +98,42 @@ func TestFile_SnapshotRemainsAtCapturedCommit(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, ok)
 	require.Equal(t, byte(0xB2), got[0])
+}
+
+// BenchmarkFile_Snapshot measures statement read-view creation after the WAL
+// index has accumulated a realistic number of committed page entries. The
+// setup is intentionally outside the timed loop so the benchmark isolates
+// snapshot/index work rather than WAL append or sync cost.
+func BenchmarkFile_Snapshot(b *testing.B) {
+	ctx := context.Background()
+	w, _ := openTmpWAL(b)
+	defer w.Close()
+	const pages = 2048
+	page := make([]byte, testPageSize)
+	for i := 0; i < pages; i++ {
+		page[0] = byte(i)
+		commit := uint32(0)
+		if i == pages-1 {
+			commit = pages
+		}
+		if _, err := w.AppendFrame(ctx, uint32(i+1), page, commit); err != nil {
+			b.Fatal(err)
+		}
+	}
+	if _, err := w.Commit(ctx); err != nil {
+		b.Fatal(err)
+	}
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		snapshot, err := w.Snapshot(ctx)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if err := snapshot.Close(); err != nil {
+			b.Fatal(err)
+		}
+	}
 }
 
 func TestFile_MultipleFrames_OneCommit(t *testing.T) {

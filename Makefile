@@ -1,7 +1,7 @@
 # CBS — Cloud Backed SQLite
 # ==========================
 .PHONY: all build install test test-race vet fmt fmtcheck staticcheck govulncheck coverage-gate clean
-.PHONY: bench bench-driver bench-vfs bench-format bench-mem
+.PHONY: bench bench-driver bench-vfs bench-format bench-wal bench-mem
 .PHONY: benchcmp compatibility-perf-gate
 .PHONY: stress stress-batch-insert
 .PHONY: fuzz fuzz-short fuzz-long
@@ -31,6 +31,7 @@ help:
 	@echo "    make bench-driver        e2e INSERT/SELECT benchmarks"
 	@echo "    make bench-vfs           VFS ReadAt throughput"
 	@echo "    make bench-format        varint decode microbenchmarks"
+	@echo "    make bench-wal           WAL snapshot/index benchmarks"
 	@echo "    make bench-mem           benchmarks with memory alloc stats"
 	@echo ""
 	@echo "  Cross-Driver Comparison:"
@@ -112,7 +113,7 @@ BENCHCOUNT ?= 1
 BENCHFLAGS ?= -run=^$$ -bench=. -benchtime=$(BENCHTIME) -count=1
 BENCHCMP_DIR ?= tmp/benchcmp/results
 
-bench: bench-driver bench-vfs bench-format
+bench: bench-driver bench-vfs bench-format bench-wal
 
 bench-driver:
 	go test $(BENCHFLAGS) ./driver/
@@ -123,9 +124,12 @@ bench-vfs:
 bench-format:
 	go test $(BENCHFLAGS) ./engine/format/
 
+bench-wal:
+	go test $(BENCHFLAGS) ./engine/wal/
+
 # Benchmarks with memory allocation stats (-benchmem).
 bench-mem:
-	go test -run=^$$ -bench=. -benchmem -benchtime=$(BENCHTIME) -count=1 ./driver/ ./vfs/cbs/ ./engine/format/
+	go test -run=^$$ -bench=. -benchmem -benchtime=$(BENCHTIME) -count=1 ./driver/ ./vfs/cbs/ ./engine/format/ ./engine/wal/
 
 # ============================================================================
 # Cross-driver comparison (CBS vs modernc vs ncruces)

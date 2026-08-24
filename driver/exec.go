@@ -2704,7 +2704,7 @@ func (s *Stmt) execUpdateFrom(ctx context.Context, st *ast.UpdateStmt, tbl *anal
 		return nil, fmt.Errorf("update-from: %w", err)
 	}
 	idx := 0
-	joinIt, err := buildFromItem(s.conn.pager, s.attached, ua.JoinTree, ua.Sources, ua.ColumnOffsets, &idx, params, nil)
+	joinIt, err := buildFromItem(s.conn.pager, s.attached, ua.JoinTree, ua.Sources, ua.ColumnOffsets, &idx, params, nil, false)
 	if err != nil {
 		return nil, err
 	}

@@ -326,9 +326,9 @@ func (p *snapshotPager) DataVersion(context.Context) (int64, error) {
 	return int64(p.wal.MxFrame()), nil
 }
 
-// Close deliberately does not close the parent pager or its file; it merely
-// completes the statement-scoped facade.
-func (p *snapshotPager) Close(context.Context) error { return nil }
+// Close releases the statement-scoped WAL index reference without closing
+// the parent pager or its file.
+func (p *snapshotPager) Close(context.Context) error { return p.wal.Close() }
 
 // ReadBTreePage preserves the optional pager cache interface used by B-tree
 // cursors.  WAL-backed pages are decoded per call because their raw buffers

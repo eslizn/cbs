@@ -29,8 +29,10 @@ type File struct {
 	mxFrame uint32
 	// committedSize is the database size in pages recorded by the last
 	// commit marker (SQLite's wal-index nPage); 0 when no commit yet.
-	committedSize uint32
-	pageMap       map[uint32]uint32
+	committedSize   uint32
+	pageMap         map[uint32]uint32
+	pageMapShared   bool
+	activeSnapshots int
 
 	// cksum is the running checksum after folding the last committed
 	// frame. The next AppendFrame chains from here.
@@ -49,6 +51,8 @@ type File struct {
 	// folding that frame into the chain.
 	pendingFrames []pendingFrame
 	pendingChain  []Checksum
+	headerBuf     []byte
+	frameBuf      []byte
 
 	closed bool
 }
@@ -65,6 +69,7 @@ type Snapshot struct {
 	pageMap       map[uint32]uint32
 	mxFrame       uint32
 	committedSize uint32
+	released      bool
 }
 
 // Sentinel errors for runtime use of File.
@@ -106,6 +111,20 @@ func Open(ctx context.Context, file vfs.File, pageSize int) (*File, error) {
 // PageSize returns the WAL's page size.
 func (w *File) PageSize() int { return w.pageSize }
 
+func (w *File) headerScratch() []byte {
+	if cap(w.headerBuf) < HeaderSize {
+		w.headerBuf = make([]byte, HeaderSize)
+	}
+	return w.headerBuf[:HeaderSize]
+}
+
+func (w *File) frameScratch(size int) []byte {
+	if cap(w.frameBuf) < size {
+		w.frameBuf = make([]byte, size)
+	}
+	return w.frameBuf[:size]
+}
+
 // MxFrame returns the count of committed frames. 0 means no committed
 // transaction yet (fresh log). Frame indices are 0-based; the last
 // committed frame is at index MxFrame()-1.
@@ -140,7 +159,7 @@ func (w *File) recover(ctx context.Context) error {
 		return ErrShortBuffer
 	}
 
-	hdrBuf := make([]byte, HeaderSize)
+	hdrBuf := w.headerScratch()
 	if _, err := w.file.ReadAt(ctx, hdrBuf, 0); err != nil {
 		return err
 	}
@@ -155,6 +174,7 @@ func (w *File) recover(ctx context.Context) error {
 	w.header = *h
 	w.cksum = Checksum{S1: h.HeaderCksum1, S2: h.HeaderCksum2}
 	w.pageMap = make(map[uint32]uint32)
+	w.pageMapShared = false
 	w.mxFrame = 0
 	w.scannedFrames = 0
 	w.scanCksum = w.cksum
@@ -179,7 +199,7 @@ func (w *File) scanFramesLocked(ctx context.Context, h *Header) error {
 		return nil
 	}
 	order := byteOrderForMagic(h.Magic)
-	frameBuf := make([]byte, frameSize)
+	frameBuf := w.frameScratch(int(frameSize))
 	pendingMap := make(map[uint32]uint32)
 	c := w.scanCksum
 	for i := w.scannedFrames; i < maxFrames; i++ {
@@ -210,6 +230,7 @@ func (w *File) scanFramesLocked(ctx context.Context, h *Header) error {
 		w.scanCksum = c
 		if fh.CommitSize != 0 {
 			// Commit boundary: promote pendingMap into pageMap.
+			w.ensurePageMapWritableLocked()
 			for k, v := range pendingMap {
 				w.pageMap[k] = v
 			}
@@ -220,6 +241,21 @@ func (w *File) scanFramesLocked(ctx context.Context, h *Header) error {
 		}
 	}
 	return nil
+}
+
+// ensurePageMapWritableLocked detaches the writer's index from active
+// snapshots before a commit mutates it. Read-only statements therefore avoid
+// copying the map on creation while retaining their captured view.
+func (w *File) ensurePageMapWritableLocked() {
+	if !w.pageMapShared {
+		return
+	}
+	next := make(map[uint32]uint32, len(w.pageMap))
+	for pageNo, frame := range w.pageMap {
+		next[pageNo] = frame
+	}
+	w.pageMap = next
+	w.pageMapShared = false
 }
 
 // fileReplacement is the optional interface osvfs.File implements for
@@ -242,7 +278,7 @@ func (w *File) refreshLocked(ctx context.Context) error {
 			return nil // keep the current view on reopen failure
 		}
 	}
-	hdrBuf := make([]byte, HeaderSize)
+	hdrBuf := w.headerScratch()
 	if _, err := w.file.ReadAt(ctx, hdrBuf, 0); err != nil {
 		return nil // header unreadable: keep current view
 	}
@@ -258,6 +294,7 @@ func (w *File) refreshLocked(ctx context.Context) error {
 		w.header = *h
 		w.cksum = Checksum{S1: h.HeaderCksum1, S2: h.HeaderCksum2}
 		w.pageMap = make(map[uint32]uint32)
+		w.pageMapShared = false
 		w.mxFrame = 0
 		w.scannedFrames = 0
 		w.scanCksum = w.cksum
@@ -282,7 +319,7 @@ func (w *File) initFreshLocked(ctx context.Context) error {
 		Salt1:         binary.BigEndian.Uint32(saltBytes[0:4]),
 		Salt2:         binary.BigEndian.Uint32(saltBytes[4:8]),
 	}
-	hdrBuf := make([]byte, HeaderSize)
+	hdrBuf := w.headerScratch()
 	if err := w.header.Encode(hdrBuf); err != nil {
 		return err
 	}
@@ -295,6 +332,7 @@ func (w *File) initFreshLocked(ctx context.Context) error {
 	w.cksum = Checksum{S1: w.header.HeaderCksum1, S2: w.header.HeaderCksum2}
 	w.mxFrame = 0
 	w.pageMap = make(map[uint32]uint32)
+	w.pageMapShared = false
 	return nil
 }
 
@@ -319,7 +357,7 @@ func (w *File) AppendFrame(ctx context.Context, pageNo uint32, content []byte, c
 	idx := w.uncommittedFrameCountLocked()
 	off := FrameOffset(w.pageSize, idx)
 	frameSize := FrameSize(w.pageSize)
-	buf := make([]byte, frameSize)
+	buf := w.frameScratch(frameSize)
 
 	fh := FrameHeader{
 		PageNo:     pageNo,
@@ -409,6 +447,7 @@ func (w *File) Commit(ctx context.Context) (uint32, error) {
 		return 0, err
 	}
 	// Promote.
+	w.ensurePageMapWritableLocked()
 	last := w.pendingFrames[len(w.pendingFrames)-1]
 	for _, pf := range w.pendingFrames {
 		w.pageMap[pf.pageNo] = pf.idx
@@ -491,16 +530,35 @@ func (w *File) Snapshot(ctx context.Context) (*Snapshot, error) {
 	if err := w.refreshLocked(ctx); err != nil {
 		return nil, err
 	}
-	pageMap := make(map[uint32]uint32, len(w.pageMap))
-	for pageNo, frame := range w.pageMap {
-		pageMap[pageNo] = frame
-	}
+	w.activeSnapshots++
+	w.pageMapShared = true
 	return &Snapshot{
 		file:          w,
-		pageMap:       pageMap,
+		pageMap:       w.pageMap,
 		mxFrame:       w.mxFrame,
 		committedSize: w.committedSize,
 	}, nil
+}
+
+// Close releases the statement reference held by this snapshot. It is
+// idempotent so pager/Rows cleanup can safely call it more than once.
+func (s *Snapshot) Close() error {
+	if s == nil || s.released {
+		return nil
+	}
+	w := s.file
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !s.released {
+		s.released = true
+		if w.activeSnapshots > 0 {
+			w.activeSnapshots--
+		}
+		if w.activeSnapshots == 0 {
+			w.pageMapShared = false
+		}
+	}
+	return nil
 }
 
 // Read returns the page bytes from the captured WAL view.  ok == false means
@@ -580,6 +638,7 @@ func (w *File) Reset(ctx context.Context) error {
 	w.pendingFrames = w.pendingFrames[:0]
 	w.pendingChain = w.pendingChain[:0]
 	w.pageMap = make(map[uint32]uint32)
+	w.pageMapShared = false
 	w.mxFrame = 0
 	return w.initFreshLocked(ctx)
 }
