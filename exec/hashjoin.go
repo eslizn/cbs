@@ -333,7 +333,7 @@ func (h *HashJoin) storeBytes(source []byte) []byte {
 	off := len(block)
 	block = append(block, source...)
 	h.byteBlocks[idx] = block
-	return block[off:len(block)]
+	return block[off:]
 }
 
 func (h *HashJoin) appendInt(key int64, entry hashEntry) {
