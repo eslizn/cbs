@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/eslizn/cbs/internal/benchshared"
 	"github.com/stretchr/testify/require"
 
 	"github.com/eslizn/cbs/vfs"
@@ -100,6 +101,29 @@ func TestFile_SnapshotRemainsAtCapturedCommit(t *testing.T) {
 	require.Equal(t, byte(0xB2), got[0])
 }
 
+func TestFile_ObserverReportsTimingOperations(t *testing.T) {
+	ctx := context.Background()
+	w, _ := openTmpWAL(t)
+	defer w.Close()
+	events := make(map[string]Event)
+	w.SetObserver(func(event Event) { events[event.Operation] = event })
+	page := make([]byte, testPageSize)
+	_, err := w.AppendFrame(ctx, 1, page, 1)
+	require.NoError(t, err)
+	_, err = w.Commit(ctx)
+	require.NoError(t, err)
+	snapshot, err := w.Snapshot(ctx)
+	require.NoError(t, err)
+	require.NoError(t, snapshot.Close())
+
+	for _, operation := range []string{"append", "commit", "refresh", "snapshot"} {
+		event, ok := events[operation]
+		require.Truef(t, ok, "missing %s event", operation)
+		require.GreaterOrEqual(t, event.Duration.Nanoseconds(), int64(0))
+	}
+	require.Equal(t, int64(FrameSize(testPageSize)), events["append"].Bytes)
+}
+
 // BenchmarkFile_Snapshot measures statement read-view creation after the WAL
 // index has accumulated a realistic number of committed page entries. The
 // setup is intentionally outside the timed loop so the benchmark isolates
@@ -124,8 +148,7 @@ func BenchmarkFile_Snapshot(b *testing.B) {
 		b.Fatal(err)
 	}
 
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	benchshared.ProfiledLoop(b, func() {
 		snapshot, err := w.Snapshot(ctx)
 		if err != nil {
 			b.Fatal(err)
@@ -133,7 +156,7 @@ func BenchmarkFile_Snapshot(b *testing.B) {
 		if err := snapshot.Close(); err != nil {
 			b.Fatal(err)
 		}
-	}
+	})
 }
 
 func TestFile_MultipleFrames_OneCommit(t *testing.T) {

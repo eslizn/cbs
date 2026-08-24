@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/eslizn/cbs/vfs"
 )
@@ -53,9 +54,23 @@ type File struct {
 	pendingChain  []Checksum
 	headerBuf     []byte
 	frameBuf      []byte
+	observer      Observer
 
 	closed bool
 }
+
+// Event is a benchmark/diagnostic WAL timing sample. Observers are disabled
+// by default and therefore add no clock or callback cost to normal queries.
+type Event struct {
+	Operation string
+	Duration  time.Duration
+	Bytes     int64
+}
+
+// Observer receives WAL timing samples. The callback must not re-enter File;
+// it is invoked while the WAL mutex is held to keep the instrumentation path
+// race-free and deterministic for benchmarks.
+type Observer func(Event)
 
 // Snapshot is an immutable view of the committed WAL index at the point it
 // was created.  It avoids the live reader's refresh work (header read and
@@ -110,6 +125,20 @@ func Open(ctx context.Context, file vfs.File, pageSize int) (*File, error) {
 
 // PageSize returns the WAL's page size.
 func (w *File) PageSize() int { return w.pageSize }
+
+// SetObserver enables benchmark/diagnostic timing samples. Passing nil
+// restores the default zero-overhead path.
+func (w *File) SetObserver(observer Observer) {
+	w.mu.Lock()
+	w.observer = observer
+	w.mu.Unlock()
+}
+
+func (w *File) emit(operation string, started time.Time, bytes int64) {
+	if w.observer != nil {
+		w.observer(Event{Operation: operation, Duration: time.Since(started), Bytes: bytes})
+	}
+}
 
 func (w *File) headerScratch() []byte {
 	if cap(w.headerBuf) < HeaderSize {
@@ -270,6 +299,11 @@ type fileReplacement interface {
 // salt change means the WAL was reset by a checkpoint elsewhere; rescan from
 // the start in that case. Caller holds w.mu.
 func (w *File) refreshLocked(ctx context.Context) error {
+	var started time.Time
+	if w.observer != nil {
+		started = time.Now()
+	}
+	defer func() { w.emit("refresh", started, 0) }()
 	// Another process may have unlinked the WAL during a checkpoint and a
 	// new one created at the same path; our fd would keep reading the
 	// deleted inode forever. Detect and re-open so reads follow the file.
@@ -350,6 +384,11 @@ func (w *File) AppendFrame(ctx context.Context, pageNo uint32, content []byte, c
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	var started time.Time
+	if w.observer != nil {
+		started = time.Now()
+	}
+	defer func() { w.emit("append", started, int64(FrameSize(w.pageSize))) }()
 	if w.closed {
 		return 0, ErrFileClosed
 	}
@@ -434,6 +473,11 @@ func (w *File) appendUncommittedLocked(pageNo, idx, commitSize uint32, c Checksu
 func (w *File) Commit(ctx context.Context) (uint32, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	var started time.Time
+	if w.observer != nil {
+		started = time.Now()
+	}
+	defer func() { w.emit("commit", started, 0) }()
 	if w.closed {
 		return 0, ErrFileClosed
 	}
@@ -524,6 +568,11 @@ func (w *File) Read(ctx context.Context, pageNo uint32) ([]byte, bool, error) {
 func (w *File) Snapshot(ctx context.Context) (*Snapshot, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	var started time.Time
+	if w.observer != nil {
+		started = time.Now()
+	}
+	defer func() { w.emit("snapshot", started, 0) }()
 	if w.closed {
 		return nil, ErrFileClosed
 	}
