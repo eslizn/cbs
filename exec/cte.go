@@ -263,6 +263,12 @@ func injectIntoPlan(it Iterator, rows []*Row) bool {
 		}
 		return injectIntoPlan(nl.Right, rows)
 	}
+	if hj, ok := it.(*HashJoin); ok {
+		if injectIntoPlan(hj.Left, rows) {
+			return true
+		}
+		return injectIntoPlan(hj.Right, rows)
+	}
 	if lim, ok := it.(*Limit); ok {
 		return injectIntoPlan(lim.Child, rows)
 	}

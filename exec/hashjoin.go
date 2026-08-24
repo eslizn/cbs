@@ -352,6 +352,14 @@ func CanHashJoin(on ast.Expr, leftBase, rightBase int) (lKeys, rKeys []int, ok b
 	if !ok || rCol.Resolved == nil {
 		return nil, nil, false
 	}
+	// HashJoin keys are built from runtime values, while SQL equality first
+	// applies the operands' column affinity.  When the affinities differ,
+	// values such as INTEGER 1 and TEXT '1' can otherwise hash into different
+	// keys even though SQLite considers them equal.  Let the predicate-based
+	// nested-loop path evaluate the comparison in that case.
+	if lCol.Resolved.Affinity != rCol.Resolved.Affinity {
+		return nil, nil, false
+	}
 	li := lCol.Resolved.SlotIndex
 	ri := rCol.Resolved.SlotIndex
 
