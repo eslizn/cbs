@@ -80,6 +80,7 @@ func runQuery(t *testing.T, sqlSrc, dbName string) []*Row {
 		colNames[i] = c.Name
 	}
 	scan := NewTableScan(pgr, pager.PageNo(tbl.RootPage), colNames)
+	scan.Table = tbl
 
 	var it Iterator = scan
 
@@ -134,7 +135,7 @@ func runQuery(t *testing.T, sqlSrc, dbName string) []*Row {
 		if r == nil {
 			break
 		}
-		out = append(out, r)
+		out = append(out, CloneRow(r))
 	}
 	return out
 }

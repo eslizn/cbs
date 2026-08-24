@@ -1157,9 +1157,18 @@ func (c *Conn) BeginTx(ctx context.Context, opts driver.TxOptions) (txOut driver
 		return nil, errors.New("cbs: transaction already open")
 	}
 	if opts.ReadOnly {
-		// Read-only transactions don't need a pager write tx. Use a sentinel
-		// to prevent nested BeginTx; reads go through the stable pager snapshot.
-		c.openTx = &pager.Tx{}
+		// Bind read-only transactions to a pager read snapshot when WAL is
+		// present.  Read-only connections have no WAL and retain the sentinel
+		// solely to prevent nested BEGIN.
+		if c.wpager != nil {
+			tx, err := c.wpager.Begin(ctx, pager.TxRead)
+			if err != nil {
+				return nil, fmt.Errorf("cbs: BEGIN read-only: %w", err)
+			}
+			c.openTx = tx
+		} else {
+			c.openTx = &pager.Tx{}
+		}
 		c.runtime.PushTransaction("transaction")
 		return &Tx{conn: c}, nil
 	}
@@ -1884,19 +1893,26 @@ func (s *Stmt) QueryContext(ctx context.Context, args []driver.NamedValue) (rows
 		if err != nil {
 			return nil, fmt.Errorf("compound: %w", err)
 		}
-		if err := prepareExistsSubqueries(s.catalog, s.conn.pager, s.attached, unionA, eval); err != nil {
-			return nil, err
-		}
-		it, err := buildPlan(s.conn.pager, s.attached, unionA, eval, nil)
+		queryPager, closePager, err := s.queryPager(ctx)
 		if err != nil {
 			return nil, err
 		}
+		if err := prepareExistsSubqueries(s.catalog, queryPager, s.attached, unionA, eval); err != nil {
+			closePager()
+			return nil, err
+		}
+		it, err := buildPlan(queryPager, s.attached, unionA, eval, nil)
+		if err != nil {
+			closePager()
+			return nil, err
+		}
 		if err := it.Open(ctx); err != nil {
+			closePager()
 			return nil, err
 		}
 		cols := make([]string, len(unionA.OutputNames))
 		copy(cols, unionA.OutputNames)
-		return &Rows{ctx: ctx, it: it, cols: cols}, nil
+		return &Rows{ctx: ctx, it: it, cols: cols, closePager: closePager}, nil
 	}
 	// EXPLAIN / EXPLAIN QUERY PLAN return a documented operator tree.
 	if explain, ok := s.raw.(*ast.ExplainStmt); ok {
@@ -1906,18 +1922,51 @@ func (s *Stmt) QueryContext(ctx context.Context, args []driver.NamedValue) (rows
 		return nil, fmt.Errorf("%w: cannot query statement type %T", ErrUnsupported, s.raw)
 	}
 
-	if err := prepareExistsSubqueries(s.catalog, s.conn.pager, s.attached, s.a, eval); err != nil {
-		return nil, err
-	}
-	it, err := buildPlan(s.conn.pager, s.attached, s.a, eval, nil)
+	queryPager, closePager, err := s.queryPager(ctx)
 	if err != nil {
 		return nil, err
 	}
+	if err := prepareExistsSubqueries(s.catalog, queryPager, s.attached, s.a, eval); err != nil {
+		closePager()
+		return nil, err
+	}
+	it, err := buildPlan(queryPager, s.attached, s.a, eval, nil)
+	if err != nil {
+		closePager()
+		return nil, err
+	}
 	if err := it.Open(ctx); err != nil {
+		closePager()
 		return nil, err
 	}
 	cols := queryColumnNames(s.a, s.conn.runtime)
-	return &Rows{ctx: ctx, it: it, cols: cols}, nil
+	return &Rows{ctx: ctx, it: it, cols: cols, closePager: closePager}, nil
+}
+
+// queryPager returns the page view used by an ordinary SELECT.  An explicit
+// transaction already owns its read view; autocommit file queries instead
+// capture the WAL index once and keep it for the Rows lifetime.
+func (s *Stmt) queryPager(ctx context.Context) (pager.Pager, func(), error) {
+	if s.conn.stmtTx != nil {
+		return s.conn.stmtTx.AsReader(), func() {}, nil
+	}
+	if s.conn.openTx != nil {
+		if s.conn.wpager != nil {
+			return s.conn.openTx.AsReader(), func() {}, nil
+		}
+		return s.conn.pager, func() {}, nil
+	}
+	if s.conn.wpager == nil {
+		return s.conn.pager, func() {}, nil
+	}
+	view, err := s.conn.wpager.Snapshot(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	if view == nil {
+		return s.conn.pager, func() {}, nil
+	}
+	return view, func() { _ = view.Close(context.Background()) }, nil
 }
 
 // pragmaCompatibilityValue implements connection-level SQLite pragmas whose
@@ -2230,9 +2279,11 @@ func countParams(s *ast.SelectStmt) int {
 
 // Rows is the result set.
 type Rows struct {
-	ctx  context.Context
-	it   exec.Iterator
-	cols []string
+	ctx        context.Context
+	it         exec.Iterator
+	cols       []string
+	closePager func()
+	closed     bool
 }
 
 var _ driver.Rows = (*Rows)(nil)
@@ -2241,7 +2292,15 @@ func (r *Rows) Columns() []string { return r.cols }
 
 func (r *Rows) Close() (err error) {
 	defer func() { err = resultError("close rows", err) }()
-	return r.it.Close(r.ctx)
+	if r.closed {
+		return nil
+	}
+	r.closed = true
+	err = r.it.Close(r.ctx)
+	if r.closePager != nil {
+		r.closePager()
+	}
+	return err
 }
 
 func (r *Rows) Next(dest []driver.Value) (err error) {
@@ -2251,6 +2310,9 @@ func (r *Rows) Next(dest []driver.Value) (err error) {
 		return err
 	}
 	if row == nil {
+		if err := r.Close(); err != nil {
+			return err
+		}
 		return io.EOF
 	}
 	for i, v := range row.Values {
@@ -2275,8 +2337,12 @@ func (t *Tx) Commit() (err error) {
 	if tx == nil {
 		return errors.New("cbs: no transaction to commit")
 	}
-	// Read-only transactions are no-ops.
-	if t.conn.wpager == nil {
+	// Read-only transactions only release their captured read view.  They
+	// must not validate/write/drain WAL state as part of COMMIT.
+	if !tx.IsWrite() {
+		if err := tx.Commit(context.Background()); err != nil {
+			return fmt.Errorf("cbs: COMMIT read-only: %w", err)
+		}
 		t.conn.openTx = nil
 		t.conn.clearTransactionRuntime()
 		return nil

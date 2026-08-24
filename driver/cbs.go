@@ -210,6 +210,14 @@ func openCBSContainer(ctx context.Context, dsn *DSN, bk backend.Backend, stateDi
 
 	snap := &cbsvfs.Snapshot{Manifest: man, DB: db, Cache: st.provider}
 	var cf *cbsvfs.File
+	cleanupOpen := func() {
+		if cf != nil {
+			_ = cf.Close()
+		}
+		if st.tracker != nil {
+			_ = st.tracker.Close()
+		}
+	}
 	if dsn.Mode == "ro" {
 		cf, err = cbsvfs.OpenReadOnly(snap)
 	} else {
@@ -219,6 +227,7 @@ func openCBSContainer(ctx context.Context, dsn *DSN, bk backend.Backend, stateDi
 		})
 	}
 	if err != nil {
+		cleanupOpen()
 		return nil, err
 	}
 	st.cbsFile = cf
@@ -237,12 +246,12 @@ func openCBSContainer(ctx context.Context, dsn *DSN, bk backend.Backend, stateDi
 	}
 	if emptyDB {
 		if dsn.Mode != "rw" {
-			_ = cf.Close()
+			cleanupOpen()
 			return nil, fmt.Errorf("cbs: db %q is empty (open with mode=rw to initialise)", dsn.DB)
 		}
 		hdr, err = initEmptyCBSDB(ctx, cf)
 		if err != nil {
-			_ = cf.Close()
+			cleanupOpen()
 			return nil, err
 		}
 	}
@@ -252,20 +261,20 @@ func openCBSContainer(ctx context.Context, dsn *DSN, bk backend.Backend, stateDi
 	if dsn.Mode == "rw" {
 		// WAL is local-only: we never upload it to cloud.
 		if err := os.MkdirAll(walDir, 0o755); err != nil {
-			_ = cf.Close()
+			cleanupOpen()
 			return nil, err
 		}
 		walPath := filepath.Join(walDir, dsn.DB+"-wal")
 		v := osvfs.New("")
 		wf, err := v.Open(ctx, walPath, vfs.OpenReadWrite|vfs.OpenCreate)
 		if err != nil {
-			_ = cf.Close()
+			cleanupOpen()
 			return nil, err
 		}
 		w, err := wal.Open(ctx, wf, int(hdr.PageSize))
 		if err != nil {
 			_ = wf.Close()
-			_ = cf.Close()
+			cleanupOpen()
 			return nil, err
 		}
 		wp, err := pager.NewWithWAL(cf, int(hdr.PageSize), int(hdr.ReservedPerPage),
@@ -273,7 +282,7 @@ func openCBSContainer(ctx context.Context, dsn *DSN, bk backend.Backend, stateDi
 		if err != nil {
 			_ = w.Close()
 			_ = wf.Close()
-			_ = cf.Close()
+			cleanupOpen()
 			return nil, err
 		}
 		conn.pager = wp
@@ -291,7 +300,7 @@ func openCBSContainer(ctx context.Context, dsn *DSN, bk backend.Backend, stateDi
 	} else {
 		pgr, err := pager.New(cf, hdr)
 		if err != nil {
-			_ = cf.Close()
+			cleanupOpen()
 			return nil, err
 		}
 		conn.pager = pgr

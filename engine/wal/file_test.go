@@ -65,6 +65,40 @@ func TestFile_AppendCommit_RoundTrip(t *testing.T) {
 	require.Equal(t, page, got)
 }
 
+func TestFile_SnapshotRemainsAtCapturedCommit(t *testing.T) {
+	ctx := context.Background()
+	w, _ := openTmpWAL(t)
+	defer w.Close()
+
+	first := make([]byte, testPageSize)
+	first[0] = 0xA1
+	_, err := w.AppendFrame(ctx, 1, first, 1)
+	require.NoError(t, err)
+	_, err = w.Commit(ctx)
+	require.NoError(t, err)
+
+	snapshot, err := w.Snapshot(ctx)
+	require.NoError(t, err)
+
+	second := make([]byte, testPageSize)
+	second[0] = 0xB2
+	_, err = w.AppendFrame(ctx, 1, second, 1)
+	require.NoError(t, err)
+	_, err = w.Commit(ctx)
+	require.NoError(t, err)
+
+	got, ok, err := snapshot.Read(ctx, 1)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, byte(0xA1), got[0])
+	require.Equal(t, uint32(1), snapshot.MxFrame())
+
+	got, ok, err = w.Read(ctx, 1)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, byte(0xB2), got[0])
+}
+
 func TestFile_MultipleFrames_OneCommit(t *testing.T) {
 	ctx := context.Background()
 	w, _ := openTmpWAL(t)

@@ -53,6 +53,20 @@ type File struct {
 	closed bool
 }
 
+// Snapshot is an immutable view of the committed WAL index at the point it
+// was created.  It avoids the live reader's refresh work (header read and
+// frame scan) for every page in a statement.  Frame bytes remain owned by
+// File and are copied before being returned, just like File.Read.
+//
+// A Snapshot is intended for a statement on the same connection.  The owner
+// must not Reset or Close the File until the statement has finished.
+type Snapshot struct {
+	file          *File
+	pageMap       map[uint32]uint32
+	mxFrame       uint32
+	committedSize uint32
+}
+
 // Sentinel errors for runtime use of File.
 var (
 	ErrPageSizeMismatch = errors.New("wal: page size in header differs from caller")
@@ -463,6 +477,69 @@ func (w *File) Read(ctx context.Context, pageNo uint32) ([]byte, bool, error) {
 		return nil, false, err
 	}
 	return buf, true, nil
+}
+
+// Snapshot captures the latest committed WAL mapping.  Unlike Read, reads
+// through the returned snapshot never refresh the WAL, so a multi-page query
+// pays discovery cost once rather than once per page.
+func (w *File) Snapshot(ctx context.Context) (*Snapshot, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return nil, ErrFileClosed
+	}
+	if err := w.refreshLocked(ctx); err != nil {
+		return nil, err
+	}
+	pageMap := make(map[uint32]uint32, len(w.pageMap))
+	for pageNo, frame := range w.pageMap {
+		pageMap[pageNo] = frame
+	}
+	return &Snapshot{
+		file:          w,
+		pageMap:       pageMap,
+		mxFrame:       w.mxFrame,
+		committedSize: w.committedSize,
+	}, nil
+}
+
+// Read returns the page bytes from the captured WAL view.  ok == false means
+// this snapshot has no committed frame for pageNo and callers should use the
+// main database file.
+func (s *Snapshot) Read(ctx context.Context, pageNo uint32) ([]byte, bool, error) {
+	w := s.file
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return nil, false, ErrFileClosed
+	}
+	idx, ok := s.pageMap[pageNo]
+	if !ok {
+		return nil, false, nil
+	}
+	off := FrameOffset(w.pageSize, idx) + int64(FrameHeaderSize)
+	buf := make([]byte, w.pageSize)
+	if _, err := w.file.ReadAt(ctx, buf, off); err != nil {
+		return nil, false, err
+	}
+	return buf, true, nil
+}
+
+// MxFrame returns the committed frame count captured by Snapshot.
+func (s *Snapshot) MxFrame() uint32 { return s.mxFrame }
+
+// CommittedSize returns the database page count captured by Snapshot.
+func (s *Snapshot) CommittedSize() uint32 { return s.committedSize }
+
+// MaxPageNo returns the highest page number with a frame in Snapshot.
+func (s *Snapshot) MaxPageNo() uint32 {
+	max := uint32(0)
+	for pageNo := range s.pageMap {
+		if pageNo > max {
+			max = pageNo
+		}
+	}
+	return max
 }
 
 // CommittedPages returns the list of (pageNo, latest-frameIdx) entries

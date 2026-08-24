@@ -299,6 +299,26 @@ func TestDaemonBoundaryErrorPaths(t *testing.T) {
 	}
 }
 
+func TestOpenCBSContainerClosesTrackerOnWALDirectoryFailure(t *testing.T) {
+	ctx := context.Background()
+	containerDir := t.TempDir()
+	containerBackend, err := fsbk.New(containerDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stateDir := filepath.Join(t.TempDir(), "state")
+	walPath := filepath.Join(t.TempDir(), "wal-not-a-directory")
+	if err := os.WriteFile(walPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := openCBSContainer(ctx, &DSN{Path: containerDir, DB: "app.db", Mode: "rw"}, containerBackend, stateDir, walPath); err == nil {
+		t.Fatal("openCBSContainer accepted a file as wal directory")
+	}
+	if err := os.RemoveAll(stateDir); err != nil {
+		t.Fatalf("state directory remains open after WAL setup failure: %v", err)
+	}
+}
+
 func TestDaemonManagementRowDecoders(t *testing.T) {
 	for _, name := range []string{"bcv_container", "bcv_database", "bcv_block", "bcv_http_log", "bcv_stat"} {
 		var b testVtabBuilder

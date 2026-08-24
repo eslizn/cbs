@@ -798,27 +798,41 @@ func buildFromItem(mainPgr pager.Pager, attached map[string]*attachedDB, fi ast.
 		}
 		rightStart := *idx
 
-		// 1. Try HashJoin: best for in-memory when both tables fit in cache.
+		// 1. Try HashJoin for a bounded main-database equi-join.  File-backed
+		// statements now hold a stable WAL snapshot, so repeated build-side
+		// reads are no longer subject to a live WAL refresh.  Keep the
+		// file-backed case bounded because HashJoin has no spill path yet.
 		isInnerJoin := v.Type == ast.JoinInner
 		if isInnerJoin && v.On != nil && rightStart < len(offsets) {
 			lBase := offsets[leftStart]
 			rBase := offsets[rightStart]
 			if lKeys, rKeys, can := exec.CanHashJoin(v.On, lBase, rBase); can {
-				if _, lTable := physLeft.(*ast.TableRef); lTable {
-					if _, rTable := physRight.(*ast.TableRef); rTable {
-						if dw, ok := mainPgr.(pager.DirectWriter); ok && dw.IsDirectWrite() {
-							rightIt, err := buildFromItem(mainPgr, attached, physRight, tables, offsets, idx, params, cteScans)
-							if err != nil {
-								return nil, err
-							}
-							return exec.NewHashJoin(leftIt, rightIt, lKeys, rKeys), nil
-						}
+				lTable, leftIsMain := physLeft.(*ast.TableRef)
+				rTable, rightIsMain := physRight.(*ast.TableRef)
+				if leftIsMain && rightIsMain && isMainTableRef(lTable) && isMainTableRef(rTable) && hashJoinFitsMemory(mainPgr) {
+					rightIt, err := buildFromItem(mainPgr, attached, physRight, tables, offsets, idx, params, cteScans)
+					if err != nil {
+						return nil, err
 					}
+					return exec.NewHashJoin(leftIt, rightIt, lKeys, rKeys), nil
 				}
 			}
 		}
 
 		var rightIt exec.Iterator
+		// Large main-database equi-joins without a usable index take the
+		// external sort/merge path below.  It bounds build memory by using the
+		// existing spilling Sort operator instead of retaining all right rows.
+		mergeLeftKey, mergeRightKey := -1, -1
+		if v.Type == ast.JoinInner && v.On != nil && rightStart < len(offsets) {
+			if lKeys, rKeys, can := exec.CanHashJoin(v.On, offsets[leftStart], offsets[rightStart]); can && len(lKeys) == 1 {
+				lTable, leftIsMain := physLeft.(*ast.TableRef)
+				rTable, rightIsMain := physRight.(*ast.TableRef)
+				if leftIsMain && rightIsMain && isMainTableRef(lTable) && isMainTableRef(rTable) && !hashJoinFitsMemory(mainPgr) {
+					mergeLeftKey, mergeRightKey = lKeys[0], rKeys[0]
+				}
+			}
+		}
 		// 2. Try IndexLookup for the inner table (FULL JOIN excluded: it
 		// needs all right rows, not just matching ones).
 		if v.Type != ast.JoinFull {
@@ -834,6 +848,15 @@ func buildFromItem(mainPgr pager.Pager, attached map[string]*attachedDB, fi ast.
 					_ = tr
 				}
 			}
+		}
+		if rightIt == nil && mergeLeftKey >= 0 {
+			rightIt, err = buildFromItem(mainPgr, attached, physRight, tables, offsets, idx, params, cteScans)
+			if err != nil {
+				return nil, err
+			}
+			leftSort := &exec.Sort{Child: leftIt, Keys: []exec.SortKey{{Eval: columnValueEval(mergeLeftKey)}}, Params: params}
+			rightSort := &exec.Sort{Child: rightIt, Keys: []exec.SortKey{{Eval: columnValueEval(mergeRightKey)}}, Params: params}
+			return exec.NewMergeJoin(leftSort, rightSort, mergeLeftKey, mergeRightKey), nil
 		}
 		// 3. Fall back to full table scan on right side.
 		if rightIt == nil {
@@ -854,6 +877,34 @@ func buildFromItem(mainPgr pager.Pager, attached map[string]*attachedDB, fi ast.
 		return buildFromItem(mainPgr, attached, v.Inner, tables, offsets, idx, params, cteScans)
 	}
 	return nil, fmt.Errorf("driver: unsupported FromItem %T", fi)
+}
+
+func columnValueEval(index int) exec.Eval {
+	return func(row *exec.Row, _ *exec.EvalContext) (format.Value, error) {
+		if index < 0 || index >= len(row.Values) {
+			return format.Value{Kind: format.ValueNull}, nil
+		}
+		return row.Values[index], nil
+	}
+}
+
+// hashJoinFitsMemory keeps the disk-backed HashJoin path within a small,
+// deterministic working-set cap until it has an external/spilling build
+// implementation.  Direct-write databases preserve their existing behavior.
+func hashJoinFitsMemory(pgr pager.Pager) bool {
+	if dw, ok := pgr.(pager.DirectWriter); ok && dw.IsDirectWrite() {
+		return true
+	}
+	const maxFileHashJoinBytes = 8 << 20
+	pages, err := pgr.PageCount(context.Background())
+	if err != nil {
+		return false
+	}
+	return uint64(pages)*uint64(pgr.PageSize()) <= maxFileHashJoinBytes
+}
+
+func isMainTableRef(table *ast.TableRef) bool {
+	return table.Schema == "" || strings.EqualFold(table.Schema, "main")
 }
 
 // chooseInnerIndexJoin looks for an equality-prefix on the inner table's

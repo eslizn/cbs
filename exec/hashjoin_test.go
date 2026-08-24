@@ -96,6 +96,82 @@ func TestHashJoin_NullKeysDoNotMatch(t *testing.T) {
 	require.Nil(t, r)
 }
 
+func TestHashJoin_RetainsBuildSideTextFromReusableRows(t *testing.T) {
+	left := &sliceIter{
+		names: []string{"id"},
+		rows:  []*Row{{Values: vInts(1)}, {Values: vInts(2)}},
+	}
+	right := &reusedTextIter{names: []string{"id", "text"}, rows: []string{"one", "two"}}
+	h := NewHashJoin(left, right, []int{0}, []int{0})
+	ctx := context.Background()
+	require.NoError(t, h.Open(ctx))
+	defer h.Close(ctx)
+
+	var got []string
+	for {
+		row, err := h.Next(ctx)
+		require.NoError(t, err)
+		if row == nil {
+			break
+		}
+		got = append(got, string(row.Values[2].Bytes))
+	}
+	require.Equal(t, []string{"one", "two"}, got)
+}
+
+func TestMergeJoin_DuplicateKeysAndNulls(t *testing.T) {
+	null := format.Value{Kind: format.ValueNull}
+	left := &sliceIter{names: []string{"l"}, rows: []*Row{
+		{Values: []format.Value{null}}, {Values: vInts(1)}, {Values: vInts(1)}, {Values: vInts(3)},
+	}}
+	right := &sliceIter{names: []string{"r"}, rows: []*Row{
+		{Values: []format.Value{null}}, {Values: vInts(1)}, {Values: vInts(1)}, {Values: vInts(2)},
+	}}
+	m := NewMergeJoin(left, right, 0, 0)
+	ctx := context.Background()
+	require.NoError(t, m.Open(ctx))
+	defer m.Close(ctx)
+	count := 0
+	for {
+		row, err := m.Next(ctx)
+		require.NoError(t, err)
+		if row == nil {
+			break
+		}
+		require.Equal(t, int64(1), row.Values[0].Int)
+		require.Equal(t, int64(1), row.Values[1].Int)
+		count++
+	}
+	require.Equal(t, 4, count)
+}
+
+type reusedTextIter struct {
+	names []string
+	rows  []string
+	idx   int
+	row   Row
+	buf   []byte
+}
+
+func (s *reusedTextIter) Schema() *Schema { return &Schema{Names: s.names} }
+func (s *reusedTextIter) Open(context.Context) error {
+	s.idx = 0
+	return nil
+}
+func (s *reusedTextIter) Close(context.Context) error { return nil }
+func (s *reusedTextIter) Next(context.Context) (*Row, error) {
+	if s.idx >= len(s.rows) {
+		return nil, nil
+	}
+	s.buf = append(s.buf[:0], s.rows[s.idx]...)
+	s.row.Values = []format.Value{
+		{Kind: format.ValueInt, Int: int64(s.idx + 1)},
+		{Kind: format.ValueText, Bytes: s.buf},
+	}
+	s.idx++
+	return &s.row, nil
+}
+
 func vInts(vals ...int64) []format.Value {
 	out := make([]format.Value, len(vals))
 	for i, v := range vals {

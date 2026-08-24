@@ -44,6 +44,7 @@ help:
 	@echo ""
 	@echo "  Options:"
 	@echo "    BENCHTIME=2s             set benchmark duration"
+	@echo "    BENCHCOUNT=5             collect five samples for benchcmp"
 	@echo "    BENCHFLAGS=\"-bench Insert -benchtime=200x\"  custom bench flags"
 
 all: build vet test
@@ -107,6 +108,7 @@ ci: fmtcheck vet build test-race coverage-gate fuzz-short changed-coverage-gate 
 #   make bench-driver BENCHFLAGS="-bench Insert -benchtime=200x"  # pin iterations
 
 BENCHTIME ?= 1s
+BENCHCOUNT ?= 1
 BENCHFLAGS ?= -run=^$$ -bench=. -benchtime=$(BENCHTIME) -count=1
 BENCHCMP_DIR ?= tmp/benchcmp/results
 
@@ -134,9 +136,10 @@ bench-mem:
 # Usage:
 #   make benchcmp                 # all 3 drivers + report
 #   make benchcmp BENCHTIME=2s    # longer benchtime
+#   make benchcmp BENCHCOUNT=5    # report the median of five samples
 
 benchcmp:
-	go run ./internal/tools/benchcmp -benchtime $(BENCHTIME) -output $(BENCHCMP_DIR)
+	go run ./internal/tools/benchcmp -benchtime $(BENCHTIME) -count $(BENCHCOUNT) -output $(BENCHCMP_DIR)
 	go run ./internal/tools/benchcmpreport -input $(BENCHCMP_DIR)
 
 compatibility-perf-gate: benchcmp

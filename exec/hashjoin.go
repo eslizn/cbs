@@ -33,7 +33,11 @@ type HashJoin struct {
 	// keep offsets into valueBlocks and are linked per hash bucket, preserving
 	// right-input order without per-bucket slice allocations.
 	valueBlocks [][]format.Value
-	entries     []hashEntry
+	// byteBlocks owns TEXT/BLOB bytes retained from the build side.  Keeping
+	// them in chunks avoids one heap allocation per variable-width value while
+	// still detaching from the scan's reusable page/record buffers.
+	byteBlocks [][]byte
+	entries    []hashEntry
 	// Lazy materialization state.
 	curLeft    []format.Value // current left row values being probed
 	matchEntry int            // 1-based index into entries; 0 means none
@@ -75,6 +79,7 @@ func (h *HashJoin) Open(ctx context.Context) error {
 	h.hashStr = nil
 	h.probeRow = nil
 	h.valueBlocks = nil
+	h.byteBlocks = nil
 	h.entries = make([]hashEntry, 0, 128)
 	h.matchEntry = 0
 	h.curLeft = nil
@@ -101,6 +106,7 @@ func (h *HashJoin) Close(ctx context.Context) error {
 	h.hashStr = nil
 	h.probeRow = nil
 	h.valueBlocks = nil
+	h.byteBlocks = nil
 	h.entries = nil
 	h.matchEntry = 0
 	return nil
@@ -227,6 +233,7 @@ func (h *HashJoin) build(ctx context.Context) error {
 }
 
 const hashJoinBlockRows = 128
+const hashJoinByteBlockSize = 4 << 10
 
 func (h *HashJoin) storeRightRow(values []format.Value) hashEntry {
 	if len(h.valueBlocks) == 0 {
@@ -241,10 +248,36 @@ func (h *HashJoin) storeRightRow(values []format.Value) hashEntry {
 	}
 	off := len(block)
 	for _, value := range values {
-		block = append(block, CloneValue(value))
+		if value.Kind == format.ValueText || value.Kind == format.ValueBlob {
+			value.Bytes = h.storeBytes(value.Bytes)
+		}
+		block = append(block, value)
 	}
 	h.valueBlocks[blockIdx] = block
 	return hashEntry{block: blockIdx, off: off, len: len(values)}
+}
+
+// storeBytes clones source into a chunked build-side arena.  Values emitted
+// by scans expire on their next Next call, so HashJoin must retain the bytes;
+// the arena makes that retention one allocation per chunk instead of one per
+// TEXT/BLOB value.
+func (h *HashJoin) storeBytes(source []byte) []byte {
+	if len(source) == 0 {
+		return nil
+	}
+	if len(h.byteBlocks) == 0 || cap(h.byteBlocks[len(h.byteBlocks)-1])-len(h.byteBlocks[len(h.byteBlocks)-1]) < len(source) {
+		size := hashJoinByteBlockSize
+		if len(source) > size {
+			size = len(source)
+		}
+		h.byteBlocks = append(h.byteBlocks, make([]byte, 0, size))
+	}
+	idx := len(h.byteBlocks) - 1
+	block := h.byteBlocks[idx]
+	off := len(block)
+	block = append(block, source...)
+	h.byteBlocks[idx] = block
+	return block[off:len(block)]
 }
 
 func (h *HashJoin) appendInt(key int64, entry hashEntry) {

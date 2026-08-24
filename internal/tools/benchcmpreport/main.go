@@ -16,9 +16,11 @@ import (
 )
 
 type benchResult struct {
-	Driver  string
-	Name    string
-	NsPerOp float64
+	Driver      string
+	Name        string
+	NsPerOp     float64
+	BytesPerOp  float64
+	AllocsPerOp float64
 }
 
 func main() {
@@ -48,24 +50,35 @@ func main() {
 		scanner := bufio.NewScanner(f)
 		for scanner.Scan() {
 			line := scanner.Text()
-			// Parse: BenchmarkName-N    N    ns/op
+			// Parse: BenchmarkName-N    N    ns/op    B/op    allocs/op
 			if !strings.HasPrefix(line, "Benchmark") {
 				continue
 			}
 			fields := strings.Fields(line)
-			if len(fields) < 3 {
+			if len(fields) < 7 {
 				continue
 			}
-			// fields[0] = "BenchmarkName-N", fields[1] = N, fields[2] = ns/op
+			// fields[0] = "BenchmarkName-N", fields[1] = N, fields[2] = ns/op,
+			// fields[4] = B/op, fields[6] = allocs/op.
 			name := strings.Split(fields[0], "-")[0] // strip -N suffix
 			nsPerOp, err := strconv.ParseFloat(fields[2], 64)
 			if err != nil {
 				continue
 			}
+			bytesPerOp, err := strconv.ParseFloat(fields[4], 64)
+			if err != nil {
+				continue
+			}
+			allocsPerOp, err := strconv.ParseFloat(fields[6], 64)
+			if err != nil {
+				continue
+			}
 			allResults = append(allResults, benchResult{
-				Driver:  driver,
-				Name:    strings.TrimPrefix(name, "Benchmark"),
-				NsPerOp: nsPerOp,
+				Driver:      driver,
+				Name:        strings.TrimPrefix(name, "Benchmark"),
+				NsPerOp:     nsPerOp,
+				BytesPerOp:  bytesPerOp,
+				AllocsPerOp: allocsPerOp,
 			})
 		}
 		f.Close()
@@ -82,37 +95,16 @@ func main() {
 		os.Exit(0)
 	}
 
-	// Build map: scenario name → driver → ns/op.
+	// Build map: scenario name → driver → all sampled results.
 	// Strip driver prefix from benchmark names for cross-driver matching.
-	byName := make(map[string]map[string]float64)
+	byName := make(map[string]map[string][]benchResult)
 	for _, r := range allResults {
 		key := stripDriverPrefix(r.Name)
 		if byName[key] == nil {
-			byName[key] = make(map[string]float64)
+			byName[key] = make(map[string][]benchResult)
 		}
-		byName[key][r.Driver] = r.NsPerOp
+		byName[key][r.Driver] = append(byName[key][r.Driver], r)
 	}
-
-	// Print human-friendly comparison.
-	// Shorten driver names for table.
-	shortNames := map[string]string{
-		"BenchmarkCBS_":     "CBS",
-		"BenchmarkModernc_": "modernc",
-		"BenchmarkNcruces_": "ncruces",
-	}
-	_ = shortNames
-
-	tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-
-	// Header.
-	headers := []string{"Scenario"}
-	for _, d := range driverList {
-		headers = append(headers, short(d)+" (ns/op)")
-	}
-	if len(driverList) == 2 {
-		headers = append(headers, "delta")
-	}
-	fmt.Fprintln(tw, strings.Join(headers, "\t"))
 
 	// Rows sorted by name.
 	var names []string
@@ -121,33 +113,76 @@ func main() {
 	}
 	sort.Strings(names)
 
+	printLatencyTable(driverList, names, byName)
+	printAllocationTable(driverList, names, byName)
+}
+
+func printLatencyTable(drivers, names []string, byName map[string]map[string][]benchResult) {
+	tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+	headers := []string{"Scenario"}
+	for _, driver := range drivers {
+		headers = append(headers, short(driver)+" (median ns/op)")
+	}
+	fmt.Fprintln(tw, strings.Join(headers, "\t"))
 	for _, name := range names {
-		m := byName[name]
-		// Extract backend from name: "Insert_Single_memory" → "Insert/Single memory"
-		shortName := formatBenchName(name)
-		row := []string{shortName}
-		var vals []float64
-		for _, d := range driverList {
-			if v, ok := m[short(d)]; ok {
-				row = append(row, formatNs(v))
-				vals = append(vals, v)
+		row := []string{formatBenchName(name)}
+		for _, driver := range drivers {
+			if samples := byName[name][short(driver)]; len(samples) > 0 {
+				row = append(row, formatNs(medianNs(samples)))
 			} else {
 				row = append(row, "—")
-			}
-		}
-		if len(vals) == 2 && vals[0] > 0 && vals[1] > 0 {
-			// vals[0] is first driver, vals[1] is second.
-			// Delta: how much faster is vals[1] than vals[0]?
-			ratio := vals[0] / vals[1]
-			if ratio >= 1 {
-				row = append(row, fmt.Sprintf("%.1fx slower", ratio))
-			} else {
-				row = append(row, fmt.Sprintf("%.1fx faster", 1.0/ratio))
 			}
 		}
 		fmt.Fprintln(tw, strings.Join(row, "\t"))
 	}
 	tw.Flush()
+}
+
+func printAllocationTable(drivers, names []string, byName map[string]map[string][]benchResult) {
+	fmt.Println()
+	tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+	headers := []string{"Scenario"}
+	for _, driver := range drivers {
+		headers = append(headers, short(driver)+" (median B/op; allocs/op)")
+	}
+	fmt.Fprintln(tw, strings.Join(headers, "\t"))
+	for _, name := range names {
+		row := []string{formatBenchName(name)}
+		for _, driver := range drivers {
+			if samples := byName[name][short(driver)]; len(samples) > 0 {
+				row = append(row, fmt.Sprintf("%.0f; %.0f", medianBytes(samples), medianAllocs(samples)))
+			} else {
+				row = append(row, "—")
+			}
+		}
+		fmt.Fprintln(tw, strings.Join(row, "\t"))
+	}
+	tw.Flush()
+}
+
+func medianNs(samples []benchResult) float64 {
+	return median(samples, func(r benchResult) float64 { return r.NsPerOp })
+}
+
+func medianBytes(samples []benchResult) float64 {
+	return median(samples, func(r benchResult) float64 { return r.BytesPerOp })
+}
+
+func medianAllocs(samples []benchResult) float64 {
+	return median(samples, func(r benchResult) float64 { return r.AllocsPerOp })
+}
+
+func median(samples []benchResult, metric func(benchResult) float64) float64 {
+	values := make([]float64, len(samples))
+	for i, sample := range samples {
+		values[i] = metric(sample)
+	}
+	sort.Float64s(values)
+	middle := len(values) / 2
+	if len(values)%2 == 1 {
+		return values[middle]
+	}
+	return (values[middle-1] + values[middle]) / 2
 }
 
 // stripDriverPrefix removes the driver-specific prefix from a benchmark name.

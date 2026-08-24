@@ -36,9 +36,11 @@ type TableScan struct {
 	schema *Schema
 
 	// Reusable buffers to avoid per-row allocation.
-	padBuf  []format.Value
-	rowBuf  []format.Value      // reused for DecodeRecordInto
-	typeBuf []format.SerialType // reused for DecodeRecordInto
+	padBuf    []format.Value
+	rowBuf    []format.Value      // reused for DecodeRecordInto
+	mappedBuf []format.Value      // reused for schema-aware table rows
+	typeBuf   []format.SerialType // reused for DecodeRecordInto
+	row       Row
 }
 
 // NewTableScan builds a scan over the table at root. names is the list of
@@ -84,7 +86,7 @@ func (s *TableScan) Next(ctx context.Context) (*Row, error) {
 	rowID := s.cur.RowID()
 	var values []format.Value
 	if s.Table != nil {
-		decoded, err := decodeTableRow(s.cur.Payload(), s.Table, rowID)
+		decoded, err := decodeTableRowInto(s.cur.Payload(), s.Table, rowID, &s.rowBuf, &s.typeBuf, &s.mappedBuf, &s.row)
 		if err != nil {
 			return nil, err
 		}
@@ -127,11 +129,12 @@ func (s *TableScan) Next(ctx context.Context) (*Row, error) {
 		materialized[s.NumCols] = format.Value{Kind: format.ValueInt, Int: rowID}
 		values = materialized
 	}
-	row := &Row{Values: values}
+	s.row.Values = values
+	s.row.RowID = rowID
 	if err := s.cur.Next(ctx); err != nil {
 		return nil, err
 	}
-	return row, nil
+	return &s.row, nil
 }
 
 func (s *TableScan) nextWithoutRowID(ctx context.Context) (*Row, error) {
@@ -155,11 +158,12 @@ func (s *TableScan) nextWithoutRowID(ctx context.Context) (*Row, error) {
 	} else if len(values) > s.NumCols {
 		values = values[:s.NumCols]
 	}
-	row := &Row{Values: values}
+	s.row.Values = values
+	s.row.RowID = 0
 	if err := s.idxCur.Next(ctx); err != nil {
 		return nil, err
 	}
-	return row, nil
+	return &s.row, nil
 }
 
 func (s *TableScan) Close(_ context.Context) error {
@@ -221,9 +225,11 @@ type IndexLookup struct {
 	names    []string
 
 	// Reusable buffers to avoid per-row allocation.
-	padBuf  []format.Value
-	rowBuf  []format.Value      // reused for DecodeRecordInto
-	typeBuf []format.SerialType // reused for DecodeRecordInto
+	padBuf    []format.Value
+	rowBuf    []format.Value      // reused for DecodeRecordInto
+	mappedBuf []format.Value      // reused for schema-aware table rows
+	typeBuf   []format.SerialType // reused for DecodeRecordInto
+	row       Row
 }
 
 func (l *IndexLookup) ConfigureRowID(alias int) {
@@ -357,7 +363,7 @@ func (l *IndexLookup) Next(ctx context.Context) (*Row, error) {
 				continue
 			}
 			if l.Table != nil {
-				decoded, err := decodeTableRow(l.tabCur.Payload(), l.Table, rowID)
+				decoded, err := decodeTableRowInto(l.tabCur.Payload(), l.Table, rowID, &l.rowBuf, &l.typeBuf, &l.mappedBuf, &l.row)
 				if err != nil {
 					return nil, err
 				}
@@ -398,7 +404,9 @@ func (l *IndexLookup) Next(ctx context.Context) (*Row, error) {
 				materialized[l.NumCols] = format.Value{Kind: format.ValueInt, Int: rowID}
 				values = materialized
 			}
-			return &Row{Values: values}, nil
+			l.row.Values = values
+			l.row.RowID = rowID
+			return &l.row, nil
 		}
 		if len(values) < l.NumCols {
 			if cap(l.padBuf) < l.NumCols {
@@ -413,7 +421,9 @@ func (l *IndexLookup) Next(ctx context.Context) (*Row, error) {
 		} else if len(values) > l.NumCols {
 			values = values[:l.NumCols]
 		}
-		return &Row{Values: values}, nil
+		l.row.Values = values
+		l.row.RowID = 0
+		return &l.row, nil
 	}
 	return nil, nil
 }
@@ -484,6 +494,7 @@ type Project struct {
 	Exprs   []Eval
 	Params  *EvalContext
 	Outputs *Schema
+	row     Row
 }
 
 func (p *Project) Schema() *Schema                { return p.Outputs }
@@ -497,15 +508,20 @@ func (p *Project) Next(ctx context.Context) (*Row, error) {
 	if in == nil {
 		return nil, nil
 	}
-	out := &Row{Values: make([]format.Value, len(p.Exprs))}
+	if cap(p.row.Values) < len(p.Exprs) {
+		p.row.Values = make([]format.Value, len(p.Exprs))
+	} else {
+		p.row.Values = p.row.Values[:len(p.Exprs)]
+	}
 	for i, fn := range p.Exprs {
 		v, err := fn(in, p.Params)
 		if err != nil {
 			return nil, err
 		}
-		out.Values[i] = v
+		p.row.Values[i] = v
 	}
-	return out, nil
+	p.row.RowID = 0
+	return &p.row, nil
 }
 
 func (p *Project) Close(ctx context.Context) error { return p.Child.Close(ctx) }

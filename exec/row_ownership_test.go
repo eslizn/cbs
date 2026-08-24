@@ -153,6 +153,35 @@ func TestRowArenaClonesByteValues(t *testing.T) {
 	arena.Reset()
 }
 
+func TestProjectReusesOutputRow(t *testing.T) {
+	project := &Project{
+		Child: newReuseIterator("first", "second"),
+		Exprs: []Eval{func(row *Row, _ *EvalContext) (format.Value, error) {
+			return row.Values[0], nil
+		}},
+		Outputs: &Schema{Names: []string{"v"}},
+	}
+	ctx := context.Background()
+	if err := project.Open(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer project.Close(ctx)
+	first, err := project.Next(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := project.Next(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first != second {
+		t.Fatal("Project allocated a distinct row for the next tuple")
+	}
+	if got := string(second.Values[0].Bytes); got != "second" {
+		t.Fatalf("got %q, want second", got)
+	}
+}
+
 func equalStrings(a, b []string) bool {
 	if len(a) != len(b) {
 		return false

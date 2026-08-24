@@ -46,6 +46,7 @@ func TestProviderReadsSharedSlotAndSendsEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer p.Close(context.Background())
 	ref, err := p.GetBlock(context.Background(), id, false)
 	if err != nil {
 		t.Fatal(err)
@@ -80,9 +81,19 @@ func TestProviderDecryptsOfficialSecureSlot(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.Close()
+	done := make(chan error, 1)
 	go func() {
-		_, _ = protocol.ReadMessage(right)
-		_ = protocol.WriteMessage(right, protocol.Message{Type: protocol.ReadReply, Body: protocol.ReadReplyBody{Blocks: []uint32{1}}})
+		msg, err := protocol.ReadMessage(right)
+		if err == nil && msg.Type == protocol.Read {
+			err = protocol.WriteMessage(right, protocol.Message{Type: protocol.ReadReply, Body: protocol.ReadReplyBody{Blocks: []uint32{1}}})
+		}
+		if err == nil {
+			msg, err = protocol.ReadMessage(right)
+			if err == nil && msg.Type != protocol.End {
+				err = errUnexpected
+			}
+		}
+		done <- err
 	}()
 	id := manifest.BlockID(strings.Repeat("b", 16))
 	p, err := Open(dir, c, []manifest.BlockID{id}, 16, "auth")
@@ -98,6 +109,13 @@ func TestProviderDecryptsOfficialSecureSlot(t *testing.T) {
 	}
 	if string(ref.Data()[:6]) != "secure" {
 		t.Fatalf("data = %q", ref.Data()[:6])
+	}
+	ref.Release()
+	if err := p.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
 	}
 }
 

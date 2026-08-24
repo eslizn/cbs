@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -76,7 +77,7 @@ func readCBS(path string) (map[string]metrics, error) {
 		return nil, err
 	}
 	defer f.Close()
-	results := make(map[string]metrics)
+	samples := make(map[string][]metrics)
 	scanner := bufio.NewScanner(f)
 	for scanner.Scan() {
 		fields := strings.Fields(scanner.Text())
@@ -90,9 +91,38 @@ func readCBS(path string) (map[string]metrics, error) {
 		if err != nil || bytesErr != nil || allocsErr != nil {
 			continue
 		}
-		results[strings.TrimPrefix(name, "BenchmarkCBS_")] = metrics{NsPerOp: ns, BytesPerOp: bytes, AllocsPerOp: allocs}
+		key := strings.TrimPrefix(name, "BenchmarkCBS_")
+		samples[key] = append(samples[key], metrics{NsPerOp: ns, BytesPerOp: bytes, AllocsPerOp: allocs})
 	}
-	return results, scanner.Err()
+	if err := scanner.Err(); err != nil {
+		return nil, err
+	}
+	results := make(map[string]metrics, len(samples))
+	for name, values := range samples {
+		results[name] = medianMetrics(values)
+	}
+	return results, nil
+}
+
+func medianMetrics(samples []metrics) metrics {
+	return metrics{
+		NsPerOp:     median(samples, func(m metrics) float64 { return m.NsPerOp }),
+		BytesPerOp:  median(samples, func(m metrics) float64 { return m.BytesPerOp }),
+		AllocsPerOp: median(samples, func(m metrics) float64 { return m.AllocsPerOp }),
+	}
+}
+
+func median(samples []metrics, metric func(metrics) float64) float64 {
+	values := make([]float64, len(samples))
+	for i, sample := range samples {
+		values[i] = metric(sample)
+	}
+	sort.Float64s(values)
+	middle := len(values) / 2
+	if len(values)%2 == 1 {
+		return values[middle]
+	}
+	return (values[middle-1] + values[middle]) / 2
 }
 
 func fatal(err error) {

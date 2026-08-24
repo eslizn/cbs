@@ -19,8 +19,12 @@ type benchmark struct {
 
 func main() {
 	benchtime := flag.String("benchtime", "1s", "benchmark duration")
+	count := flag.Int("count", 1, "number of benchmark samples per driver")
 	output := flag.String("output", "tmp/benchcmp/results", "output directory")
 	flag.Parse()
+	if *count < 1 {
+		fatal(fmt.Errorf("count must be at least 1"))
+	}
 	if err := os.MkdirAll(*output, 0o755); err != nil {
 		fatal(err)
 	}
@@ -37,11 +41,11 @@ func main() {
 		}
 		args := []string{"test", "-run=^$", "-benchmem"}
 		args = append(args, bench.args...)
-		args = append(args, "-benchtime="+*benchtime, "-count=1", bench.pkg)
+		args = append(args, "-benchtime="+*benchtime, fmt.Sprintf("-count=%d", *count), bench.pkg)
 		cmd := exec.Command("go", args...)
 		cmd.Stdout = io.MultiWriter(os.Stdout, file)
 		cmd.Stderr = io.MultiWriter(os.Stderr, file)
-		fmt.Printf("=== %s (%s) ===\n", bench.name, *benchtime)
+		fmt.Printf("=== %s (%s, %d sample(s)) ===\n", bench.name, *benchtime, *count)
 		err = cmd.Run()
 		closeErr := file.Close()
 		if err != nil {

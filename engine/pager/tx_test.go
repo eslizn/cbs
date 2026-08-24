@@ -74,6 +74,41 @@ func TestWriteablePager_BeginRead(t *testing.T) {
 	require.NoError(t, tx.Commit(context.Background()))
 }
 
+func TestWriteablePager_ReadTransactionKeepsWALSnapshot(t *testing.T) {
+	p, w, df, wf := newWriteablePager(t)
+	defer p.Close(context.Background())
+	defer w.Close()
+	defer df.Close()
+	defer wf.Close()
+
+	ctx := context.Background()
+	write := func(value byte) {
+		tx, err := p.Begin(ctx, TxWrite)
+		require.NoError(t, err)
+		page, err := tx.DirtyPage(ctx, 2)
+		require.NoError(t, err)
+		page[0] = value
+		require.NoError(t, tx.Commit(ctx))
+	}
+	write(0xA1)
+
+	readTx, err := p.Begin(ctx, TxRead)
+	require.NoError(t, err)
+	defer readTx.Rollback()
+	before, err := readTx.AsReader().ReadPage(ctx, 2)
+	require.NoError(t, err)
+	require.Equal(t, byte(0xA1), before[0])
+
+	write(0xB2)
+	stillBefore, err := readTx.AsReader().ReadPage(ctx, 2)
+	require.NoError(t, err)
+	require.Equal(t, byte(0xA1), stillBefore[0])
+
+	current, err := p.ReadPage(ctx, 2)
+	require.NoError(t, err)
+	require.Equal(t, byte(0xB2), current[0])
+}
+
 func TestWriteablePager_WriteAndCommit(t *testing.T) {
 	p, w, df, wf := newWriteablePager(t)
 	defer p.Close(context.Background())
@@ -105,6 +140,39 @@ func TestWriteablePager_WriteAndCommit(t *testing.T) {
 	require.Equal(t, byte('A'), got[0])
 
 	require.Equal(t, uint32(1), w.MxFrame())
+}
+
+func TestWriteablePager_SnapshotUsesCapturedWALView(t *testing.T) {
+	p, w, df, wf := newWriteablePager(t)
+	defer p.Close(context.Background())
+	defer w.Close()
+	defer df.Close()
+	defer wf.Close()
+
+	ctx := context.Background()
+	write := func(value byte) {
+		tx, err := p.Begin(ctx, TxWrite)
+		require.NoError(t, err)
+		page, err := tx.DirtyPage(ctx, 2)
+		require.NoError(t, err)
+		page[0] = value
+		require.NoError(t, tx.Commit(ctx))
+	}
+	write(0xA1)
+
+	snapshot, err := p.Snapshot(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, snapshot)
+	defer snapshot.Close(ctx)
+
+	write(0xB2)
+
+	got, err := snapshot.ReadPage(ctx, 2)
+	require.NoError(t, err)
+	require.Equal(t, byte(0xA1), got[0])
+	got, err = p.ReadPage(ctx, 2)
+	require.NoError(t, err)
+	require.Equal(t, byte(0xB2), got[0])
 }
 
 func TestWriteablePager_DataVersionAndMaxPageCountDefaults(t *testing.T) {
@@ -223,6 +291,36 @@ func TestWriteablePager_DirtyPageDeduplicated(t *testing.T) {
 	got, err := p.ReadPage(ctx, 1)
 	require.NoError(t, err)
 	require.Equal(t, byte(0xEE), got[0])
+}
+
+func TestTxReaderReusesCleanAndDirtyPages(t *testing.T) {
+	p, w, df, wf := newWriteablePager(t)
+	defer p.Close(context.Background())
+	defer w.Close()
+	defer df.Close()
+	defer wf.Close()
+
+	ctx := context.Background()
+	tx, err := p.Begin(ctx, TxWrite)
+	require.NoError(t, err)
+	defer tx.Rollback()
+
+	reader := tx.AsReader()
+	first, err := reader.ReadPage(ctx, 2)
+	require.NoError(t, err)
+	second, err := reader.ReadPage(ctx, 2)
+	require.NoError(t, err)
+	require.Same(t, &first[0], &second[0], "write transaction should reuse clean reads")
+
+	dirty, err := tx.DirtyPage(ctx, 2)
+	require.NoError(t, err)
+	fromReader, err := reader.ReadPage(ctx, 2)
+	require.NoError(t, err)
+	require.Same(t, &dirty[0], &fromReader[0], "internal reader should avoid copying dirty pages")
+
+	fromPublic, err := tx.Page(ctx, 2)
+	require.NoError(t, err)
+	require.NotSame(t, &dirty[0], &fromPublic[0], "public Tx.Page must retain its defensive-copy contract")
 }
 
 func TestWriteablePager_WriterBusy(t *testing.T) {

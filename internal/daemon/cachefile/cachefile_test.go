@@ -30,6 +30,7 @@ func TestOfficialCacheFileRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = c.Close() })
 	meta := BlockMeta{Position: 3, BlockID: []byte{1, 2, 3}, Database: 7, DBPos: 2, DBVersion: 4}
 	if err := c.PutBlock(context.Background(), meta, []byte("payload")); err != nil {
 		t.Fatal(err)
@@ -58,6 +59,7 @@ func TestManagerRestoresMetadataAndReusesUnpinnedSlots(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = c.Close() })
 	m, err := NewManager(c, 32)
 	if err != nil {
 		t.Fatal(err)
@@ -103,6 +105,7 @@ func TestManagerAcquireReturnsPersistentReadError(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = c.Close() })
 	m, err := NewManager(c, 16)
 	if err != nil {
 		t.Fatal(err)
@@ -139,6 +142,7 @@ func TestManagerAcquireDiscardsStaleReadAfterSlotReuse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = c.Close() })
 	m, err := NewManager(c, 16)
 	if err != nil {
 		t.Fatal(err)
@@ -190,6 +194,7 @@ func TestManagerRejectsEvictingPinnedSlots(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = c.Close() })
 	m, err := NewManager(c, 16)
 	if err != nil {
 		t.Fatal(err)
@@ -210,6 +215,7 @@ func TestSecureCacheFileDoesNotStorePlaintext(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = c.Close() })
 	defer c.Close()
 	if err := c.SetKey([]byte("0123456789abcdef")); err != nil {
 		t.Fatal(err)

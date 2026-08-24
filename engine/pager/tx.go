@@ -256,6 +256,106 @@ func (p *WriteablePager) ReadPage(ctx context.Context, pgno PageNo) ([]byte, err
 	return buf, nil
 }
 
+// Snapshot returns a read-only, statement-scoped view of the committed WAL.
+// It is useful for long scans: the WAL index is refreshed once here instead
+// of by every ReadPage call.  The caller must Close the returned Pager when
+// the statement finishes.  A nil WAL has no refresh cost, so no snapshot is
+// needed and this method returns nil.
+func (p *WriteablePager) Snapshot(ctx context.Context) (Pager, error) {
+	if p.wal == nil {
+		return nil, nil
+	}
+	snapshot, err := p.wal.Snapshot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &snapshotPager{pager: p, wal: snapshot, cache: newPageCache(CacheConfig{})}, nil
+}
+
+type snapshotPager struct {
+	pager *WriteablePager
+	wal   *wal.Snapshot
+	cache pageCache
+}
+
+func (p *snapshotPager) PageSize() int   { return p.pager.PageSize() }
+func (p *snapshotPager) UsableSize() int { return p.pager.UsableSize() }
+
+func (p *snapshotPager) PageCount(ctx context.Context) (PageNo, error) {
+	size, err := p.pager.file.FileSize(ctx)
+	if err != nil {
+		return 0, err
+	}
+	count := PageNo(size / int64(p.pager.pageSize))
+	if committed := PageNo(p.wal.CommittedSize()); committed > 0 {
+		return committed, nil
+	}
+	if max := PageNo(p.wal.MaxPageNo()); max > count {
+		return max, nil
+	}
+	return count, nil
+}
+
+func (p *snapshotPager) ReadPage(ctx context.Context, pgno PageNo) ([]byte, error) {
+	if pgno == 0 {
+		return nil, ErrInvalidPageNo
+	}
+	if buf, ok := p.cache.get(pgno); ok {
+		return buf, nil
+	}
+	if buf, ok, err := p.wal.Read(ctx, uint32(pgno)); err != nil {
+		return nil, err
+	} else if ok {
+		p.cache.put(pgno, buf)
+		return buf, nil
+	}
+	off := int64(pgno-1) * int64(p.pager.pageSize)
+	buf := make([]byte, p.pager.pageSize)
+	n, err := p.pager.file.ReadAt(ctx, buf, off)
+	if err != nil {
+		return nil, err
+	}
+	if n != p.pager.pageSize {
+		return nil, ErrPageOutOfRange
+	}
+	p.cache.put(pgno, buf)
+	return buf, nil
+}
+
+func (p *snapshotPager) DataVersion(context.Context) (int64, error) {
+	return int64(p.wal.MxFrame()), nil
+}
+
+// Close deliberately does not close the parent pager or its file; it merely
+// completes the statement-scoped facade.
+func (p *snapshotPager) Close(context.Context) error { return nil }
+
+// ReadBTreePage preserves the optional pager cache interface used by B-tree
+// cursors.  WAL-backed pages are decoded per call because their raw buffers
+// are statement-local.
+func (p *snapshotPager) ReadBTreePage(ctx context.Context, pgno PageNo) (*format.BTreePage, error) {
+	if pgno == 0 {
+		return nil, ErrInvalidPageNo
+	}
+	if page := p.cache.getParsed(pgno); page != nil {
+		return page, nil
+	}
+	raw, err := p.ReadPage(ctx, pgno)
+	if err != nil {
+		return nil, err
+	}
+	var hdrOff uint16
+	if pgno == 1 {
+		hdrOff = format.HeaderSize
+	}
+	page, err := format.DecodeBTreePage(raw, uint32(pgno), hdrOff)
+	if err != nil {
+		return nil, err
+	}
+	p.cache.putParsed(pgno, raw, page)
+	return page, nil
+}
+
 // Close releases the underlying file. The caller still owns wal (Open'd
 // separately) and is responsible for Closing it.
 func (p *WriteablePager) Close(ctx context.Context) error {
@@ -265,7 +365,7 @@ func (p *WriteablePager) Close(ctx context.Context) error {
 
 // Begin starts a transaction. TxRead is always allowed and lock-free.
 // TxWrite requires WAL (or DirectWrite) and is exclusive within this Pager.
-func (p *WriteablePager) Begin(_ context.Context, mode TxMode) (*Tx, error) {
+func (p *WriteablePager) Begin(ctx context.Context, mode TxMode) (*Tx, error) {
 	if mode == TxWrite {
 		if p.wal == nil && !p.directWrite {
 			return nil, ErrNoWAL
@@ -286,19 +386,30 @@ func (p *WriteablePager) Begin(_ context.Context, mode TxMode) (*Tx, error) {
 		p.writerTx = t
 		return t, nil
 	}
-	return &Tx{pager: p, mode: TxRead}, nil
+	view, err := p.Snapshot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &Tx{pager: p, mode: TxRead, readPager: view}, nil
 }
 
 // Tx is a (read or write) transaction handle.
 type Tx struct {
 	pager *WriteablePager
 	mode  TxMode
+	// readPager is a statement-independent snapshot held by TxRead.  It is
+	// nil for direct-write/no-WAL pagers and all write transactions.
+	readPager Pager
 
 	mu     sync.Mutex
 	closed bool
 
 	// Write-only state.
 	dirty map[PageNo][]byte
+	// clean caches pages read by a write transaction before they become
+	// dirty.  A write transaction has a stable committed base view, so B-tree
+	// navigation can reuse these buffers instead of re-reading WAL frames.
+	clean map[PageNo][]byte
 	// seq is a per-tx monotonic counter advanced at every savepoint and at
 	// every dirty-page (re)write. It orders savepoint frames against page
 	// writes so snapshots can be taken lazily (copy-on-write).
@@ -334,6 +445,9 @@ type Tx struct {
 	// DDL layer can update sqlite_schema.rootpage after commit.
 	movedRoots map[uint32]uint32
 }
+
+// IsWrite reports whether this transaction may modify pages.
+func (t *Tx) IsWrite() bool { return t != nil && t.mode == TxWrite }
 
 // savepointFrame snapshots write-transaction state under a case-insensitive
 // name. Instead of deep-copying every dirty page at creation, frames use
@@ -506,7 +620,49 @@ func (t *Tx) pageLocked(ctx context.Context, pgno PageNo) ([]byte, error) {
 			return append([]byte(nil), buf...), nil
 		}
 	}
-	return t.pager.ReadPage(ctx, pgno)
+	if t.readPager != nil {
+		return t.readPager.ReadPage(ctx, pgno)
+	}
+	return t.readCleanLocked(ctx, pgno)
+}
+
+// pageForReader is the internal read facade used by Tx.AsReader.  B-tree
+// cursors only read these buffers, so a write transaction may safely expose
+// its dirty page directly.  Tx.Page remains the public defensive-copy API.
+func (t *Tx) pageForReader(ctx context.Context, pgno PageNo) ([]byte, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closed {
+		return nil, ErrTxClosed
+	}
+	if t.mode == TxWrite {
+		if buf, ok := t.dirty[pgno]; ok {
+			return buf, nil
+		}
+	}
+	if t.readPager != nil {
+		return t.readPager.ReadPage(ctx, pgno)
+	}
+	return t.readCleanLocked(ctx, pgno)
+}
+
+func (t *Tx) readCleanLocked(ctx context.Context, pgno PageNo) ([]byte, error) {
+	if t.mode == TxWrite {
+		if buf, ok := t.clean[pgno]; ok {
+			return buf, nil
+		}
+	}
+	buf, err := t.pager.ReadPage(ctx, pgno)
+	if err != nil {
+		return nil, err
+	}
+	if t.mode == TxWrite {
+		if t.clean == nil {
+			t.clean = make(map[PageNo][]byte)
+		}
+		t.clean[pgno] = buf
+	}
+	return buf, nil
 }
 
 // DirtyPage returns a writeable copy of pgno's bytes. Subsequent calls
@@ -553,10 +709,11 @@ func (t *Tx) dirtyPageLocked(ctx context.Context, pgno PageNo) ([]byte, error) {
 	} else {
 		t.pager.cache.del(pgno)
 	}
-	src, err := t.pager.readPageNoWAL(ctx, pgno)
+	src, err := t.readCleanLocked(ctx, pgno)
 	if err != nil {
 		return nil, err
 	}
+	delete(t.clean, pgno)
 	dup := make([]byte, len(src))
 	copy(dup, src)
 	t.dirty[pgno] = dup
@@ -646,7 +803,12 @@ func (t *Tx) Commit(ctx context.Context) error {
 	}
 	if t.mode != TxWrite {
 		t.closed = true
+		readPager := t.readPager
+		t.readPager = nil
 		t.mu.Unlock()
+		if readPager != nil {
+			return readPager.Close(ctx)
+		}
 		return nil
 	}
 
@@ -661,6 +823,7 @@ func (t *Tx) Commit(ctx context.Context) error {
 	// Snapshot dirty pages so we can release the tx mu for any IO.
 	dirty := t.dirty
 	t.dirty = nil
+	t.clean = nil
 	totalCount, err := t.pager.PageCount(ctx)
 	if err != nil {
 		t.mu.Unlock()
@@ -740,14 +903,22 @@ func (t *Tx) Commit(ctx context.Context) error {
 // Rollback discards dirty pages without WAL-Append.
 func (t *Tx) Rollback() error {
 	t.mu.Lock()
-	defer t.mu.Unlock()
 	if t.closed {
+		t.mu.Unlock()
 		return ErrTxClosed
 	}
 	t.dirty = nil
+	t.clean = nil
 	t.pager.cache.resetPinned()
 	t.closed = true
-	if t.mode == TxWrite {
+	mode := t.mode
+	readPager := t.readPager
+	t.readPager = nil
+	t.mu.Unlock()
+	if readPager != nil {
+		_ = readPager.Close(context.Background())
+	}
+	if mode == TxWrite {
 		t.pager.mu.Lock()
 		t.pager.writerTx = nil
 		t.pager.mu.Unlock()
@@ -759,8 +930,16 @@ func (t *Tx) Rollback() error {
 func (t *Tx) finalize() error {
 	t.mu.Lock()
 	t.closed = true
+	t.clean = nil
 	mode := t.mode
+	readPager := t.readPager
+	t.readPager = nil
 	t.mu.Unlock()
+	if readPager != nil {
+		if err := readPager.Close(context.Background()); err != nil {
+			return err
+		}
+	}
 	if mode == TxWrite {
 		t.pager.cache.resetPinned()
 		t.pager.mu.Lock()
@@ -781,7 +960,13 @@ func (t *Tx) abortCommit() {
 		return
 	}
 	t.closed = true
+	t.clean = nil
+	readPager := t.readPager
+	t.readPager = nil
 	t.mu.Unlock()
+	if readPager != nil {
+		_ = readPager.Close(context.Background())
+	}
 	t.pager.cache.resetPinned()
 	if t.mode == TxWrite {
 		t.pager.mu.Lock()
@@ -808,7 +993,13 @@ type txReader struct{ tx *Tx }
 func (r *txReader) PageSize() int   { return r.tx.pager.PageSize() }
 func (r *txReader) UsableSize() int { return r.tx.pager.UsableSize() }
 func (r *txReader) PageCount(ctx context.Context) (PageNo, error) {
-	cnt, err := r.tx.pager.PageCount(ctx)
+	source := Pager(r.tx.pager)
+	r.tx.mu.Lock()
+	if r.tx.readPager != nil {
+		source = r.tx.readPager
+	}
+	r.tx.mu.Unlock()
+	cnt, err := source.PageCount(ctx)
 	if err != nil {
 		return 0, err
 	}
@@ -818,9 +1009,14 @@ func (r *txReader) PageCount(ctx context.Context) (PageNo, error) {
 	return cnt, nil
 }
 func (r *txReader) ReadPage(ctx context.Context, pgno PageNo) ([]byte, error) {
-	return r.tx.Page(ctx, pgno)
+	return r.tx.pageForReader(ctx, pgno)
 }
 func (r *txReader) DataVersion(ctx context.Context) (int64, error) {
+	r.tx.mu.Lock()
+	defer r.tx.mu.Unlock()
+	if r.tx.readPager != nil {
+		return r.tx.readPager.DataVersion(ctx)
+	}
 	return r.tx.pager.DataVersion(ctx)
 }
 func (r *txReader) Close(_ context.Context) error { return nil }

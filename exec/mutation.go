@@ -526,17 +526,38 @@ func deleteRowsForReplace(ctx context.Context, tx *pager.Tx, table *analyzer.Tab
 }
 
 func decodeTableRow(payload []byte, table *analyzer.Table, rowID int64) (*Row, error) {
+	return decodeTableRowInto(payload, table, rowID, nil, nil, nil, nil)
+}
+
+// decodeTableRowInto decodes a table record while reusing the supplied
+// buffers. The returned row, its Values slice, and byte-backed values follow
+// the Iterator ownership contract: callers that retain them must clone.
+//
+// The nil-buffer form is kept through decodeTableRow for mutation paths that
+// need an independently owned row. Scans pass reusable buffers here so
+// ordinary SELECTs avoid allocating a record, mapped table row, and Row for
+// every tuple.
+func decodeTableRowInto(payload []byte, table *analyzer.Table, rowID int64, decodedValues *[]format.Value, serialTypes *[]format.SerialType, mappedValues *[]format.Value, row *Row) (*Row, error) {
 	onDisk := 0
 	for _, column := range table.Columns {
 		if columnIsOnDisk(column) {
 			onDisk++
 		}
 	}
-	decoded, err := decodeRow(payload, onDisk)
+	decoded, _, err := format.DecodeRecordInto(payload, decodedValues, serialTypes)
 	if err != nil {
 		return nil, err
 	}
-	values := make([]format.Value, len(table.Columns))
+	var values []format.Value
+	if mappedValues == nil {
+		values = make([]format.Value, len(table.Columns))
+	} else {
+		if cap(*mappedValues) >= len(table.Columns) {
+			values = (*mappedValues)[:len(table.Columns)]
+		} else {
+			values = make([]format.Value, len(table.Columns))
+		}
+	}
 	field := 0
 	for i, column := range table.Columns {
 		if !columnIsOnDisk(column) {
@@ -555,7 +576,18 @@ func decodeTableRow(payload []byte, table *analyzer.Table, rowID int64) (*Row, e
 	if err := computeVirtualGeneratedColumns(table, values, nil); err != nil {
 		return nil, err
 	}
-	return &Row{Values: values}, nil
+	if decodedValues != nil {
+		*decodedValues = decoded.Values
+	}
+	if mappedValues != nil {
+		*mappedValues = values
+	}
+	if row == nil {
+		row = &Row{}
+	}
+	row.Values = values
+	row.RowID = rowID
+	return row, nil
 }
 
 // columnIsOnDisk reports whether a column occupies a slot in the on-disk

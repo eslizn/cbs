@@ -57,6 +57,8 @@ func DescribePlan(it Iterator) *PlanNode {
 		return &PlanNode{Op: "AGGREGATE", Children: []*PlanNode{DescribePlan(t.Child)}}
 	case *HashJoin:
 		return &PlanNode{Op: "JOIN", Children: []*PlanNode{DescribePlan(t.Left), DescribePlan(t.Right)}}
+	case *MergeJoin:
+		return &PlanNode{Op: "JOIN", Children: []*PlanNode{DescribePlan(t.Left), DescribePlan(t.Right)}}
 	case *NestedLoopJoin:
 		return &PlanNode{Op: "JOIN", Children: []*PlanNode{DescribePlan(t.Left), DescribePlan(t.Right)}}
 	case *UnionAll:
