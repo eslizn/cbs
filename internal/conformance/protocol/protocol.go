@@ -127,6 +127,7 @@ type Client struct {
 }
 
 var commandContext = exec.CommandContext
+var retryTextFileBusyFunc = retryTextFileBusy
 
 func Start(ctx context.Context, executable string, args ...string) (*Client, error) {
 	for attempt := 0; ; attempt++ {
@@ -149,7 +150,7 @@ func Start(ctx context.Context, executable string, args ...string) (*Client, err
 		} else {
 			stdin.Close()
 			stdout.Close()
-			retry, retryErr := retryTextFileBusy(ctx, attempt, err)
+			retry, retryErr := retryTextFileBusyFunc(ctx, attempt, err)
 			if retryErr != nil {
 				return nil, retryErr
 			}

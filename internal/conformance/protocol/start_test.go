@@ -31,7 +31,11 @@ func TestIsTextFileBusy(t *testing.T) {
 
 func TestStartPipeSetupErrors(t *testing.T) {
 	original := commandContext
-	defer func() { commandContext = original }()
+	originalRetry := retryTextFileBusyFunc
+	defer func() {
+		commandContext = original
+		retryTextFileBusyFunc = originalRetry
+	}()
 
 	commandContext = func(ctx context.Context, executable string, args ...string) *exec.Cmd {
 		cmd := exec.CommandContext(ctx, executable, args...)
@@ -49,6 +53,16 @@ func TestStartPipeSetupErrors(t *testing.T) {
 	}
 	if _, err := Start(context.Background(), "missing"); err == nil {
 		t.Fatal("StdoutPipe setup unexpectedly succeeded")
+	}
+
+	commandContext = func(ctx context.Context, executable string, args ...string) *exec.Cmd {
+		return exec.CommandContext(ctx, "missing")
+	}
+	retryTextFileBusyFunc = func(context.Context, int, error) (bool, error) {
+		return false, errors.New("retry failure")
+	}
+	if _, err := Start(context.Background(), "missing"); err == nil || err.Error() != "retry failure" {
+		t.Fatalf("retry error = %v", err)
 	}
 }
 
