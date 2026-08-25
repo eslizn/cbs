@@ -13,7 +13,9 @@ import (
 	"math"
 	"os/exec"
 	"strconv"
+	"strings"
 	"sync"
+	"time"
 
 	"github.com/eslizn/cbs/errs"
 )
@@ -125,25 +127,41 @@ type Client struct {
 }
 
 func Start(ctx context.Context, executable string, args ...string) (*Client, error) {
-	cmd := exec.CommandContext(ctx, executable, args...)
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		return nil, err
+	for attempt := 0; attempt < 3; attempt++ {
+		cmd := exec.CommandContext(ctx, executable, args...)
+		stdin, err := cmd.StdinPipe()
+		if err != nil {
+			return nil, err
+		}
+		stdout, err := cmd.StdoutPipe()
+		if err != nil {
+			stdin.Close()
+			return nil, err
+		}
+		var stderr bytesBuffer
+		cmd.Stderr = &stderr
+		if err := cmd.Start(); err == nil {
+			scanner := bufio.NewScanner(stdout)
+			scanner.Buffer(make([]byte, 64*1024), 64*1024*1024)
+			return &Client{cmd: cmd, stdin: stdin, scanner: scanner, nextID: 1}, nil
+		} else {
+			stdin.Close()
+			stdout.Close()
+			if !isTextFileBusy(err) || attempt == 2 {
+				return nil, err
+			}
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(25 * time.Millisecond):
+			}
+		}
 	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		stdin.Close()
-		return nil, err
-	}
-	var stderr bytesBuffer
-	cmd.Stderr = &stderr
-	if err := cmd.Start(); err != nil {
-		stdin.Close()
-		return nil, err
-	}
-	scanner := bufio.NewScanner(stdout)
-	scanner.Buffer(make([]byte, 64*1024), 64*1024*1024)
-	return &Client{cmd: cmd, stdin: stdin, scanner: scanner, nextID: 1}, nil
+	return nil, ctx.Err()
+}
+
+func isTextFileBusy(err error) bool {
+	return strings.Contains(strings.ToLower(err.Error()), "text file busy")
 }
 
 // bytesBuffer is a concurrency-safe-enough stderr collector: os/exec writes it
