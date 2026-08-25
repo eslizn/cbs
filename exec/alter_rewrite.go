@@ -610,7 +610,40 @@ func rewriteIndexTableName(sql, newName string) string {
 func rewriteColumnNameInSchemaSQL(sql, table, oldCol, newCol string) string {
 	tokens := lexAlterSQL(sql)
 	var rewrites []rewrite
+
+	// Track INSERT ... (column list) targets.  An unqualified column name
+	// inside the column list of a different table (e.g. an audit-log INSERT
+	// inside a trigger body) resolves against that table, so it must not be
+	// rewritten; SQLite only rewrites references attributable to the renamed
+	// table.  Only a parenthesised list immediately after the table name is
+	// a column list; VALUES/expression parens are not.  A column list is a
+	// single paren pair, so no nesting depth is needed.
+	insertTable := ""
+	inColList := false
 	for i, tok := range tokens {
+		if tok.kind == lexer.TokLParen {
+			if insertTable != "" && !inColList {
+				inColList = true
+			}
+			continue
+		}
+		if tok.kind == lexer.TokRParen {
+			if inColList {
+				inColList = false
+				insertTable = ""
+			}
+			continue
+		}
+		if isKeywordToken(tok, "INTO") && i+1 < len(tokens) && isNameToken(tokens[i+1]) {
+			if i+2 < len(tokens) && tokens[i+2].kind == lexer.TokLParen {
+				insertTable = tokens[i+1].value
+				inColList = false
+			} else {
+				insertTable = ""
+				inColList = false
+			}
+			continue
+		}
 		if !nameEquals(tok, oldCol) {
 			continue
 		}
@@ -639,6 +672,11 @@ func rewriteColumnNameInSchemaSQL(sql, table, oldCol, newCol string) string {
 			if !nameEquals(qual, table) && !isTriggerRowAlias(qual) {
 				continue
 			}
+		}
+		if inColList && prev.kind != lexer.TokDot && !strings.EqualFold(insertTable, table) {
+			// Unqualified name in the column list of another table: the
+			// name belongs to that table.
+			continue
 		}
 		rewrites = append(rewrites, rewrite{start: tok.start, end: tok.end, text: rewriteNameToken(tok, newCol)})
 	}
