@@ -4,6 +4,9 @@
 //
 //	s3://key:secret@region.host/bucket?db=app.db             → CBS S3 backend
 //	s3:///path/to/container?db=app.db&mode=rw                 → CBS FS backend
+//	tcb://user:password@endpoint/bucket/db[/prefix] → CloudBase
+//	gcs://bucket/prefix?db=app.db&access_token=...              → GCS backend
+//	azure://account/container/prefix?db=app.db&account_key=...  → Azure backend
 //	/path/to/file.db                                          → local SQLite file
 //	:memory:                                                  → in-memory database
 //	/path/to/file.db?mode=rw                                  → local SQLite (rw)
@@ -92,7 +95,7 @@ func (c *Connector) Connect(ctx context.Context) (conn driver.Conn, err error) {
 
 // DSN is a parsed connection string.
 type DSN struct {
-	IsCBS bool // true when the DSN uses s3:// scheme (CBS container protocol)
+	IsCBS bool // true when the DSN uses a CBS object-storage scheme
 
 	Path string // CBS: container directory or S3 bucket prefix; local: file path
 	DB   string // the dbname inside the manifest (CBS only)
@@ -107,6 +110,19 @@ type DSN struct {
 	AWSAccessKeyID  string
 	AWSSecretKey    string
 	AWSSessionToken string
+
+	// CloudBase-only.
+	CloudBaseEnvID       string
+	CloudBaseBucketID    string
+	CloudBaseAccessToken string
+	CloudBaseSecretID    string
+	CloudBaseSecretKey   string
+	CloudBaseEndpoint    string
+	GCSBucket            string
+	GCSAccessToken       string
+	AzureAccountName     string
+	AzureAccountKey      string
+	AzureContainer       string
 
 	// CacheDir holds the local commit-state.json + WAL. Defaults to a
 	// derived path when empty.
@@ -125,18 +141,166 @@ type DSN struct {
 	Memory bool
 }
 
-// ParseDSN parses a connection string. If it starts with s3:// the DSN
-// is treated as a CBS container; otherwise it is a local SQLite path.
+// ParseDSN parses a connection string. s3:// and tcb:// are CBS
+// containers; other values are local SQLite paths.
 //
 //	s3://key:secret@region.host/bucket?db=app.db          → CBS S3
 //	s3:///path/to/container?db=app.db&mode=rw              → CBS FS
+//	tcb://user:password@endpoint/bucket/db → CloudBase
+//	gcs://bucket?db=app.db&access_token=...                 → GCS
+//	azure://account/container?db=app.db&account_key=...    → Azure
 //	/path/to/file.db                                       → local SQLite
 //	:memory:                                               → in-memory
 func ParseDSN(s string) (*DSN, error) {
+	if strings.HasPrefix(s, "tcb://") {
+		return parseCloudBaseDSN(s)
+	}
+	if strings.HasPrefix(s, "gcs://") {
+		return parseGCSDSN(s)
+	}
+	if strings.HasPrefix(s, "azure://") {
+		return parseAzureDSN(s)
+	}
 	if strings.HasPrefix(s, "s3://") {
 		return parseCBSDSN(s)
 	}
+	if strings.Contains(s, "://") {
+		return nil, fmt.Errorf("%w: unsupported storage scheme", ErrInvalidDSN)
+	}
 	return parseLocalDSN(s)
+}
+
+func parseGCSDSN(s string) (*DSN, error) {
+	u, err := url.Parse(s)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidDSN, err)
+	}
+	q := u.Query()
+	d := &DSN{IsCBS: true, DB: q.Get("db"), Mode: q.Get("mode"), GCSBucket: u.Host, GCSAccessToken: q.Get("access_token"), CacheDir: q.Get("cache_dir")}
+	if d.Mode == "" {
+		d.Mode = "rw"
+	} else if d.Mode == "rwc" {
+		d.Mode = "rw"
+	}
+	if err := validateMode(d.Mode); err != nil {
+		return nil, err
+	}
+	d.KeyPrefix = strings.Trim(strings.TrimPrefix(u.Path, "/"), "/")
+	if d.GCSBucket == "" || d.DB == "" || d.GCSAccessToken == "" {
+		return nil, fmt.Errorf("%w: gcs DSN requires bucket, db and access_token", ErrInvalidDSN)
+	}
+	return d, nil
+}
+
+func parseAzureDSN(s string) (*DSN, error) {
+	u, err := url.Parse(s)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidDSN, err)
+	}
+	q := u.Query()
+	d := &DSN{IsCBS: true, DB: q.Get("db"), Mode: q.Get("mode"), AzureAccountName: u.Host, AzureAccountKey: q.Get("account_key"), CacheDir: q.Get("cache_dir")}
+	if d.Mode == "" {
+		d.Mode = "rw"
+	} else if d.Mode == "rwc" {
+		d.Mode = "rw"
+	}
+	if err := validateMode(d.Mode); err != nil {
+		return nil, err
+	}
+	d.AzureContainer, d.KeyPrefix = splitPathFirstSegment(u.Path)
+	if d.AzureAccountName == "" || d.AzureContainer == "" || d.DB == "" || d.AzureAccountKey == "" {
+		return nil, fmt.Errorf("%w: azure DSN requires account, container, db and account_key", ErrInvalidDSN)
+	}
+	return d, nil
+}
+
+// parseCloudBaseDSN handles:
+// tcb://[secret-id:secret-key@]<endpoint>/<bucket-id>/<db>[/<key-prefix>]
+func parseCloudBaseDSN(s string) (*DSN, error) {
+	u, err := url.Parse(s)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidDSN, err)
+	}
+	q := u.Query()
+	d := &DSN{IsCBS: true, Mode: q.Get("mode")}
+	if d.Mode == "" {
+		d.Mode = "rw"
+	} else if d.Mode == "rwc" {
+		d.Mode = "rw"
+	}
+	if err := validateMode(d.Mode); err != nil {
+		return nil, err
+	}
+	if u.Host == "" {
+		return nil, fmt.Errorf("%w: tcb DSN requires endpoint", ErrInvalidDSN)
+	}
+	parts := splitPathSegments(u.Path)
+	legacyPath := false
+	if q.Get("env_id") == "" && len(parts) >= 1 && bucketEnvID(u.Hostname()) != "" {
+		// Short form: tcb://<bucket-id>/<db>[/<prefix>]. The bucket embeds
+		// the environment ID, so the default gateway can be derived.
+		d.CloudBaseBucketID, d.DB = u.Hostname(), parts[0]
+		if len(parts) > 1 {
+			d.KeyPrefix = strings.Join(parts[1:], "/")
+		}
+		d.CloudBaseEnvID = bucketEnvID(d.CloudBaseBucketID)
+		d.CloudBaseEndpoint = "https://" + d.CloudBaseEnvID + ".api.tcloudbasegateway.com"
+	} else if q.Get("env_id") == "" && len(parts) >= 2 {
+		d.CloudBaseBucketID, d.DB = parts[0], parts[1]
+		if len(parts) > 2 {
+			d.KeyPrefix = strings.Join(parts[2:], "/")
+		}
+	} else {
+		// Keep accepting the original query-based shape for compatibility.
+		legacyPath = true
+		d.CloudBaseEnvID = q.Get("env_id")
+		d.DB = q.Get("db")
+		d.CloudBaseBucketID, d.KeyPrefix = splitPathFirstSegment(u.Path)
+	}
+	if d.CloudBaseEndpoint == "" {
+		d.CloudBaseEndpoint = "https://" + u.Host
+	}
+	if u.User != nil {
+		user := u.User.Username()
+		password, hasPassword := u.User.Password()
+		if !hasPassword || password == "" {
+			return nil, fmt.Errorf("%w: tcb URI userinfo requires a password/token", ErrInvalidDSN)
+		}
+		if user == "" {
+			d.CloudBaseAccessToken = password
+		} else {
+			d.CloudBaseSecretID, d.CloudBaseSecretKey = user, password
+		}
+	}
+	// The default gateway embeds EnvID in its hostname. A bare host without
+	// env_id remains accepted as the compact tcb://<env-id>/... form.
+	if legacyPath && d.CloudBaseEnvID == "" {
+		const suffix = ".api.tcloudbasegateway.com"
+		if strings.HasSuffix(u.Hostname(), suffix) {
+			d.CloudBaseEnvID = strings.TrimSuffix(u.Hostname(), suffix)
+		} else if !strings.Contains(u.Hostname(), ".") {
+			d.CloudBaseEnvID = u.Hostname()
+			d.CloudBaseEndpoint = ""
+		}
+	}
+	if endpoint := q.Get("endpoint"); endpoint != "" {
+		d.CloudBaseEndpoint = endpoint
+	}
+	if d.CloudBaseBucketID == "" || d.DB == "" {
+		return nil, fmt.Errorf("%w: tcb DSN requires /bucket/db path", ErrInvalidDSN)
+	}
+	if d.CloudBaseEnvID == "" {
+		d.CloudBaseEnvID = bucketEnvID(d.CloudBaseBucketID)
+	}
+	if d.CloudBaseAccessToken == "" {
+		d.CloudBaseAccessToken = q.Get("access_token")
+	}
+	if d.CloudBaseAccessToken == "" && (d.CloudBaseSecretID == "" || d.CloudBaseSecretKey == "") {
+		return nil, fmt.Errorf("%w: tcb DSN requires token or SecretID/SecretKey", ErrInvalidDSN)
+	}
+	d.CacheDir = q.Get("cache_dir")
+	d.AWSSessionToken = q.Get("session_token")
+	return d, nil
 }
 
 // parseCBSDSN handles s3://... URLs (CBS container protocol).
@@ -287,6 +451,43 @@ func splitPathFirstSegment(p string) (first, rest string) {
 	return p, ""
 }
 
+func splitPathSegments(p string) []string {
+	p = strings.Trim(p, "/")
+	if p == "" {
+		return nil
+	}
+	parts := strings.Split(p, "/")
+	for i := range parts {
+		if parts[i] == "" {
+			return nil
+		}
+	}
+	return parts
+}
+
+// bucketEnvID extracts the environment portion from a CloudBase bucket ID:
+// <numeric-prefix>-<env-id>-<numeric-suffix>.
+func bucketEnvID(bucket string) string {
+	first := strings.IndexByte(bucket, '-')
+	last := strings.LastIndexByte(bucket, '-')
+	if first <= 0 || last <= first || last == len(bucket)-1 || !allDigits(bucket[:first]) || !allDigits(bucket[last+1:]) {
+		return ""
+	}
+	return bucket[first+1 : last]
+}
+
+func allDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 // inferRegion extracts the AWS region from an S3 hostname or falls back to the
 // region query parameter.
 //
@@ -427,6 +628,15 @@ func openConn(ctx context.Context, d *DSN) (*Conn, error) {
 			mode = "rw"
 		}
 		return OpenLocalFile(ctx, d.Path, mode)
+	}
+	if d.CloudBaseBucketID != "" {
+		return openCBSCloudBase(ctx, d)
+	}
+	if d.GCSBucket != "" {
+		return openCBSGCS(ctx, d)
+	}
+	if d.AzureContainer != "" {
+		return openCBSAzure(ctx, d)
 	}
 	if d.Bucket != "" {
 		return openCBSS3(ctx, d)

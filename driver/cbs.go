@@ -10,8 +10,11 @@ import (
 	"path/filepath"
 
 	"github.com/eslizn/cbs/cloud/backend"
+	azurebk "github.com/eslizn/cbs/cloud/backend/azure"
 	fsbk "github.com/eslizn/cbs/cloud/backend/fs"
+	gcsbk "github.com/eslizn/cbs/cloud/backend/gcs"
 	s3bk "github.com/eslizn/cbs/cloud/backend/s3"
+	tcbbk "github.com/eslizn/cbs/cloud/backend/tcb"
 	"github.com/eslizn/cbs/cloud/cache"
 	"github.com/eslizn/cbs/cloud/kv"
 	"github.com/eslizn/cbs/cloud/manifest"
@@ -79,6 +82,63 @@ func openCBSFs(ctx context.Context, dsn *DSN) (*Conn, error) {
 	stateDir := filepath.Join(dsn.Path, cbsStateDir)
 	walDir := filepath.Join(dsn.Path, cbsWALDir)
 	return openCBSContainer(ctx, dsn, bk, stateDir, walDir)
+}
+
+func openCBSCloudBase(ctx context.Context, dsn *DSN) (*Conn, error) {
+	if dsn.CloudBaseBucketID == "" || dsn.DB == "" {
+		return nil, fmt.Errorf("%w: cloudbase backend requires bucket and db", ErrInvalidDSN)
+	}
+	if dsn.Mode != "rw" && dsn.Mode != "ro" {
+		return nil, fmt.Errorf("%w: cloudbase backend needs mode=rw or ro", ErrInvalidDSN)
+	}
+	bk, err := tcbbk.New(tcbbk.Config{
+		EnvID: dsn.CloudBaseEnvID, BucketID: dsn.CloudBaseBucketID,
+		AccessToken: dsn.CloudBaseAccessToken, SecretID: dsn.CloudBaseSecretID,
+		SecretKey: dsn.CloudBaseSecretKey, Endpoint: dsn.CloudBaseEndpoint,
+		KeyPrefix: dsn.KeyPrefix,
+	})
+	if err != nil {
+		return nil, err
+	}
+	cacheRoot := dsn.CacheDir
+	if cacheRoot == "" {
+		cacheRoot = filepath.Join(os.TempDir(), cbsCacheDir)
+	}
+	containerKey := dsn.CloudBaseBucketID
+	if dsn.KeyPrefix != "" {
+		containerKey += "_" + sanitiseDirComponent(dsn.KeyPrefix)
+	}
+	stateDir := filepath.Join(cacheRoot, sanitiseDirComponent(containerKey), cbsStateDir)
+	walDir := filepath.Join(cacheRoot, sanitiseDirComponent(containerKey), cbsWALDir)
+	return openCBSContainer(ctx, dsn, bk, stateDir, walDir)
+}
+
+func openCBSGCS(ctx context.Context, dsn *DSN) (*Conn, error) {
+	bk, err := gcsbk.New(gcsbk.Config{Bucket: dsn.GCSBucket, KeyPrefix: dsn.KeyPrefix, AuthMethod: gcsbk.AccessTokenAuth{Token: dsn.GCSAccessToken}})
+	if err != nil {
+		return nil, err
+	}
+	return openCBSRemoteContainer(ctx, dsn, bk, "gcs_"+dsn.GCSBucket)
+}
+
+func openCBSAzure(ctx context.Context, dsn *DSN) (*Conn, error) {
+	bk, err := azurebk.New(azurebk.Config{AccountName: dsn.AzureAccountName, AccountKey: dsn.AzureAccountKey, Container: dsn.AzureContainer, KeyPrefix: dsn.KeyPrefix})
+	if err != nil {
+		return nil, err
+	}
+	return openCBSRemoteContainer(ctx, dsn, bk, "azure_"+dsn.AzureAccountName+"_"+dsn.AzureContainer)
+}
+
+func openCBSRemoteContainer(ctx context.Context, dsn *DSN, bk backend.Backend, name string) (*Conn, error) {
+	cacheRoot := dsn.CacheDir
+	if cacheRoot == "" {
+		cacheRoot = filepath.Join(os.TempDir(), cbsCacheDir)
+	}
+	if dsn.KeyPrefix != "" {
+		name += "_" + sanitiseDirComponent(dsn.KeyPrefix)
+	}
+	root := filepath.Join(cacheRoot, sanitiseDirComponent(name))
+	return openCBSContainer(ctx, dsn, bk, filepath.Join(root, cbsStateDir), filepath.Join(root, cbsWALDir))
 }
 
 // openCBSS3 builds the CBS open path on top of the s3 backend.
@@ -189,7 +249,13 @@ func openCBSContainer(ctx context.Context, dsn *DSN, bk backend.Backend, stateDi
 		dbName:   dsn.DB,
 		stateDir: stateDir,
 	}
-	if dsn.Bucket != "" {
+	if dsn.CloudBaseBucketID != "" {
+		st.storage, st.container, st.account = "cloudbase", dsn.CloudBaseBucketID, dsn.CloudBaseEnvID
+	} else if dsn.GCSBucket != "" {
+		st.storage, st.container = "gcs", dsn.GCSBucket
+	} else if dsn.AzureContainer != "" {
+		st.storage, st.container, st.account = "azure", dsn.AzureContainer, dsn.AzureAccountName
+	} else if dsn.Bucket != "" {
 		st.storage, st.container, st.account = "s3", dsn.Bucket, dsn.AWSAccessKeyID
 	} else {
 		st.storage, st.container = "fs", dsn.Path

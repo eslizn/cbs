@@ -1,8 +1,8 @@
 // Package s3 implements backend.Backend on top of AWS S3 (or any
 // S3-compatible service: MinIO, Cloudflare R2, Wasabi, ...).
 //
-//   - Auth: aws-sdk-go-v2 default chain (env / IMDS / shared config) by
-//     default; explicit static credentials supported via Config.
+//   - Auth: explicit static credentials from Config; the backend does not
+//     read environment variables, shared config, or IMDS credentials.
 //   - If-Match: PutIfMatch sets the IfMatch / IfNoneMatch SDK option;
 //     412 maps to backend.ErrPreconditionFailed.
 //   - Retries / timeouts: caller-side via ctx; SDK retry policy is the
@@ -43,8 +43,8 @@ type Config struct {
 	Endpoint        string // optional: MinIO / R2 / custom
 	UsePathStyle    bool   // MinIO / many on-prem deployments
 	DisableSSL      bool   // local testing only
-	AWSAccessKeyID  string // optional: prefer chain provider when empty
-	AWSSecretKey    string
+	AWSAccessKeyID  string // required; credentials are never read from the environment
+	AWSSecretKey    string // required
 	AWSSessionToken string
 	KeyPrefix       string        // multi-tenant prefix; "" == bucket root
 	HTTPTimeout     time.Duration // unused today; reserved for future hook
@@ -57,9 +57,8 @@ type Backend struct {
 	prefix string // normalised KeyPrefix (always ends with "/" if non-empty)
 }
 
-// New constructs a Backend. Returns an error if the SDK config cannot be
-// loaded; does NOT make any network call (auth / capability probes are
-// the caller's responsibility).
+// New constructs a Backend. Credentials must be supplied explicitly; it does
+// not read environment variables, shared config, or instance metadata.
 func New(ctx context.Context, cfg Config) (*Backend, error) {
 	if cfg.Region == "" {
 		return nil, errors.New("s3 backend: Region is required")
@@ -67,17 +66,18 @@ func New(ctx context.Context, cfg Config) (*Backend, error) {
 	if cfg.Bucket == "" {
 		return nil, errors.New("s3 backend: Bucket is required")
 	}
+	if cfg.AWSAccessKeyID == "" || cfg.AWSSecretKey == "" {
+		return nil, errors.New("s3 backend: AWSAccessKeyID and AWSSecretKey are required; pass credentials explicitly")
+	}
 
 	loadOpts := []func(*awsConfig.LoadOptions) error{
 		awsConfig.WithRegion(cfg.Region),
 	}
-	if cfg.AWSAccessKeyID != "" {
-		loadOpts = append(loadOpts, awsConfig.WithCredentialsProvider(
-			credentials.NewStaticCredentialsProvider(
-				cfg.AWSAccessKeyID, cfg.AWSSecretKey, cfg.AWSSessionToken,
-			),
-		))
-	}
+	loadOpts = append(loadOpts, awsConfig.WithCredentialsProvider(
+		credentials.NewStaticCredentialsProvider(
+			cfg.AWSAccessKeyID, cfg.AWSSecretKey, cfg.AWSSessionToken,
+		),
+	))
 
 	awsCfg, err := awsConfig.LoadDefaultConfig(ctx, loadOpts...)
 	if err != nil {
