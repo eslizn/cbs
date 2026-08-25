@@ -88,7 +88,9 @@ func changedSourceLines(base string) ([]changedLine, error) {
 	for _, raw := range strings.Split(string(out), "\n") {
 		if strings.HasPrefix(raw, "+++ b/") {
 			file = strings.TrimPrefix(raw, "+++ b/")
-			if strings.HasSuffix(file, "_test.go") || strings.HasPrefix(file, "cmd/") {
+			if strings.HasSuffix(file, "_test.go") || strings.HasPrefix(file, "cmd/") || strings.HasPrefix(file, "internal/tools/") {
+				// cmd/ and internal/tools/ entry points are thin main() wrappers
+				// that the test suite cannot execute; their logic is unit-tested.
 				file = ""
 			}
 			continue

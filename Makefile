@@ -1,6 +1,6 @@
 # CBS — Cloud Backed SQLite
 # ==========================
-.PHONY: all build install test test-race orm-integration vet fmt fmtcheck staticcheck govulncheck coverage-gate clean
+.PHONY: all build install test test-race orm-integration vet fmt fmtcheck staticcheck govulncheck coverage-gate clean cgoimportcheck
 .PHONY: bench bench-driver bench-vfs bench-format bench-wal bench-resource bench-mem
 .PHONY: benchcmp compatibility-perf-gate
 .PHONY: stress stress-batch-insert
@@ -53,35 +53,38 @@ help:
 all: build vet test
 
 # ---- Build ----
+ifeq ($(OS),Windows_NT)
+OUT := cbs.exe
+else
+OUT := cbs
+endif
+
 build:
-	go build -o cbs ./cmd/cbs
+	go build -o $(OUT) ./cmd/cbs
 
 install:
 	go install ./cmd/...
 
 clean:
 	go clean -testcache
-	rm -rf tmp/cbs-bench.out tmp/benchcmp/results/
+	go run ./internal/tools/makeclean
 
 # ---- Test ----
 test:
 	go test -count=1 -timeout=2m ./...
 
 test-race:
-	CGO_ENABLED=1 go test -race -count=1 -timeout=30m ./...
+	go run ./internal/tools/runenv CGO_ENABLED=1 go test -race -count=1 -timeout=30m ./...
 
 orm-integration:
-	CGO_ENABLED=1 go test -count=1 -timeout=5m ./integration/orm
+	go run ./internal/tools/runenv CGO_ENABLED=1 go test -count=1 -timeout=5m ./integration/orm
 
 # ---- Lint ----
 fmt:
 	gofmt -s -w .
 
 fmtcheck:
-	@unformatted=$$(gofmt -s -l .); \
-	if [ -n "$$unformatted" ]; then \
-		echo "Files not gofmt'd:"; echo "$$unformatted"; exit 1; \
-	fi
+	go run ./internal/tools/fmtcheck
 
 vet:
 	go vet ./...
@@ -90,20 +93,20 @@ staticcheck:
 	staticcheck -checks=all,-U1000,-ST1000,-ST1003,-ST1020,-ST1022,-ST1023,-S1001,-S1002,-S1011,-S1016,-S1017,-S1021,-SA1012,-SA1019,-SA4004,-SA4006,-SA4010,-SA4026,-SA6005,-SA9003,-SA9004 ./...
 
 govulncheck:
-	GOTOOLCHAIN=go1.26.6+auto govulncheck -scan symbol ./...
+	go run ./internal/tools/runenv GOTOOLCHAIN=go1.26.6+auto govulncheck -scan symbol ./...
 
 coverage-gate:
 	go run ./internal/tools/coveragegate
 
 changed-coverage-gate:
-	CHANGED_COVERAGE_BASE=$(CHANGED_COVERAGE_BASE) go run ./internal/tools/changedcoverage
+	go run ./internal/tools/changedcoverage -base $(CHANGED_COVERAGE_BASE)
 
 # ---- CI pipeline (matches .github/workflows/ci.yml) ----
-ci: fmtcheck vet build test-race coverage-gate fuzz-short changed-coverage-gate compatibility-release-gate compatibility-perf-gate staticcheck govulncheck
-	@if grep -RnE 'import\s+"C"' --include='*.go' .; then \
-		echo "ERROR: cgo import found (forbidden)"; exit 1; \
-	fi
+ci: fmtcheck vet build test-race coverage-gate fuzz-short changed-coverage-gate compatibility-release-gate compatibility-perf-gate staticcheck govulncheck cgoimportcheck
 	@echo "=== CI: all checks passed ==="
+
+cgoimportcheck:
+	go run ./internal/tools/cgoimportcheck
 
 # ============================================================================
 # Benchmarks (Go native testing.B)
@@ -115,9 +118,9 @@ ci: fmtcheck vet build test-race coverage-gate fuzz-short changed-coverage-gate 
 
 BENCHTIME ?= 1s
 BENCHCOUNT ?= 1
-BENCHFLAGS ?= -run=^$$ -bench=. -benchtime=$(BENCHTIME) -count=1
+BENCHFLAGS ?= -run=NONE -bench=. -benchtime=$(BENCHTIME) -count=1
 BENCHCMP_DIR ?= tmp/benchcmp/results
-CHANGED_COVERAGE_BASE ?= HEAD^
+CHANGED_COVERAGE_BASE ?= HEAD~1
 
 bench: bench-driver bench-vfs bench-format bench-wal
 
@@ -136,12 +139,12 @@ bench-wal:
 # Resource evidence: bounded resident page-cache tests plus portable WAL
 # physical/logical byte accounting.
 bench-resource:
-	go test -run 'TestPageCache.*Budget|TestPageCache.*Accounting' -count=1 ./engine/pager/
-	go test -run '^$$' -bench BenchmarkFile_AppendCommitWriteAmplification -benchmem -benchtime=$(BENCHTIME) -count=1 ./engine/wal/
+	go test -run "TestPageCache.*Budget|TestPageCache.*Accounting" -count=1 ./engine/pager/
+	go test -run=NONE -bench BenchmarkFile_AppendCommitWriteAmplification -benchmem -benchtime=$(BENCHTIME) -count=1 ./engine/wal/
 
 # Benchmarks with memory allocation stats (-benchmem).
 bench-mem:
-	go test -run=^$$ -bench=. -benchmem -benchtime=$(BENCHTIME) -count=1 ./driver/ ./vfs/cbs/ ./engine/format/ ./engine/wal/
+	go test -run=NONE -bench=. -benchmem -benchtime=$(BENCHTIME) -count=1 ./driver/ ./vfs/cbs/ ./engine/format/ ./engine/wal/
 
 # ============================================================================
 # Cross-driver comparison (CBS vs modernc vs ncruces)
