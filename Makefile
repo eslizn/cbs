@@ -91,7 +91,7 @@ coverage-gate:
 	go run ./internal/tools/coveragegate
 
 changed-coverage-gate:
-	go run ./internal/tools/changedcoverage
+	CHANGED_COVERAGE_BASE=$(CHANGED_COVERAGE_BASE) go run ./internal/tools/changedcoverage
 
 # ---- CI pipeline (matches .github/workflows/ci.yml) ----
 ci: fmtcheck vet build test-race coverage-gate fuzz-short changed-coverage-gate compatibility-release-gate compatibility-perf-gate staticcheck govulncheck
@@ -112,6 +112,7 @@ BENCHTIME ?= 1s
 BENCHCOUNT ?= 1
 BENCHFLAGS ?= -run=^$$ -bench=. -benchtime=$(BENCHTIME) -count=1
 BENCHCMP_DIR ?= tmp/benchcmp/results
+CHANGED_COVERAGE_BASE ?= HEAD^
 
 bench: bench-driver bench-vfs bench-format bench-wal
 
