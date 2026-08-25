@@ -1278,7 +1278,8 @@ func (ie *InsertExec) Run(ctx context.Context) (ExecResult, error) {
 
 		constraint := validateRowConstraints(ctx, ie.Tx, ie.Table, values, ie.ConflictAction, 0, ie.Params)
 		if constraint.Err != nil {
-			if ie.ConflictHandler != nil && constraint.Err.Err.ExtendedCode == errs.ConstraintUnique {
+			if ie.ConflictHandler != nil && (constraint.Err.Err.ExtendedCode == errs.ConstraintUnique ||
+				constraint.Err.Err.ExtendedCode == errs.ConstraintPrimaryKey) {
 				changes, handled, err := ie.ConflictHandler(ctx, values, MutationConflict{
 					Error: constraint.Err, RowIDs: constraint.ConflictingRowIDs, Index: constraint.Index,
 				})

@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/eslizn/cbs/engine/format"
 	"github.com/eslizn/cbs/engine/pager"
@@ -32,6 +33,74 @@ func valueToGo(v format.Value) driver.Value {
 		return append([]byte(nil), v.Bytes...)
 	}
 	return nil
+}
+
+// sqliteTimestampFormats mirrors mattn/go-sqlite3's SQLiteTimestampFormats:
+// the first layout is used when binding time.Time values, and all layouts
+// are tried (in order) when parsing text from timestamp/datetime/date
+// columns.
+var sqliteTimestampFormats = []string{
+	"2006-01-02 15:04:05.999999999-07:00",
+	"2006-01-02T15:04:05.999999999-07:00",
+	"2006-01-02 15:04:05.999999999",
+	"2006-01-02T15:04:05.999999999",
+	"2006-01-02 15:04:05",
+	"2006-01-02T15:04:05",
+	"2006-01-02 15:04",
+	"2006-01-02T15:04",
+	"2006-01-02",
+}
+
+// datetimeToGo converts a value from a SQLite timestamp/datetime/date
+// column the same way mattn/go-sqlite3 does: TEXT is parsed with the
+// SQLite timestamp formats (zero time on parse failure, trailing "Z"
+// stripped first), INTEGER is a unix seconds timestamp (milliseconds
+// when the magnitude exceeds 1e12). Other storage classes pass through
+// valueToGo unchanged.
+func datetimeToGo(v format.Value) driver.Value {
+	switch v.Kind {
+	case format.ValueText:
+		s := strings.TrimSuffix(string(v.Bytes), "Z")
+		for _, layout := range sqliteTimestampFormats {
+			if t, err := time.ParseInLocation(layout, s, time.UTC); err == nil {
+				return t
+			}
+		}
+		return time.Time{}
+	case format.ValueInt:
+		val := v.Int
+		if val > 1e12 || val < -1e12 {
+			return time.Unix(0, val*int64(time.Millisecond)).UTC()
+		}
+		return time.Unix(val, 0).UTC()
+	}
+	return valueToGo(v)
+}
+
+// queryTimeCols reports, per SELECT output column, whether the column
+// carries a SQLite timestamp/datetime/date declared type. Only plain
+// column references convert (like SQLite's sqlite3_column_decltype);
+// expressions yield no conversion.
+func queryTimeCols(a *analyzer.Analyzed) []bool {
+	timeCols := make([]bool, len(a.OutputCols))
+	for i, out := range a.OutputCols {
+		ref, ok := out.Expr.(*ast.ColumnRef)
+		if !ok || ref.Resolved == nil || ref.Resolved.Outer {
+			continue
+		}
+		// The hidden rowid of a table without an INTEGER PRIMARY KEY
+		// resolves to a synthetic column with ColIndex -1 and no declared
+		// type; the analyzer guarantees TableIndex is in range.
+		tbl := a.Sources[ref.Resolved.TableIndex]
+		if ref.Resolved.ColIndex < 0 || ref.Resolved.ColIndex >= len(tbl.Columns) {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(tbl.Columns[ref.Resolved.ColIndex].DeclType)) {
+		case "timestamp", "datetime", "date":
+			timeCols[i] = true
+		}
+	}
+	return timeCols
 }
 
 // pagerForTable returns the correct pager for a table, routing to the

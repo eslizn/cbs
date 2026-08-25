@@ -30,6 +30,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/eslizn/cbs/engine/btree"
 	"github.com/eslizn/cbs/engine/format"
@@ -1117,6 +1118,21 @@ func loadCatalog(ctx context.Context, pgr pager.Pager, hdr *format.DBHeader, sto
 		},
 		RootPage: 1,
 	})
+	// sqlite_master is the legacy name SQLite keeps as an alias of
+	// sqlite_schema (SQLite 3.33+; both refer to the same schema b-tree).
+	// GORM's migrator introspects tables/columns/indexes through
+	// sqlite_master, so expose the same read-only view under both names.
+	cat.AddTable(&analyzer.Table{
+		Name: "sqlite_master",
+		Columns: []analyzer.Column{
+			{Name: "type", Affinity: analyzer.AffinityText},
+			{Name: "name", Affinity: analyzer.AffinityText},
+			{Name: "tbl_name", Affinity: analyzer.AffinityText},
+			{Name: "rootpage", Affinity: analyzer.AffinityInteger},
+			{Name: "sql", Affinity: analyzer.AffinityText},
+		},
+		RootPage: 1,
+	})
 	return cat, nil
 }
 
@@ -2150,7 +2166,7 @@ func (s *Stmt) QueryContext(ctx context.Context, args []driver.NamedValue) (rows
 		return nil, err
 	}
 	cols := queryColumnNames(s.a, s.conn.runtime)
-	return &Rows{ctx: ctx, it: it, cols: cols, closePager: closePager}, nil
+	return &Rows{ctx: ctx, it: it, cols: cols, timeCols: queryTimeCols(s.a), closePager: closePager}, nil
 }
 
 // queryPager returns the page view used by an ordinary SELECT.  An explicit
@@ -2367,6 +2383,11 @@ func convertGoValue(v any) (format.Value, error) {
 		return format.Value{Kind: format.ValueText, Bytes: []byte(x)}, nil
 	case []byte:
 		return format.Value{Kind: format.ValueBlob, Bytes: append([]byte(nil), x...)}, nil
+	case time.Time:
+		// SQLite has no native time type; bind like mattn/go-sqlite3 as a
+		// text timestamp so values interoperate with sqlite3 CLI and other
+		// drivers (mattn stores SQLiteTimestampFormats[0]).
+		return format.Value{Kind: format.ValueText, Bytes: []byte(x.Format(sqliteTimestampFormats[0]))}, nil
 	}
 	return format.Value{}, fmt.Errorf("%w: unsupported parameter type %T", ErrUnsupported, v)
 }
@@ -2489,9 +2510,13 @@ func countParams(s *ast.SelectStmt) int {
 
 // Rows is the result set.
 type Rows struct {
-	ctx        context.Context
-	it         exec.Iterator
-	cols       []string
+	ctx  context.Context
+	it   exec.Iterator
+	cols []string
+	// timeCols[i] marks output column i as a SQLite timestamp/datetime/
+	// date column, whose TEXT/INTEGER values are surfaced as time.Time
+	// (mirroring mattn/go-sqlite3's decltype-driven conversion).
+	timeCols   []bool
 	closePager func()
 	closed     bool
 }
@@ -2528,6 +2553,10 @@ func (r *Rows) Next(dest []driver.Value) (err error) {
 	for i, v := range row.Values {
 		if i >= len(dest) {
 			break
+		}
+		if i < len(r.timeCols) && r.timeCols[i] {
+			dest[i] = datetimeToGo(v)
+			continue
 		}
 		dest[i] = valueToGo(v)
 	}

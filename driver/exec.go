@@ -2641,7 +2641,7 @@ func vacuumCopy(ctx context.Context, src *Conn, target string) error {
 		// sqlite_schema is the schema b-tree rooted at page 1: it is
 		// queryable as a table but has no data rows of its own to
 		// copy (SQLite never copies it during VACUUM either).
-		if strings.EqualFold(tbl.Name, "sqlite_schema") {
+		if strings.EqualFold(tbl.Name, "sqlite_schema") || strings.EqualFold(tbl.Name, "sqlite_master") {
 			continue
 		}
 		copyCols := make([]string, 0, len(tbl.Columns))

@@ -143,6 +143,7 @@ func parseColumnDef(l *lexer.Lexer) (Column, error) {
 		// continue collecting until it hits a constraint or punctuation.
 	}
 	col.Affinity = AffinityForDeclType(strings.Join(typeWords, " "))
+	col.DeclType = strings.Join(typeWords, " ")
 
 	// Extract COLLATE before skipping other column-level constraints.
 	col.Collation = parseCollate(l)
