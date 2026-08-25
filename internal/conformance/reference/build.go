@@ -120,7 +120,7 @@ func BuildCloudSQLiteDaemon(ctx context.Context, output string) error {
 		sources = append(sources, filepath.Join(cloudDir, name))
 	}
 	sources = append(sources, filepath.Join(sqliteDir, "sqlite3.c"), filepath.Join(sqliteDir, "sqlite3.h"))
-	key, err := buildKey(sources)
+	key, err := buildKey(sources, strings.Join(daemonLinkFlags(), " "))
 	if err != nil {
 		return err
 	}
@@ -164,7 +164,7 @@ func BuildCloudSQLiteDaemonFixture(ctx context.Context, output, module string) e
 	}
 	moduleHeader := strings.TrimSuffix(module, filepath.Ext(module)) + ".h"
 	sources = append(sources, module, moduleHeader, filepath.Join(sqliteDir, "sqlite3.c"), filepath.Join(sqliteDir, "sqlite3.h"))
-	key, err := buildKey(sources)
+	key, err := buildKey(sources, strings.Join(daemonLinkFlags(), " "))
 	if err != nil {
 		return err
 	}
@@ -216,17 +216,8 @@ func compileCloudSQLiteDaemonWithDefines(ctx context.Context, cloudDir, sqliteDi
 		}
 	}
 	args = append(args, "-o", tmp)
-	if runtime.GOOS == "windows" {
-		// The CloudSQLite sources include curl and OpenSSL headers on Windows
-		// too. Keep the platform socket/crypto libraries and explicitly link
-		// the MinGW development libraries so a GCC installation can build the
-		// pinned daemon (the runtime paths are supplied by the environment).
-		args = append(args, "-lcurl", "-lssl", "-lcrypto", "-lws2_32", "-lcrypt32")
-	} else {
-		args = append(args, pkgConfigFlags("openssl", "--cflags")...)
-		args = append(args, "-lcurl", "-lssl", "-lcrypto", "-lm", "-lpthread", "-ldl")
-		args = append(args, pkgConfigFlags("openssl", "--libs")...)
-	}
+	args = append(args, daemonLinkFlags()...)
+
 	cmd := exec.CommandContext(ctx, ccName(), args...)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return "", fmt.Errorf("reference: compile CloudSQLite daemon: %w\n%s", err, out)
@@ -246,13 +237,32 @@ func pkgConfigFlags(packageName, flag string) []string {
 	return strings.Fields(string(out))
 }
 
-// buildKey hashes the compiler identity and the exact sources that go into
-// the runner binary, so the cache invalidates on any source or option change.
-func buildKey(sources []string) (string, error) {
+// daemonLinkFlags returns the platform link libraries shared by the daemon
+// compilers. The flags are part of the cache key so changing them rebuilds
+// cached daemon binaries instead of silently reusing an old artifact.
+func daemonLinkFlags() []string {
+	if runtime.GOOS == "windows" {
+		// The CloudSQLite sources include curl and OpenSSL headers on Windows
+		// too. Keep the platform socket/crypto libraries and explicitly link
+		// the MinGW development libraries so a GCC installation can build the
+		// pinned daemon (the runtime paths are supplied by the environment).
+		return []string{"-lcurl", "-lssl", "-lcrypto", "-lws2_32", "-lcrypt32"}
+	}
+	flags := pkgConfigFlags("openssl", "--cflags")
+	flags = append(flags, "-lcurl", "-lssl", "-lcrypto", "-lm", "-lpthread", "-ldl")
+	return append(flags, pkgConfigFlags("openssl", "--libs")...)
+}
+
+// buildKey hashes the compiler identity, the exact sources and any extra
+// compiler inputs, so the cache invalidates on any source or option change.
+func buildKey(sources []string, extra ...string) (string, error) {
 	h := sha256.New()
 	fmt.Fprintf(h, "cc=%s\n", ccName())
 	for _, option := range CompileOptions {
 		fmt.Fprintf(h, "opt=%s\n", option)
+	}
+	for _, input := range extra {
+		fmt.Fprintf(h, "extra=%s\n", input)
 	}
 	for _, source := range sources {
 		data, err := os.ReadFile(source)

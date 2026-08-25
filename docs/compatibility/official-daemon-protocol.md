@@ -44,6 +44,29 @@ fields are network byte order, but the official U32 arrays used by MRU and
 READ_REPLY are appended as raw native-endian memory by
 `bcvBufferMsgU32Array`; the Go codec preserves that compatibility detail.
 
+## READ_REPLY cache leases
+
+A READ_REPLY does not describe only the requested block: the daemon scans
+every block of the database and reports the cache slot of each resident
+block whose LRU tick falls inside the current min-tick window
+(`bdHandleReadMsg`/`bdFindMinTick` in the pinned `blockcachevfsd.c`), and it
+takes a lease (`nRef`) on every block it reports. The lease is released
+when the owning connection starts its next READ, sends END, or
+disconnects.
+
+Consequences the Go implementation and conformance tests must preserve:
+
+- A connection cannot lease a single block in isolation: any READ (or
+  prefetch-triggered reply) leases every resident block inside the
+  min-tick window. With a cache smaller than the database, the window is
+  `min-tick`-bounded, so the oldest resident blocks are reported as slot 0
+  and stay unleased.
+- Leased blocks cannot be evicted; a download that needs a slot while the
+  whole cache is leased extends the cache file instead of evicting.
+- END MRU arrays and the MRU array of a subsequent READ may only name
+  blocks the connection currently leases; the daemon asserts on any other
+  index.
+
 ## Implemented conformance fixtures
 
 The black-box conformance suite covers:

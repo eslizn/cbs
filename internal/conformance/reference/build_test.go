@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -138,7 +139,11 @@ selectLoop:
 	if closeErr := cc.Close(); closeErr != nil {
 		t.Fatal(closeErr)
 	}
-	if err := cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+	// The daemon exits on its own once the last client disconnects
+	// (-autoexit). On Windows killing an already-exited process reports
+	// ERROR_ACCESS_DENIED instead of os.ErrProcessDone, so treat both as
+	// "already finished".
+	if err := cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) && !errors.Is(err, syscall.Errno(5)) {
 		t.Fatal(err)
 	}
 	<-processDone
@@ -272,8 +277,12 @@ selectLoop:
 		t.Fatalf("READ with MRU = %#v, %v", read, err)
 	}
 	firstSlot := read.Blocks[0]
-	// READ leases belong to a connection and are released when that
-	// connection starts its next READ. Keep block 1 pinned from a second
+	// READ_REPLY reports the slot of every resident block whose LRU tick is
+	// inside the daemon's min-tick window (not just the requested block) and
+	// takes a lease on each reported block. Leases are released when the
+	// owning connection starts its next READ or sends END, so a lease from
+	// one connection keeps every reported block resident across another
+	// connection's READ/END cycle. Keep block 1 leased from a second
 	// connection while the primary connection releases block 0 and reads 2.
 	pinnedClient, err := client.DialDirectory(ctx, dir)
 	if err != nil {
@@ -297,13 +306,18 @@ selectLoop:
 		t.Fatal(err)
 	}
 	read, err = cc.Read(ctx, 2, nil, "fixture-auth")
-	if err != nil || read.Blocks[1] != secondSlot || read.Blocks[2] != firstSlot {
+	// With two cache slots and four blocks the second READ of block 2 cannot
+	// evict the still-leased block 0, so it allocates a fresh cache slot after
+	// evicting the unreferenced prefetched block 3. The reply references
+	// block 0 and block 2 only: block 1 is resident (still leased) but sits
+	// outside the min-tick window and reports slot 0.
+	if err != nil || read.Blocks[0] != firstSlot || read.Blocks[1] != 0 || read.Blocks[2] == 0 || read.Blocks[2] == firstSlot || read.Blocks[2] == secondSlot {
 		t.Fatalf("READ deterministic eviction = %#v, %v", read, err)
 	}
-	if err := cc.End(ctx, []uint32{1}); err != nil {
-		t.Fatal(err)
-	}
-	if err := cc.End(ctx, []uint32{2}); err != nil {
+	// END's MRU array may only name blocks this connection still leases
+	// (block 0 and block 2 from the reply above); the daemon asserts on
+	// out-of-lease indices.
+	if err := cc.End(ctx, []uint32{0, 2}); err != nil {
 		t.Fatal(err)
 	}
 	if err := pinnedClient.End(ctx, []uint32{1}); err != nil {
@@ -337,7 +351,11 @@ selectLoop:
 	if string(raw[start:start+len(markers[3])]) != markers[3] {
 		t.Fatal("official secure cache slot did not decrypt to the fixture block")
 	}
-	if err := cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+	// The daemon exits on its own once the last client disconnects
+	// (-autoexit). On Windows killing an already-exited process reports
+	// ERROR_ACCESS_DENIED instead of os.ErrProcessDone, so treat both as
+	// "already finished".
+	if err := cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) && !errors.Is(err, syscall.Errno(5)) {
 		t.Fatal(err)
 	}
 	<-done
