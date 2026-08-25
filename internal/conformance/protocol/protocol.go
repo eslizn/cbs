@@ -126,9 +126,11 @@ type Client struct {
 	closed  bool
 }
 
+var commandContext = exec.CommandContext
+
 func Start(ctx context.Context, executable string, args ...string) (*Client, error) {
-	for attempt := 0; attempt < 3; attempt++ {
-		cmd := exec.CommandContext(ctx, executable, args...)
+	for attempt := 0; ; attempt++ {
+		cmd := commandContext(ctx, executable, args...)
 		stdin, err := cmd.StdinPipe()
 		if err != nil {
 			return nil, err
@@ -147,17 +149,27 @@ func Start(ctx context.Context, executable string, args ...string) (*Client, err
 		} else {
 			stdin.Close()
 			stdout.Close()
-			if !isTextFileBusy(err) || attempt == 2 {
-				return nil, err
+			retry, retryErr := retryTextFileBusy(ctx, attempt, err)
+			if retryErr != nil {
+				return nil, retryErr
 			}
-			select {
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			case <-time.After(25 * time.Millisecond):
+			if !retry {
+				return nil, err
 			}
 		}
 	}
-	return nil, ctx.Err()
+}
+
+func retryTextFileBusy(ctx context.Context, attempt int, err error) (bool, error) {
+	if !isTextFileBusy(err) || attempt == 2 {
+		return false, nil
+	}
+	select {
+	case <-ctx.Done():
+		return false, ctx.Err()
+	case <-time.After(25 * time.Millisecond):
+		return true, nil
+	}
 }
 
 func isTextFileBusy(err error) bool {
