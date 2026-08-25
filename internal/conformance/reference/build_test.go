@@ -272,11 +272,27 @@ selectLoop:
 		t.Fatalf("READ with MRU = %#v, %v", read, err)
 	}
 	firstSlot := read.Blocks[0]
-	read, err = cc.Read(ctx, 1, nil, "fixture-auth")
-	if err != nil || read.Blocks[1] == 0 || read.Blocks[1] == firstSlot {
-		t.Fatalf("READ second pinned block = %#v, %v", read, err)
+	// READ leases belong to a connection and are released when that
+	// connection starts its next READ. Keep block 1 pinned from a second
+	// connection while the primary connection releases block 0 and reads 2.
+	pinnedClient, err := client.DialDirectory(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
 	}
-	secondSlot := read.Blocks[1]
+	if err := pinnedClient.Attach(ctx, protocol.AttachBody{Storage: "fixture", Account: httpServer.URL, Container: "c", Alias: "c", Flags: protocol.AttachIfNot | protocol.AttachSecure}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pinnedClient.Hello(ctx, "c", "fixture.db", true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pinnedClient.Pass(ctx, "fixture-auth"); err != nil {
+		t.Fatal(err)
+	}
+	pinnedRead, err := pinnedClient.Read(ctx, 1, nil, "fixture-auth")
+	if err != nil || len(pinnedRead.Blocks) <= 1 || pinnedRead.Blocks[1] == 0 || pinnedRead.Blocks[1] == firstSlot {
+		t.Fatalf("READ second pinned block = %#v, %v", pinnedRead, err)
+	}
+	secondSlot := pinnedRead.Blocks[1]
 	if err := cc.End(ctx, []uint32{0}); err != nil {
 		t.Fatal(err)
 	}
@@ -288,6 +304,12 @@ selectLoop:
 		t.Fatal(err)
 	}
 	if err := cc.End(ctx, []uint32{2}); err != nil {
+		t.Fatal(err)
+	}
+	if err := pinnedClient.End(ctx, []uint32{1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := pinnedClient.Close(); err != nil {
 		t.Fatal(err)
 	}
 	read, err = cc.Read(ctx, 3, []uint32{2}, "fixture-auth")
