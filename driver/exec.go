@@ -978,8 +978,14 @@ func (s *Stmt) execReturningInsert(ctx context.Context, st *ast.InsertStmt, para
 		return nil, err
 	}
 
-	// Scan the table for rows with rowid >= lastID (multi-row INSERT).
-	cur := btree.NewTableCursor(s.conn.pager, pager.PageNo(tbl.RootPage))
+	// Scan the table for rows with rowid >= lastID (multi-row INSERT). Use
+	// the current transaction read view so RETURNING also sees rows inserted
+	// inside an explicit database/sql transaction (GORM wraps Create this way).
+	queryPager, closePager, err := s.queryPager(ctx)
+	if err != nil {
+		return nil, err
+	}
+	cur := btree.NewTableCursor(queryPager, pager.PageNo(tbl.RootPage))
 	var rows [][]driver.Value
 	insertedSet := make(map[int64]struct{}, len(insertedIDs))
 	for _, id := range insertedIDs {
@@ -1015,6 +1021,7 @@ func (s *Stmt) execReturningInsert(ctx context.Context, st *ast.InsertStmt, para
 		}
 	}
 	cur.Close()
+	closePager()
 	if len(rows) == 0 {
 		rows = [][]driver.Value{make([]driver.Value, len(colNames))}
 	}
@@ -1181,20 +1188,33 @@ func (s *Stmt) execReturningUpdate(ctx context.Context, st *ast.UpdateStmt, para
 	if err != nil {
 		return nil, err
 	}
-	// Snapshot matching rowids before UPDATE.
-	snap, err := captureReturningRows(ctx, s.conn.pager, tbl, wVal, params)
+	queryPager, closePager, err := s.queryPager(ctx)
 	if err != nil {
+		return nil, err
+	}
+	// Snapshot matching rowids before UPDATE.
+	snap, err := captureReturningRows(ctx, queryPager, tbl, wVal, params)
+	if err != nil {
+		closePager()
 		return nil, err
 	}
 	result, err := s.execUpdate(ctx, st, params)
 	if err != nil {
+		closePager()
 		s.conn.runtime.RecordStatementFailure()
 		return nil, err
 	}
 	changes, _ := result.RowsAffected()
 	s.conn.runtime.RecordStatement(changes, nil)
 	// Read back updated rows by rowid.
-	return buildReturningFromSnapshot(ctx, s.conn.pager, tbl, st.Returning, snap)
+	closePager()
+	queryPager, closePager, err = s.queryPager(ctx)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := buildReturningFromSnapshot(ctx, queryPager, tbl, st.Returning, snap)
+	closePager()
+	return rows, err
 }
 
 func (s *Stmt) execReturningDelete(ctx context.Context, st *ast.DeleteStmt, params *exec.EvalContext) (driver.Rows, error) {
@@ -1210,16 +1230,23 @@ func (s *Stmt) execReturningDelete(ctx context.Context, st *ast.DeleteStmt, para
 	if err != nil {
 		return nil, err
 	}
-	// Capture full row data BEFORE deletion (rows will be gone afterwards).
-	colNames, preRows, err := captureReturningRowData(ctx, s.conn.pager, tbl, wVal, st.Returning, params)
+	queryPager, closePager, err := s.queryPager(ctx)
 	if err != nil {
+		return nil, err
+	}
+	// Capture full row data BEFORE deletion (rows will be gone afterwards).
+	colNames, preRows, err := captureReturningRowData(ctx, queryPager, tbl, wVal, st.Returning, params)
+	if err != nil {
+		closePager()
 		return nil, err
 	}
 	result, err := s.execDelete(ctx, st, params)
 	if err != nil {
+		closePager()
 		s.conn.runtime.RecordStatementFailure()
 		return nil, err
 	}
+	closePager()
 	changes, _ := result.RowsAffected()
 	s.conn.runtime.RecordStatement(changes, nil)
 	if len(preRows) == 0 {
