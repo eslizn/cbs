@@ -25,6 +25,7 @@ import (
 	"errors"
 	"io"
 	"iter"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -146,13 +147,16 @@ func (b *Backend) Get(ctx context.Context, key string) (*backend.Object, error) 
 	if err != nil {
 		return nil, err
 	}
+	modifiedHeader := st.ModTime().UTC().Format(http.TimeFormat)
 	return &backend.Object{
 		ObjectInfo: backend.ObjectInfo{
-			Key:          key,
-			Size:         st.Size(),
-			ETag:         etag,
-			Date:         st.ModTime(),
-			LastModified: st.ModTime(),
+			Key:              key,
+			Size:             st.Size(),
+			ETag:             etag,
+			Date:             st.ModTime(),
+			LastModified:     st.ModTime(),
+			HTTPDate:         modifiedHeader,
+			HTTPLastModified: modifiedHeader,
 		},
 		Body: io.NopCloser(bytesReader(data)),
 	}, nil

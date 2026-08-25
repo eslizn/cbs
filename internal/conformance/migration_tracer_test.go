@@ -3,7 +3,6 @@ package conformance_test
 import (
 	"context"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -127,9 +126,7 @@ func assertIntegrity(t *testing.T, caseID string, response protocol.Response) {
 	if err != nil {
 		t.Fatalf("%s integrity_check value: %v", caseID, err)
 	}
-	result := string(value)
-	if result == "ok" || strings.Contains(result, "Fragmentation of") {
-		return
+	if result := string(value); result != "ok" {
+		t.Fatalf("%s integrity_check reported corruption: %q", caseID, result)
 	}
-	t.Fatalf("%s integrity_check reported corruption: %q", caseID, result)
 }

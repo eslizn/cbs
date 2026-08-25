@@ -11,10 +11,15 @@ make fuzz-short
 make changed-coverage-gate
 make compatibility-release-gate
 make compatibility-perf-gate BENCHTIME=1s
-make compatibility-release-gate
+make bench-resource BENCHTIME=1s
 ```
 
 GitHub Actions 还会执行格式检查、静态检查、漏洞扫描和固定 SQLite 参考实现的 conformance 测试。
+
+参考实现测试需要 C 编译器。Windows 上设置 `CC=gcc`；官方 CloudSQLite
+daemon 测试还需要 OpenSSL、libcurl 和 pkg-config 的开发文件。CI 使用
+Ubuntu 并安装 `libssl-dev libcurl4-openssl-dev pkg-config`。这些依赖只用于
+conformance oracle，CBS 生产包保持纯 Go。
 
 ## Conformance
 

@@ -1,6 +1,6 @@
 # SQLite compatibility audit
 
-Last audited: 2026-08-22
+Last audited: 2026-08-25
 
 Reference implementation: SQLite 3.53.4 (2026-07-24). The machine-readable
 feature profile is `conformance/sqlite-3.53.4.json`; its generated summary is
@@ -9,12 +9,9 @@ not currently claim complete SQLite compatibility.
 
 ## Current position
 
-Task 52 in the compatibility plan is complete. Tasks 53–54 have working
-benchmark and migration gates but still lack their full resource and complete
-manifest coverage requirements. Task 55 remains open: the release gate
-correctly refuses promotion while partial or unsupported manifest entries
-remain. The checked tasks may still contain explicit `Partial` entries or
-documented implementation deviations.
+Tasks 1–56 in the compatibility plan are complete. Coverage, migration,
+performance and release gates pass for the declared profile. There are no
+partial or unsupported in-scope manifest entries.
 
 The current manifest contains 297 entries:
 
@@ -51,15 +48,19 @@ The generated category breakdown is authoritative; update it with
   supported cases; three explicitly classified exclusions remain documented in
   task 51.
 
-## Remaining compatibility gaps
+## Declared boundaries and future profiles
 
 The generated manifest, rather than this narrative, is the source of truth for
-individual feature status. The main remaining areas are:
+individual feature status. These are not unfinished items in the current
+profile:
 
 - SQLite C API/loadable-extension behavior and platform-global allocator or
   fsync controls remain out of scope;
-- deeper planner/resource behavior beyond the connection-level PRAGMA contract
-  remains an explicit follow-up area.
+- deeper planner/resource behavior may be introduced by a future profile with
+  its own measurable acceptance criteria;
+- CBS does not maintain SQLite's cross-process `-shm` wal-index, so a live
+  reference process must reopen or refresh its index before consuming CBS WAL
+  appends. Fresh readers and sequential writer handoffs are covered.
 
 SQLite's C API and loadable-extension ABI remain out of scope. CBS exposes a
 Go `database/sql` driver. Platform-specific fsync controls and allocator-global
@@ -75,15 +76,18 @@ The repository has these executable checks:
 - `make coverage-gate`
 - `make fuzz-short`
 - `make benchcmp BENCHTIME=2s`
+- `make bench-resource BENCHTIME=1s`
 - `make compatibility-perf-gate`
 - `make compatibility-release-gate`
 
-On 2026-08-22, the coverage gate measured 82.3% overall. The total floor is
-75%; all package floors passed, including `driver` at 85.1% and `exec` at
-85.0%. Changed-code coverage and fuzz orchestration are enforced by CI. The
-performance gate covers latency, bytes/op and allocations/op;
-page-cache/RSS and file-level write-amplification evidence remain follow-up
-work. The release gate passes with no partial or unsupported manifest entries;
+On 2026-08-25, the Windows coverage gate measured 81.4% overall. The total
+floor is 75%; all package floors passed, including `driver` at 85.0% and
+`exec` at 85.3%. Changed-code coverage and fuzz orchestration are enforced by CI. The
+performance gate covers latency, bytes/op and allocations/op. Page-cache
+resident bounds are asserted by pager tests, and the resource benchmark reports
+portable WAL physical/logical byte amplification. OS-wide RSS varies with the
+runtime and is profiling evidence rather than a release invariant. The release
+gate passes with no partial or unsupported manifest entries;
 the performance and migration acceptance gates also pass.
 Benchmark artifacts are written under
 `tmp/`, not the repository root.

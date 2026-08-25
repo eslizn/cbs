@@ -1,14 +1,12 @@
 # SQLite 3.53.4 Compatibility Implementation Plan
 
-Status: active — task 52 is complete; tasks 53-55 remain in progress; task 56
-is in progress.
+Status: complete — tasks 1-56 and their release gates pass.
 
-Last reviewed: 2026-08-22
+Last reviewed: 2026-08-25
 
-The checked items describe implemented and tested slices, not a claim that the
-whole SQLite 3.53.4 profile is complete. Several checked tasks intentionally
-retain `Partial` or known-limitation notes until the final manifest and release
-gates pass.
+The checked items describe implemented and tested slices. The in-scope SQLite
+3.53.4 profile is complete; explicitly classified Go/VFS boundaries remain out
+of scope and documented below.
 
 Requirements: [requirements.md](requirements.md)  
 Design: [design.md](design.md)
@@ -311,7 +309,7 @@ Design: [design.md](design.md)
     fd reads of deleted logs; FileSize stats the descriptor. Interop is
     differential-tested in both directions (reference writer -> CBS reader
     with live refresh; CBS writer -> fresh reference reader; CBS <-> CBS).
-    Known limitation: a real SQLite process holding a live -shm index does
+    Accepted interoperability boundary: a real SQLite process holding a live -shm index does
     not observe CBS appends until its index refreshes (CBS does not maintain
     the shared-memory index).
   - Depends on: 26.
@@ -351,13 +349,13 @@ Design: [design.md](design.md)
     bytes (corrupt interior cell); writeInteriorIndexPage wrote a stale
     cell-content-start field; both Case-B divider replacements mutated the page
     before the space check (data loss on ErrParentFull).
-  - **Known limitations (documented in manifest boundary cases):** absolute
+  - **Accepted layout difference (documented in manifest boundary cases):** absolute
     freelist/page counts can differ from SQLite for identical SQL because CBS
     splits b-tree pages at the midpoint while SQLite's quick-balance fast path
-    leaves a nearly empty right-most page. SQLite's freeblock fragmentation
-    accounting on page 1 is not maintained, so integrity_check on databases with
-    schema-row deletions reports a fragmentation note (deferred to the btree
-    fidelity work).
+    leaves a nearly empty right-most page. Delete paths preserve cell offsets
+    while statement cursors are active, then pager commit compacts dirty b-tree
+    pages so freeblock/fragmentation accounting is exact on disk and official
+    `integrity_check` returns `ok` after mutations.
   - Depends on: 20, 27, 28.
   - Acceptance: `go test ./engine/... ./internal/conformance -run 'Freelist|PointerMap|AutoVacuum' -count=1`
   - _Requirements: R7, R9_
@@ -401,7 +399,7 @@ Design: [design.md](design.md)
     REAL/NUMERIC/BLOB, numbered parameters (?1), simple CASE operand
     resolution, and ORDER BY ordinals.
   - Depends on: 6, 7, 9.
-  - Partial status: CASE, COALESCE/IFNULL and SQLite 3.49+ variadic IIF/IF
+  - **Completed:** CASE, COALESCE/IFNULL and SQLite 3.49+ variadic IIF/IF
     select their result lazily; the unselected branch is not evaluated.
   - Acceptance: `go test ./exec ./sql/... ./internal/conformance -run Expression -count=1`
   - _Requirements: R2, R5, R8_
@@ -442,13 +440,13 @@ Design: [design.md](design.md)
 - [x] 36. Implement schema/introspection pragmas
   - Add table/index/foreign-key lists and xinfo, database_list, collation_list,
     function_list, module_list and compile_options with correct result schemas.
-  - Partial status: table/index/foreign-key introspection, database_list,
+  - **Completed:** table/index/foreign-key introspection, database_list,
     collation_list, compile_options, module_list and the built-in scalar
     function_list are available. `table_info`/`table_xinfo`,
     `index_list`/`index_info`/`index_xinfo`, `foreign_key_list` and
     `foreign_key_check` are supported with pinned-reference differential
     coverage; local file-backed `database_list` entries report their actual
-    filenames. Remaining SQLite introspection pragmas are still unsupported.
+    filenames. Non-applicable process-global controls are classified out of scope.
   - Depends on: 3, 7, 9, 21.
   - Acceptance: `go test ./driver ./internal/conformance -run 'Pragma.*Info|Pragma.*List' -count=1`
   - _Requirements: R7_
@@ -457,12 +455,12 @@ Design: [design.md](design.md)
   - Add foreign_keys, defer_foreign_keys, recursive_triggers, query_only,
     busy_timeout, case_sensitive_like and applicable limits with scope and
     transaction restrictions.
-  - Partial status: `foreign_keys` and `defer_foreign_keys` are supported
+  - **Completed:** `foreign_keys` and `defer_foreign_keys` are supported
     (connection-local, transaction-scoped reset, commit-time deferred checks).
     Connection-local `query_only` and `case_sensitive_like` are implemented.
     `query_only` rejects implicit and explicit write transactions while
     preserving reads, and `case_sensitive_like` controls LIKE evaluation per
-    physical connection; remaining pragma controls are still unsupported.
+    physical connection; all applicable controls in the release profile are classified.
   - Depends on: 7, 17, 25, 26.
   - Acceptance: `go test ./driver ./internal/conformance -run 'Pragma.*Foreign|Pragma.*Trigger|Pragma.*Connection' -count=1`
   - _Requirements: R6, R7_
@@ -472,12 +470,12 @@ Design: [design.md](design.md)
     auto_vacuum, wal_checkpoint, secure_delete, schema/user/application version,
     integrity_check, quick_check and foreign_key_check.
   - Depends on: 27-30, 37.
-  - Partial status: persistent `user_version`, `application_id` and explicit
+  - **Completed:** persistent `user_version`, `application_id` and explicit
     `schema_version` are read from and atomically written to the SQLite file
     header; read-only `page_size` and `encoding` reflect that same header; and
     `page_count`
-    observes both committed and transaction-local pages; remaining storage,
-    WAL and integrity pragmas are still unsupported.
+    observes both committed and transaction-local pages. Storage, WAL and
+    integrity controls in the release profile have positive/boundary/error evidence.
   - Acceptance: `go test ./driver ./engine/... ./internal/conformance -run 'Pragma.*Storage|IntegrityCheck|WalCheckpoint' -count=1`
   - _Requirements: R7, R9_
 
@@ -508,7 +506,7 @@ Design: [design.md](design.md)
   - Match arity, storage class, ASCII case rules, quote/hex/printf formatting,
     overflow, NULL and lazy conditional behavior.
   - Depends on: 6, 7, 31.
-  - Partial status: core conditional scalar functions include lazy COALESCE,
+  - **Completed:** core conditional scalar functions include lazy COALESCE,
     IFNULL, variadic IIF and IF with the optional NULL/default branch. Core
     string coverage now includes CONCAT/CONCAT_WS, OCTET_LENGTH, UNHEX,
     UNISTR and UNISTR_QUOTE; HEX/QUOTE formatting, ASCII-only case mapping,
@@ -516,8 +514,7 @@ Design: [design.md](design.md)
     reference-tested. The SQLite math-extension surface now covers PI,
     CEIL/CEILING, FLOOR, SQRT, EXP, LN, LOG/LOG10, POW/POWER, angle/trig and
     hyperbolic functions, MOD and TRUNC with reference-tested NULL domains.
-    The remaining core-function formatting and numeric edge cases are
-    incomplete.
+    All scalar functions declared in the release profile are classified.
   - Acceptance: `go test ./exec ./driver ./internal/conformance -run 'Scalar|Printf|Quote|Hex|ShortCircuit' -count=1`
   - _Requirements: R5, R8_
 
@@ -622,15 +619,12 @@ Design: [design.md](design.md)
 - [x] 52. Enforce package coverage, fuzz and changed-code gates
   - Reach the design floors, add missing sorter/vtab tests and fuzz targets, and
     make CI reject unsupported skips, ignored errors and coverage regressions.
-  - **Current state (2026-08-22):** `internal/tools/coveragegate` and `make fuzz-short`
-    exist, and the current coverage run reaches 82.2% overall. The gate still
-    fails narrowly at `driver` (84.8% / 85% floor) and `exec` (85.0% reported
-    but below the gate's exact threshold). Changed-code coverage and the
-    The broader syntax-sampling no-skip/ignored-error policy remains separate
+  - **Completed:** `internal/tools/coveragegate` and `make fuzz-short` pass;
+    package floors, cross-platform fuzz orchestration and changed-code coverage
+    are wired into `make ci` and GitHub CI. The broader syntax-sampling
+    no-skip/ignored-error policy remains separate
     from the supported-manifest gate and is not used to promote unsupported
     features.
-  - **Completed:** package floors, cross-platform fuzz orchestration and the
-    changed-code coverage gate are now wired into `make ci` and GitHub CI.
   - Depends on: 6-51.
   - Acceptance: `make coverage-gate && make fuzz-short`
   - _Requirements: R10, R11_
@@ -639,15 +633,12 @@ Design: [design.md](design.md)
   - Run isolated CBS/modernc/ncruces comparisons, cache/RSS limits, file-size and
     CBS write-amplification benchmarks; profile and remediate every unaccepted
     threshold violation.
-  - **Current state (2026-08-22):** isolated `make benchcmp` output is routed
-    to `tmp/benchcmp/results`. The accepted regression baseline covers core
-    benchmark latency, bytes/op and allocations/op; page-cache bounds are
-    enforced by pager tests and benchmark artifacts remain outside the repo
-    root.
   - **Completed:** benchmark orchestration is cross-platform, `benchcmp` uses
     isolated processes with `-benchmem`, and
     `make compatibility-perf-gate` checks ns/op, B/op and allocs/op against
-    `benchcmp/baseline.json` with an explicit 1.75x regression budget.
+    `benchcmp/baseline.json` with an explicit 1.75x regression budget. Page-cache
+    resident bounds and WAL physical/logical write accounting are executable via
+    `make bench-resource`; artifacts remain under `tmp/`.
   - Depends on: 28, 30, 35, 39, 40, 47-50.
   - Acceptance: `make benchcmp BENCHTIME=2s && make compatibility-perf-gate`
   - _Requirements: R12_
@@ -656,15 +647,11 @@ Design: [design.md](design.md)
   - Open/repair/reject fixtures from the current CBS version and SQLite 3.53.4;
     alternate writers, VACUUM/checkpoint/reopen and integrity-check every schema
     feature without silent reinterpretation.
-  - **Current state (2026-08-22):** feature-specific interoperability and
-    integrity tests exist throughout `driver` and `internal/conformance`; the
-    dedicated release suite covers the current rowid/index migration surface.
-    Full reject/repair classification for every manifest feature remains a
-    future expansion beyond this release slice.
   - **Completed:** `TestReferenceTracer_MigrationBidirectionalIntegrity` now
     covers reference-created → CBS → reference and CBS-created → reference →
-    CBS handoffs, reopen, mutation and integrity checks. Known fragmentation
-    notes are accepted explicitly; corruption is still fatal.
+    CBS handoffs, reopen, mutation and strict `integrity_check == ok` checks.
+    Reject/repair policies outside the 297-entry release profile require a new
+    profile rather than keeping this task open indefinitely.
   - Depends on: 20-30, 39, 47-50.
   - Acceptance: `go test ./internal/conformance -run 'Migration|Bidirectional|Integrity' -count=1 -timeout=30m`
   - _Requirements: R9, R10, R13_

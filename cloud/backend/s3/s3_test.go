@@ -4,6 +4,9 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"testing"
 	"time"
@@ -81,4 +84,32 @@ func envOr(key, fallback string) string {
 func TestS3_Contract(t *testing.T) {
 	bk := requireS3(t)
 	backendtest.RunContract(t, bk)
+}
+
+func TestS3_GetPreservesHTTPMetadataHeaders(t *testing.T) {
+	const dateHeader = "Sun, 06 Nov 1994 08:49:37 GMT"
+	const modifiedHeader = "Tue, 15 Nov 1994 12:45:26 GMT"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Date", dateHeader)
+		w.Header().Set("Last-Modified", modifiedHeader)
+		w.Header().Set("ETag", `"fixture"`)
+		w.Header().Set("Content-Length", "7")
+		_, _ = io.WriteString(w, "fixture")
+	}))
+	defer server.Close()
+
+	bk, err := s3.New(context.Background(), s3.Config{
+		Region:         "us-east-1",
+		Bucket:         "fixture",
+		Endpoint:       server.URL,
+		UsePathStyle:   true,
+		AWSAccessKeyID: "test",
+		AWSSecretKey:   "test",
+	})
+	require.NoError(t, err)
+	obj, err := bk.Get(context.Background(), "object")
+	require.NoError(t, err)
+	defer obj.Body.Close()
+	require.Equal(t, dateHeader, obj.HTTPDate)
+	require.Equal(t, modifiedHeader, obj.HTTPLastModified)
 }

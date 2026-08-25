@@ -159,26 +159,33 @@ func TestPinnedCloudSQLiteDaemonFixtureRead(t *testing.T) {
 	if err := BuildCloudSQLiteDaemonFixture(ctx, bin, module); err != nil {
 		t.Fatal(err)
 	}
-	block := make([]byte, 4096)
-	copy(block, []byte("official secure fixture block"))
-	block2 := make([]byte, 4096)
-	copy(block2, []byte("official secure fixture block two"))
-	id := manifest.BlockID(strings.Repeat("a", 16))
-	id2 := manifest.BlockID(strings.Repeat("b", 16))
-	man, err := (&manifest.Manifest{Version: manifest.Version, BlockSize: 4096, NameBytes: 16, MaxDbID: 1, DBs: []manifest.DB{{DbID: 1, Version: 1, Name: "fixture.db", BlocksOrig: []manifest.BlockID{id, id2}}}}).Encode()
+	const blockSize = 4096
+	markers := []string{
+		"official secure fixture block zero",
+		"official secure fixture block one",
+		"official secure fixture block two",
+		"official secure fixture block three",
+	}
+	blocks := make([][]byte, len(markers))
+	ids := make([]manifest.BlockID, len(markers))
+	objects := make(map[string][]byte, len(markers)+1)
+	for i, marker := range markers {
+		blocks[i] = make([]byte, blockSize)
+		copy(blocks[i], marker)
+		ids[i] = manifest.BlockID(strings.Repeat(string(rune('a'+i)), 16))
+		objects[ids[i].Filename()] = blocks[i]
+	}
+	man, err := (&manifest.Manifest{Version: manifest.Version, BlockSize: blockSize, NameBytes: 16, MaxDbID: 1, DBs: []manifest.DB{{DbID: 1, Version: 1, Name: "fixture.db", BlocksOrig: ids}}}).Encode()
 	if err != nil {
 		t.Fatal(err)
 	}
 	httpServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var data []byte
-		switch strings.TrimPrefix(r.URL.Path, "/") {
-		case manifest.ManifestFile:
-			data = man
-		case id.Filename():
-			data = block
-		case id2.Filename():
-			data = block2
-		default:
+		name := strings.TrimPrefix(r.URL.Path, "/")
+		data, ok := objects[name]
+		if name == manifest.ManifestFile {
+			data, ok = man, true
+		}
+		if !ok {
 			http.NotFound(w, r)
 			return
 		}
@@ -189,7 +196,9 @@ func TestPinnedCloudSQLiteDaemonFixtureRead(t *testing.T) {
 	defer httpServer.Close()
 
 	dir := t.TempDir()
-	cmd := exec.CommandContext(ctx, bin, "daemon", "-autoexit", "-cachesize", "4096", "-port", referenceDaemonPort(t), dir)
+	// Two cache slots for four blocks force deterministic eviction while a
+	// second slot remains pinned by an active READ lease.
+	cmd := exec.CommandContext(ctx, bin, "daemon", "-autoexit", "-cachesize", strconv.Itoa(2*blockSize), "-port", referenceDaemonPort(t), dir)
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -225,7 +234,7 @@ selectLoop:
 		t.Fatal(err)
 	}
 	hello, err := cc.Hello(ctx, "c", "fixture.db", true)
-	if err != nil || hello.BlockSize != 4096 || hello.Encrypted == 0 {
+	if err != nil || hello.BlockSize != blockSize || hello.Encrypted == 0 {
 		t.Fatalf("HELLO = %#v, %v", hello, err)
 	}
 	pass, err := cc.Pass(ctx, "fixture-auth")
@@ -256,21 +265,37 @@ selectLoop:
 		t.Fatal(err)
 	}
 	read, err := cc.Read(ctx, 0, nil, "fixture-auth")
-	if err != nil || len(read.Blocks) != 2 || read.Blocks[0] == 0 {
+	if err != nil || len(read.Blocks) != len(blocks) || read.Blocks[0] == 0 {
 		t.Fatalf("READ = %#v, %v", read, err)
 	}
-	if read, err = cc.Read(ctx, 0, []uint32{0}, "fixture-auth"); err != nil || len(read.Blocks) != 2 || read.Blocks[0] == 0 {
+	if read, err = cc.Read(ctx, 0, []uint32{0}, "fixture-auth"); err != nil || len(read.Blocks) != len(blocks) || read.Blocks[0] == 0 {
 		t.Fatalf("READ with MRU = %#v, %v", read, err)
 	}
+	firstSlot := read.Blocks[0]
+	read, err = cc.Read(ctx, 1, nil, "fixture-auth")
+	if err != nil || read.Blocks[1] == 0 || read.Blocks[1] == firstSlot {
+		t.Fatalf("READ second pinned block = %#v, %v", read, err)
+	}
+	secondSlot := read.Blocks[1]
 	if err := cc.End(ctx, []uint32{0}); err != nil {
 		t.Fatal(err)
 	}
-	read, err = cc.Read(ctx, 1, nil, "fixture-auth")
-	if err != nil || len(read.Blocks) != 2 || read.Blocks[1] == 0 {
-		t.Fatalf("READ after END = %#v, %v", read, err)
+	read, err = cc.Read(ctx, 2, nil, "fixture-auth")
+	if err != nil || read.Blocks[1] != secondSlot || read.Blocks[2] != firstSlot {
+		t.Fatalf("READ deterministic eviction = %#v, %v", read, err)
 	}
-	finalSlot := read.Blocks[1]
 	if err := cc.End(ctx, []uint32{1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := cc.End(ctx, []uint32{2}); err != nil {
+		t.Fatal(err)
+	}
+	read, err = cc.Read(ctx, 3, []uint32{2}, "fixture-auth")
+	if err != nil || read.Blocks[3] == 0 {
+		t.Fatalf("READ fourth block with MRU = %#v, %v", read, err)
+	}
+	finalSlot := read.Blocks[3]
+	if err := cc.End(ctx, []uint32{3}); err != nil {
 		t.Fatal(err)
 	}
 	if err := cc.Close(); err != nil {
@@ -280,14 +305,14 @@ selectLoop:
 	if err != nil {
 		t.Fatal(err)
 	}
-	start := int(finalSlot-1) * len(block)
-	if start < 0 || len(raw) < start+len(block2) {
+	start := int(finalSlot-1) * blockSize
+	if start < 0 || len(raw) < start+blockSize {
 		t.Fatalf("cachefile length = %d", len(raw))
 	}
-	if err := encrypt.Transform(pass.Key[:], int64(start), raw[start:start+len(block2)]); err != nil {
+	if err := encrypt.Transform(pass.Key[:], int64(start), raw[start:start+blockSize]); err != nil {
 		t.Fatal(err)
 	}
-	if string(raw[start:start+len("official secure fixture block two")]) != "official secure fixture block two" {
+	if string(raw[start:start+len(markers[3])]) != markers[3] {
 		t.Fatal("official secure cache slot did not decrypt to the fixture block")
 	}
 	if err := cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {

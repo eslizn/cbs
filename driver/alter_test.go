@@ -160,7 +160,7 @@ func TestDriver_DropColumn(t *testing.T) {
 	// Drop column b
 	require.NoError(t, exec0(db, ctx, "ALTER TABLE t DROP COLUMN b"))
 	// Insert a new row after the DROP (writing data with new column layout).
-	// TODO: rebuild on-disk data for existing rows after DROP COLUMN.
+	// Existing-row rebuild and reopen persistence are covered by alter_rebuild_test.go.
 	require.NoError(t, exec0(db, ctx, "INSERT INTO t VALUES (2, 2.2)"))
 	var a int64
 	var c float64

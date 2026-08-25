@@ -3,6 +3,7 @@ package vtab
 import (
 	"context"
 	"errors"
+	"net/http"
 	"sync"
 	"time"
 
@@ -28,19 +29,26 @@ func (*kvMetaTable) Schema() *Schema {
 	return &Schema{Names: []string{"name", "value"}, Affinity: []string{"TEXT", "TEXT"}}
 }
 func (t *kvMetaTable) Open(context.Context) (Cursor, error) {
-	_, dateTime, modified := t.store.Metadata()
-	formatTime := func(value time.Time) []byte {
-		if value.IsZero() {
-			return nil
-		}
-		return []byte(value.UTC().Format("2006-01-02 15:04:05"))
-	}
-	date := formatTime(dateTime)
-	lastModified := formatTime(modified)
+	_, dateHeader, modifiedHeader, dateTime, modified := t.store.Metadata()
+	date := formatHTTPMetadata(dateHeader, dateTime)
+	lastModified := formatHTTPMetadata(modifiedHeader, modified)
 	return &kvCursor{rows: []Row{
 		{RowID: 1, Values: []format.Value{{Kind: format.ValueText, Bytes: []byte("date")}, {Kind: format.ValueText, Bytes: date}}},
 		{RowID: 2, Values: []format.Value{{Kind: format.ValueText, Bytes: []byte("last-modified")}, {Kind: format.ValueText, Bytes: lastModified}}},
 	}}, nil
+}
+
+func formatHTTPMetadata(header string, fallback time.Time) []byte {
+	value := fallback
+	if header != "" {
+		if parsed, err := http.ParseTime(header); err == nil {
+			value = parsed
+		}
+	}
+	if value.IsZero() {
+		return nil
+	}
+	return []byte(value.UTC().Format("2006-01-02 15:04:05"))
 }
 func (*kvMetaTable) Insert(context.Context, []format.Value) error {
 	return errors.New("vtab: bcv_kv_meta is read-only")

@@ -498,7 +498,9 @@ func (de *Deleter) tryMergeLeaf(ctx context.Context, leafPgno pager.PageNo, ance
 		// divider rowid remains valid because every moved cell sorts
 		// below the sibling's rows.
 		if leafIdx >= 0 && leafIdx < int(parentPB.CellCount()) {
-			_ = parentPB.DeleteCell(leafIdx)
+			if err := parentPB.DeleteCell(leafIdx); err != nil {
+				return err
+			}
 		}
 	case siblingIsRightMost:
 		// The leaf was the parent's rightmost child (no divider cell);
@@ -508,7 +510,9 @@ func (de *Deleter) tryMergeLeaf(ctx context.Context, leafPgno pager.PageNo, ance
 		// cell would reach the same page through two paths and duplicate
 		// every row in the merged leaf.
 		if leafIdx >= 0 && leafIdx < int(parentPB.CellCount()) {
-			_ = parentPB.DeleteCell(leafIdx)
+			if err := parentPB.DeleteCell(leafIdx); err != nil {
+				return err
+			}
 		}
 		if err := parentPB.SetRightMost(uint32(siblingPgno)); err != nil {
 			return err

@@ -159,6 +159,39 @@ func BenchmarkFile_Snapshot(b *testing.B) {
 	})
 }
 
+// BenchmarkFile_AppendCommitWriteAmplification records the physical WAL frame
+// bytes emitted for one logical page update. The metric is intentionally based
+// on the observer's write accounting instead of filesystem allocation, which
+// keeps it portable and makes frame/header regressions visible.
+func BenchmarkFile_AppendCommitWriteAmplification(b *testing.B) {
+	ctx := context.Background()
+	w, _ := openTmpWAL(b)
+	defer w.Close()
+	page := make([]byte, testPageSize)
+	var walBytes int64
+	w.SetObserver(func(event Event) {
+		if event.Operation == "append" {
+			walBytes += event.Bytes
+		}
+	})
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		page[0] = byte(i)
+		if _, err := w.AppendFrame(ctx, 1, page, 1); err != nil {
+			b.Fatal(err)
+		}
+		if _, err := w.Commit(ctx); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.StopTimer()
+	logicalBytes := int64(b.N * testPageSize)
+	if logicalBytes > 0 {
+		b.ReportMetric(float64(walBytes)/float64(logicalBytes), "wal-bytes/logical-byte")
+	}
+}
+
 func TestFile_MultipleFrames_OneCommit(t *testing.T) {
 	ctx := context.Background()
 	w, _ := openTmpWAL(t)

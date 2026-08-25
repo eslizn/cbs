@@ -8,12 +8,50 @@ import (
 	"net/url"
 	"testing"
 
+	"github.com/eslizn/cbs/engine/format"
 	"github.com/eslizn/cbs/sql/analyzer"
 	"github.com/eslizn/cbs/sql/ast"
+	"github.com/eslizn/cbs/vtab"
 )
 
 func litInt(v int64) ast.Expr {
 	return &ast.Literal{Kind: ast.LitInt, Int: v, Raw: "1"}
+}
+
+func TestInternal_RowsColumnsAndVtabPadding(t *testing.T) {
+	rows := &Rows{cols: []string{"a", "b"}}
+	if got := rows.Columns(); len(got) != 2 || got[0] != "a" || got[1] != "b" {
+		t.Fatalf("Columns = %#v", got)
+	}
+	table := &analyzer.Table{Columns: []analyzer.Column{{Name: "a"}, {Name: "b"}, {Name: "c"}}}
+	row := padVtabRow(table, &vtab.Row{RowID: 7, Values: []format.Value{{Kind: format.ValueText, Bytes: []byte("value")}}})
+	if len(row.Values) != 4 || row.Values[0].Kind != format.ValueText || row.Values[1].Kind != format.ValueNull || row.Values[2].Kind != format.ValueNull || row.Values[3].Int != 7 {
+		t.Fatalf("padVtabRow = %#v", row.Values)
+	}
+	if got := quoteIdent(`a"b`); got != `"a""b"` {
+		t.Fatalf("quoteIdent = %q", got)
+	}
+	if maxInt(7, 3) != 7 || maxInt(3, 7) != 7 {
+		t.Fatal("maxInt did not select the larger operand")
+	}
+}
+
+func TestInternal_CTASTypeNames(t *testing.T) {
+	cases := []struct {
+		affinity analyzer.Affinity
+		want     string
+	}{
+		{analyzer.AffinityText, "TEXT"},
+		{analyzer.AffinityInteger, "INT"},
+		{analyzer.AffinityReal, "REAL"},
+		{analyzer.AffinityNumeric, "NUM"},
+		{analyzer.AffinityBlob, ""},
+	}
+	for _, test := range cases {
+		if got := ctasTypeName(test.affinity); got != test.want {
+			t.Fatalf("ctasTypeName(%q) = %q, want %q", test.affinity, got, test.want)
+		}
+	}
 }
 func litStr(s string) ast.Expr {
 	return &ast.Literal{Kind: ast.LitString, Str: s}

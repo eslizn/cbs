@@ -72,9 +72,11 @@ type Store struct {
 
 	// dirty maps key -> value-or-tombstone (nil means delete) recorded
 	// since the last Commit/Reload. Reads consult dirty first, then snap.
-	dirty        map[string]dirtyEntry
-	date         time.Time
-	lastModified time.Time
+	dirty            map[string]dirtyEntry
+	date             time.Time
+	lastModified     time.Time
+	httpDate         string
+	httpLastModified string
 }
 
 type dirtyEntry struct {
@@ -134,19 +136,22 @@ func (s *Store) Reload(ctx context.Context) error {
 	s.dirty = make(map[string]dirtyEntry)
 	s.date = obj.Date
 	s.lastModified = obj.LastModified
+	s.httpDate = obj.HTTPDate
+	s.httpLastModified = obj.HTTPLastModified
 	s.mu.Unlock()
 	return nil
 }
 
-// Metadata returns the current object ETag and backend modification time for
-// the official bcv_kv_meta virtual table.
-func (s *Store) Metadata() (backend.ETag, time.Time, time.Time) {
+// Metadata returns the current object ETag and HTTP metadata for the official
+// bcv_kv_meta virtual table. Raw headers are retained when the backend exposes
+// them; the parsed times remain the portable fallback.
+func (s *Store) Metadata() (backend.ETag, string, string, time.Time, time.Time) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if s.snap == nil {
-		return "", s.date, s.lastModified
+		return "", s.httpDate, s.httpLastModified, s.date, s.lastModified
 	}
-	return s.snap.etag, s.date, s.lastModified
+	return s.snap.etag, s.httpDate, s.httpLastModified, s.date, s.lastModified
 }
 
 // ETag returns the ETag of the currently-loaded snapshot. Empty before any

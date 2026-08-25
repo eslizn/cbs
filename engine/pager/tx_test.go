@@ -142,6 +142,49 @@ func TestWriteablePager_WriteAndCommit(t *testing.T) {
 	require.Equal(t, uint32(1), w.MxFrame())
 }
 
+func TestWriteablePager_CommitDefragmentsDeletedBTreeCells(t *testing.T) {
+	p, w, df, wf := newWriteablePager(t)
+	defer p.Close(context.Background())
+	defer w.Close()
+	defer df.Close()
+	defer wf.Close()
+
+	ctx := context.Background()
+	seed, err := p.Begin(ctx, TxWrite)
+	require.NoError(t, err)
+	raw, err := seed.DirtyPage(ctx, 2)
+	require.NoError(t, err)
+	clear(raw)
+	pb, err := format.NewLeafPage(format.LeafTable, raw, 2)
+	require.NoError(t, err)
+	for _, rowID := range []int64{1, 2, 3} {
+		cell := format.EncodeTableLeafCell(rowID, 32, make([]byte, 32), 0)
+		require.NoError(t, pb.InsertLeafCell(int(pb.CellCount()), cell.Bytes))
+	}
+	require.NoError(t, seed.Commit(ctx))
+
+	tx, err := p.Begin(ctx, TxWrite)
+	require.NoError(t, err)
+	raw, err = tx.DirtyPage(ctx, 2)
+	require.NoError(t, err)
+	bt, err := format.DecodeBTreePage(raw, 2, 0)
+	require.NoError(t, err)
+	pb = format.LoadPageBuilder(bt, raw)
+	require.NoError(t, pb.DeleteCell(1))
+	marked, err := format.DecodeBTreePage(raw, 2, 0)
+	require.NoError(t, err)
+	require.NotZero(t, marked.FragmentedFree)
+	require.NoError(t, tx.Commit(ctx))
+
+	committed, err := p.ReadPage(ctx, 2)
+	require.NoError(t, err)
+	bt, err = format.DecodeBTreePage(committed, 2, 0)
+	require.NoError(t, err)
+	require.Zero(t, bt.FragmentedFree)
+	require.Zero(t, bt.FirstFreeblock)
+	require.Equal(t, uint16(2), bt.CellCount)
+}
+
 func TestWriteablePager_SnapshotUsesCapturedWALView(t *testing.T) {
 	p, w, df, wf := newWriteablePager(t)
 	defer p.Close(context.Background())

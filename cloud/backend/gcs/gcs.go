@@ -161,16 +161,20 @@ func (b *Backend) Get(ctx context.Context, key string) (*backend.Object, error) 
 
 	etag := resp.Header.Get("ETag")
 	size, _ := strconv.ParseInt(resp.Header.Get("Content-Length"), 10, 64)
-	date, _ := http.ParseTime(resp.Header.Get("Date"))
-	lastMod, _ := time.Parse(time.RFC1123, resp.Header.Get("Last-Modified"))
+	dateHeader := resp.Header.Get("Date")
+	lastModifiedHeader := resp.Header.Get("Last-Modified")
+	date, _ := http.ParseTime(dateHeader)
+	lastMod, _ := http.ParseTime(lastModifiedHeader)
 
 	return &backend.Object{
 		ObjectInfo: backend.ObjectInfo{
-			Key:          key,
-			Size:         size,
-			ETag:         backend.ETag(strings.Trim(etag, `"`)),
-			Date:         date,
-			LastModified: lastMod,
+			Key:              key,
+			Size:             size,
+			ETag:             backend.ETag(strings.Trim(etag, `"`)),
+			Date:             date,
+			LastModified:     lastMod,
+			HTTPDate:         dateHeader,
+			HTTPLastModified: lastModifiedHeader,
 		},
 		Body: io.NopCloser(bytes.NewReader(body)),
 	}, nil
@@ -208,14 +212,20 @@ func (b *Backend) GetIfNoneMatch(ctx context.Context, key string, ifNoneMatch ba
 
 	etag := resp.Header.Get("ETag")
 	size, _ := strconv.ParseInt(resp.Header.Get("Content-Length"), 10, 64)
-	lastMod, _ := time.Parse(time.RFC1123, resp.Header.Get("Last-Modified"))
+	dateHeader := resp.Header.Get("Date")
+	lastModifiedHeader := resp.Header.Get("Last-Modified")
+	date, _ := http.ParseTime(dateHeader)
+	lastMod, _ := http.ParseTime(lastModifiedHeader)
 
 	return &backend.Object{
 		ObjectInfo: backend.ObjectInfo{
-			Key:          key,
-			Size:         size,
-			ETag:         backend.ETag(strings.Trim(etag, `"`)),
-			LastModified: lastMod,
+			Key:              key,
+			Size:             size,
+			ETag:             backend.ETag(strings.Trim(etag, `"`)),
+			Date:             date,
+			LastModified:     lastMod,
+			HTTPDate:         dateHeader,
+			HTTPLastModified: lastModifiedHeader,
 		},
 		Body: io.NopCloser(bytes.NewReader(body)),
 	}, nil

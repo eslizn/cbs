@@ -258,7 +258,7 @@ message types、cache file layout 和 secure key-exchange fixture，不能根据
 构建、cache 文件/锁/加密格式提取、client attach/daemon lifecycle contract。三者
 完成后，剩余工作是可控的 Go 层重构和协议实现。
 
-## 当前落地状态（2026-08-23）
+## 当前落地状态（2026-08-25）
 
 上述前置闸门已经落地为代码和测试：官方 CloudSQLite 源码固定在
 `third_party/cloudsqlite/2026-07-14/`，Go 实现包含官方 TCP framing、attach/hello/read/end/
@@ -269,12 +269,12 @@ govulncheck 已通过。
 
 发布审计中已通过以下硬门禁：固定官方源码构建、官方 C daemon fixture 的真实
 HTTP-backed secure READ/PREFETCH/VTAB/MRU/END、daemon restart/lock、全量 race、
-性能回归、release manifest、staticcheck 和 govulncheck。剩余项是边界增强而非
-主路径未实现：
+性能回归、release manifest、staticcheck 和 govulncheck。
 
-1. 将所有 backend 的 HTTP Date/Last-Modified 原始头传递到 `bcv_kv_meta`，当前
-   已使用 backend object modification time 作为稳定 fallback；
-2. 扩展官方 fixture 到更多 block 数量和 eviction 压力组合；双 block、单 slot
-   secure eviction 主路径已通过真实官方 daemon；
-3. 等待远程 GitHub Actions 完成本次 push 的 Linux conformance/performance/security
-   jobs，作为本地门禁之外的最终环境证据。
+边界增强也已闭环：backend 对象保留 HTTP `Date`/`Last-Modified` 原始值并由
+`bcv_kv_meta` 按官方格式输出；filesystem 在没有 HTTP transport 时生成规范
+RFC 1123 值。官方 secure fixture 已扩展为四个 block、两个 cache slot，覆盖
+并发 pin、确定性 eviction、MRU、PREFETCH、END 和加密 cache slot 解密。
+2026-08-25 的基线提交已在远程 GitHub Actions 完成 Linux test、reference
+conformance、performance/release gate、staticcheck 和 govulncheck。当前未推送
+改动中的四 block/两 slot 官方 daemon fixture 仍需由下一次 CI 完成远程确认。

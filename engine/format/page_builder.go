@@ -130,19 +130,19 @@ func (pb *PageBuilder) InsertLeafCell(pos int, cellBytes []byte) error {
 	return nil
 }
 
-// DeleteCell removes the cell at index i. The cell content bytes become
-// dead space; we don't (yet) coalesce into freeblocks -- the page just has
-// extra fragmented bytes that will be reclaimed on the next defragment.
+// DeleteCell removes the cell at index i. Surviving cells are deliberately not
+// moved: active cursors may retain their offsets until the statement ends.
+// fragmented is used as an internal dirty marker; pager commit defragments the
+// page before it becomes visible on disk.
 func (pb *PageBuilder) DeleteCell(i int) error {
 	if i < 0 || i >= int(pb.cellCount) {
 		return ErrCorruptCellPointer
 	}
-	// Track approximate fragmentation. Real SQLite chains freeblocks; this
-	// implementation leaves dead bytes uncollected, defragmenting on insert
-	// overflow.
-	// For now we just decrement count + collapse pointer array.
 	pb.cellPtrs = append(pb.cellPtrs[:i], pb.cellPtrs[i+1:]...)
 	pb.cellCount--
+	if pb.fragmented < 255 {
+		pb.fragmented++
+	}
 
 	pb.writeHeader()
 	pb.writeCellPtrs()

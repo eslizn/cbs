@@ -224,19 +224,10 @@ func (u *Uploader) Commit(ctx context.Context, in *CommitInput) (*CommitOutput, 
 			return nil, err
 		}
 		if !existing.has(newID) {
-			// Check if we have dirty range info for a partial upload.
-			// Currently blocks are content-addressed so full content is
-			// always uploaded; dirty ranges are metadata for future
-			// partial-PUT backend support.
+			// Blocks are content-addressed, so transport uploads the complete
+			// block even when the pager supplied dirty-range accounting. A
+			// partial object would not match newID and must never be published.
 			uploadContent := content
-			if in.DirtyRanges != nil {
-				if dr, ok := in.DirtyRanges[bidx]; ok {
-					// dr[0] = start, dr[1] = end within the block.
-					// TODO: use range PUT when backend supports it.
-					// For now, still upload the full block.
-					_ = dr
-				}
-			}
 			// Unconditional Put: identical content -> identical key (when
 			// nameBytes>=24 the MD5 prefix means duplicates collide, but the
 			// random suffix prevents collisions across different content).

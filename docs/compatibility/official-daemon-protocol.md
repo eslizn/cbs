@@ -44,12 +44,12 @@ fields are network byte order, but the official U32 arrays used by MRU and
 READ_REPLY are appended as raw native-endian memory by
 `bcvBufferMsgU32Array`; the Go codec preserves that compatibility detail.
 
-## Required conformance fixtures
+## Implemented conformance fixtures
 
-The remaining release conformance work must have black-box fixtures for:
+The black-box conformance suite covers:
 
 1. HELLO/HELLO_REPLY metadata and block geometry;
-2. READ/READ_REPLY cache-map and MRU behavior;
+2. READ/READ_REPLY cache-map, concurrent pin, multi-block eviction and MRU behavior;
 3. END lease release and client disconnect cleanup;
 4. PREFETCH/PREFETCH_REPLY counters and cancellation;
 5. ATTACH/DETACH lifecycle and busy conditions;

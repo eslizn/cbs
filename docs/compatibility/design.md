@@ -1,8 +1,8 @@
 # SQLite 3.53.4 Compatibility Design
 
-Status: active — release-closure work remains in tasks 52-55.
+Status: complete — implemented by compatibility tasks 1-56.
 
-Last reviewed: 2026-08-22
+Last reviewed: 2026-08-25
 
 Requirements: [requirements.md](requirements.md)
 

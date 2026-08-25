@@ -820,6 +820,11 @@ func (t *Tx) Commit(ctx context.Context) error {
 		t.abortCommit()
 		return err
 	}
+	if err := t.defragmentDirtyBTreePagesLocked(); err != nil {
+		t.mu.Unlock()
+		t.abortCommit()
+		return err
+	}
 	// Snapshot dirty pages so we can release the tx mu for any IO.
 	dirty := t.dirty
 	t.dirty = nil
@@ -898,6 +903,36 @@ func (t *Tx) Commit(ctx context.Context) error {
 		return err
 	}
 	return t.finalize()
+}
+
+// defragmentDirtyBTreePagesLocked resolves the temporary fragmentation marker
+// left by PageBuilder.DeleteCell. It runs at transaction commit, after statement
+// iterators have closed, so compacting cells cannot invalidate an active cursor.
+func (t *Tx) defragmentDirtyBTreePagesLocked() error {
+	for pgno, raw := range t.dirty {
+		headerOffset := uint16(0)
+		if pgno == 1 {
+			headerOffset = format.HeaderSize
+		}
+		if int(headerOffset) >= len(raw) {
+			continue
+		}
+		pageType := format.PageType(raw[headerOffset])
+		if pageType != format.LeafTable && pageType != format.InteriorTable && pageType != format.LeafIndex && pageType != format.InteriorIndex {
+			continue
+		}
+		bt, err := format.DecodeBTreePage(raw, uint32(pgno), headerOffset)
+		if err != nil {
+			return err
+		}
+		if bt.FirstFreeblock == 0 && bt.FragmentedFree == 0 {
+			continue
+		}
+		if err := format.LoadPageBuilder(bt, raw).Defragment(uint32(t.pager.pageSize), uint32(t.pager.reservedPerPage)); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Rollback discards dirty pages without WAL-Append.

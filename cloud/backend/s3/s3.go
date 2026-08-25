@@ -30,6 +30,8 @@ import (
 	awsS3 "github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go"
+	"github.com/aws/smithy-go/middleware"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 
 	"github.com/eslizn/cbs/cloud/backend"
 )
@@ -143,20 +145,30 @@ func (b *Backend) Get(ctx context.Context, key string) (*backend.Object, error) 
 	if err := validateKey(key); err != nil {
 		return nil, err
 	}
+	var dateHeader, lastModifiedHeader string
 	out, err := b.client.GetObject(ctx, &awsS3.GetObjectInput{
 		Bucket: aws.String(b.cfg.Bucket),
 		Key:    aws.String(b.keyOf(key)),
-	})
+	}, captureHTTPMetadata(&dateHeader, &lastModifiedHeader))
 	if err != nil {
 		return nil, mapErr(err)
 	}
+	modified := derefTime(out.LastModified)
+	if dateHeader == "" {
+		dateHeader = formatHTTPTime(modified)
+	}
+	if lastModifiedHeader == "" {
+		lastModifiedHeader = formatHTTPTime(modified)
+	}
 	return &backend.Object{
 		ObjectInfo: backend.ObjectInfo{
-			Key:          key,
-			Size:         deref(out.ContentLength),
-			ETag:         backend.ETag(strings.Trim(deref(out.ETag), `"`)),
-			Date:         derefTime(out.LastModified),
-			LastModified: derefTime(out.LastModified),
+			Key:              key,
+			Size:             deref(out.ContentLength),
+			ETag:             backend.ETag(strings.Trim(deref(out.ETag), `"`)),
+			Date:             modified,
+			LastModified:     modified,
+			HTTPDate:         dateHeader,
+			HTTPLastModified: lastModifiedHeader,
 		},
 		Body: out.Body,
 	}, nil
@@ -166,11 +178,12 @@ func (b *Backend) GetIfNoneMatch(ctx context.Context, key string, ifNoneMatch ba
 	if err := validateKey(key); err != nil {
 		return nil, err
 	}
+	var dateHeader, lastModifiedHeader string
 	out, err := b.client.GetObject(ctx, &awsS3.GetObjectInput{
 		Bucket:      aws.String(b.cfg.Bucket),
 		Key:         aws.String(b.keyOf(key)),
 		IfNoneMatch: aws.String(quoteETag(string(ifNoneMatch))),
-	})
+	}, captureHTTPMetadata(&dateHeader, &lastModifiedHeader))
 	if err != nil {
 		// 304 maps to ErrNotModified.
 		var apiErr smithy.APIError
@@ -181,13 +194,22 @@ func (b *Backend) GetIfNoneMatch(ctx context.Context, key string, ifNoneMatch ba
 		}
 		return nil, mapErr(err)
 	}
+	modified := derefTime(out.LastModified)
+	if dateHeader == "" {
+		dateHeader = formatHTTPTime(modified)
+	}
+	if lastModifiedHeader == "" {
+		lastModifiedHeader = formatHTTPTime(modified)
+	}
 	return &backend.Object{
 		ObjectInfo: backend.ObjectInfo{
-			Key:          key,
-			Size:         deref(out.ContentLength),
-			ETag:         backend.ETag(strings.Trim(deref(out.ETag), `"`)),
-			Date:         derefTime(out.LastModified),
-			LastModified: derefTime(out.LastModified),
+			Key:              key,
+			Size:             deref(out.ContentLength),
+			ETag:             backend.ETag(strings.Trim(deref(out.ETag), `"`)),
+			Date:             modified,
+			LastModified:     modified,
+			HTTPDate:         dateHeader,
+			HTTPLastModified: lastModifiedHeader,
 		},
 		Body: out.Body,
 	}, nil
@@ -392,4 +414,29 @@ func derefTime(p *time.Time) time.Time {
 		return time.Time{}
 	}
 	return *p
+}
+
+func formatHTTPTime(value time.Time) string {
+	if value.IsZero() {
+		return ""
+	}
+	return value.UTC().Format(http.TimeFormat)
+}
+
+func captureHTTPMetadata(date, lastModified *string) func(*awsS3.Options) {
+	return func(options *awsS3.Options) {
+		options.APIOptions = append(options.APIOptions, func(stack *middleware.Stack) error {
+			return stack.Deserialize.Add(middleware.DeserializeMiddlewareFunc(
+				"CBSCaptureHTTPMetadata",
+				func(ctx context.Context, input middleware.DeserializeInput, next middleware.DeserializeHandler) (middleware.DeserializeOutput, middleware.Metadata, error) {
+					output, metadata, err := next.HandleDeserialize(ctx, input)
+					if response, ok := output.RawResponse.(*smithyhttp.Response); ok && response.Response != nil {
+						*date = response.Header.Get("Date")
+						*lastModified = response.Header.Get("Last-Modified")
+					}
+					return output, metadata, err
+				},
+			), middleware.After)
+		})
+	}
 }

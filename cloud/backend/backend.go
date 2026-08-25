@@ -34,6 +34,11 @@ type ObjectInfo struct {
 	ETag         ETag
 	Date         time.Time // HTTP Date when the backend exposes it
 	LastModified time.Time
+	// HTTPDate and HTTPLastModified preserve the source header values when
+	// the transport exposes them. Backends without raw response headers may
+	// provide canonical RFC 1123 values derived from Date/LastModified.
+	HTTPDate         string
+	HTTPLastModified string
 }
 
 // Object combines info with a streaming Body. Callers must Close Body.

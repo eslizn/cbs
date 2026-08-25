@@ -133,6 +133,32 @@ func TestPageBuilder_DeleteCell(t *testing.T) {
 	require.Equal(t, int64(30), cell1.RowID)
 }
 
+func TestPageBuilder_DeleteCellMarksPageWithoutMovingCells(t *testing.T) {
+	raw := make([]byte, 4096)
+	pb, err := NewLeafPage(LeafTable, raw, 1)
+	require.NoError(t, err)
+	for _, id := range []int64{10, 20, 30} {
+		cell := EncodeTableLeafCell(id, 64, make([]byte, 64), 0)
+		require.NoError(t, pb.InsertLeafCell(int(pb.CellCount()), cell.Bytes))
+	}
+	firstOffset := pb.cellPtrs[0]
+	thirdOffset := pb.cellPtrs[2]
+	require.NoError(t, pb.DeleteCell(1))
+
+	bt, err := DecodeBTreePage(raw, 1, HeaderSize)
+	require.NoError(t, err)
+	require.Equal(t, uint8(1), bt.FragmentedFree)
+	require.Equal(t, uint16(0), bt.FirstFreeblock)
+	require.Equal(t, uint16(2), bt.CellCount)
+	require.Equal(t, []uint16{firstOffset, thirdOffset}, bt.CellPointers)
+	cell0, _, err := DecodeTableLeafCell(raw[bt.CellPointers[0]:], 4096, 0)
+	require.NoError(t, err)
+	cell1, _, err := DecodeTableLeafCell(raw[bt.CellPointers[1]:], 4096, 0)
+	require.NoError(t, err)
+	require.Equal(t, int64(10), cell0.RowID)
+	require.Equal(t, int64(30), cell1.RowID)
+}
+
 func TestPageBuilder_InsertOverflowReturnsError(t *testing.T) {
 	raw := make([]byte, 4096)
 	pb, err := NewLeafPage(LeafTable, raw, 2)

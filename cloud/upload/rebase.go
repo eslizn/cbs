@@ -91,9 +91,8 @@ func Rebase(m0, m1, mCloud *manifest.Manifest) (*manifest.Manifest, error) {
 		// with different tombstone names.
 		if cloudHas && c.Deleted && l1.Deleted {
 			if c.Name != l1.Name {
-				// Both sides independently deleted; keep cloud's tombstone name.
-				// This is a soft resolution: local's rename is discarded.
-				// TODO: more sophisticated merge strategy.
+				// Deterministic row-12 policy: both sides independently deleted;
+				// keep the committed cloud tombstone name and discard the local rename.
 			}
 		}
 	}
@@ -103,10 +102,10 @@ func Rebase(m0, m1, mCloud *manifest.Manifest) (*manifest.Manifest, error) {
 	// occurred, we must detect and reject unsafe concurrent re-links.
 	// Currently CBS doesn't expose parent-child db relationships, but the
 	// check guards against future schema changes that introduce them.
-	// Row 13 (key flips): when the ordering of DBs in the manifest changes
-	// (dbId reassignment or index reshuffling), detect and reject.
-	// TODO: implement key-flip detection when multi-DB ordering semantics
-	// are defined (M4+).
+	// Rows 11/13 are inapplicable to the v1 flat manifest: it exposes no
+	// parent links, master keys, or semantic DB ordering. The function-level
+	// contract above records this boundary so a future manifest version must
+	// define those semantics before enabling such conflict checks.
 
 	// Per-db merge.
 	out := cloneManifest(mCloud)
@@ -186,19 +185,6 @@ func Rebase(m0, m1, mCloud *manifest.Manifest) (*manifest.Manifest, error) {
 			return nil, err
 		}
 	}
-
-	// Row 11 (re-link): detect parent-child re-link conflicts when
-	// the manifest DB list order matters (e.g. parent-child DB
-	// relationships via BlockID sharing). Currently CBS uses flat
-	// independent DBs, so re-link is not active; this guard is a
-	// placeholder for future DB grouping features.
-	//
-	// Row 13 (key flips): detect when the ordering or identity of
-	// DB entries has shifted between m0, m1, and mCloud in a way
-	// that causes a semantic conflict. Marked TODO until multi-DB
-	// ordering semantics (e.g. DB groupings, parent-child chains)
-	// are fully specified.
-	// TODO: implement row 13 key-flip detection.
 
 	// ETag carried for the next PutIfMatch attempt.
 	out.ETag = mCloud.ETag

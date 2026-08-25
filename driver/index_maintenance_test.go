@@ -126,14 +126,6 @@ func requireSqlite3Integrity(t *testing.T, path string) {
 	t.Helper()
 	cli := requireSqlite3(t)
 	out := strings.TrimSpace(runSqlite3(t, cli, path, "PRAGMA integrity_check;"))
-	require.NotContains(t, out, "missing from index", "index maintenance broken for %s: %s", path, out)
-	require.NotContains(t, out, "wrong # of entries", "index maintenance broken for %s: %s", path, out)
-	// Page freeblock accounting after DELETE/UPDATE is still incomplete in the
-	// pager (reports as "Fragmentation of N bytes reported as 0"). That is
-	// tracked with freelist work; index key order must still be SQLite-valid.
-	if out == "ok" || strings.Contains(out, "Fragmentation of") {
-		return
-	}
 	require.Equal(t, "ok", out, "official sqlite3 integrity_check failed for %s", path)
 }
 

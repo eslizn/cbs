@@ -1,7 +1,7 @@
 # CBS — Cloud Backed SQLite
 # ==========================
 .PHONY: all build install test test-race vet fmt fmtcheck staticcheck govulncheck coverage-gate clean
-.PHONY: bench bench-driver bench-vfs bench-format bench-wal bench-mem
+.PHONY: bench bench-driver bench-vfs bench-format bench-wal bench-resource bench-mem
 .PHONY: benchcmp compatibility-perf-gate
 .PHONY: stress stress-batch-insert
 .PHONY: fuzz fuzz-short fuzz-long
@@ -32,6 +32,7 @@ help:
 	@echo "    make bench-vfs           VFS ReadAt throughput"
 	@echo "    make bench-format        varint decode microbenchmarks"
 	@echo "    make bench-wal           WAL snapshot/index benchmarks"
+	@echo "    make bench-resource      cache bounds + WAL write amplification"
 	@echo "    make bench-mem           benchmarks with memory alloc stats"
 	@echo ""
 	@echo "  Cross-Driver Comparison:"
@@ -127,6 +128,12 @@ bench-format:
 
 bench-wal:
 	go test $(BENCHFLAGS) ./engine/wal/
+
+# Resource evidence: bounded resident page-cache tests plus portable WAL
+# physical/logical byte accounting.
+bench-resource:
+	go test -run 'TestPageCache.*Budget|TestPageCache.*Accounting' -count=1 ./engine/pager/
+	go test -run '^$$' -bench BenchmarkFile_AppendCommitWriteAmplification -benchmem -benchtime=$(BENCHTIME) -count=1 ./engine/wal/
 
 # Benchmarks with memory allocation stats (-benchmem).
 bench-mem:
