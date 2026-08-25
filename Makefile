@@ -1,6 +1,6 @@
 # CBS — Cloud Backed SQLite
 # ==========================
-.PHONY: all build install test test-race vet fmt fmtcheck staticcheck govulncheck coverage-gate clean
+.PHONY: all build install test test-race orm-integration vet fmt fmtcheck staticcheck govulncheck coverage-gate clean
 .PHONY: bench bench-driver bench-vfs bench-format bench-wal bench-resource bench-mem
 .PHONY: benchcmp compatibility-perf-gate
 .PHONY: stress stress-batch-insert
@@ -18,6 +18,7 @@ help:
 	@echo "    make install             go install ./cmd/..."
 	@echo "    make test                run unit tests"
 	@echo "    make test-race           run tests with race detector"
+	@echo "    make orm-integration     run GORM + ent database/sql integration tests"
 	@echo "    make vet                 go vet"
 	@echo "    make fmt                 gofmt -s -w"
 	@echo "    make fmtcheck            check formatting (CI)"
@@ -68,6 +69,9 @@ test:
 
 test-race:
 	CGO_ENABLED=1 go test -race -count=1 -timeout=30m ./...
+
+orm-integration:
+	CGO_ENABLED=1 go test -count=1 -timeout=5m ./integration/orm
 
 # ---- Lint ----
 fmt:
