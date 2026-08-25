@@ -1635,104 +1635,23 @@ func (s *Stmt) QueryContext(ctx context.Context, args []driver.NamedValue) (rows
 		}
 		if (name == "table_info" || name == "table_xinfo") && pragma.Value != "" {
 			xinfo := name == "table_xinfo"
-			table := s.pragmaTable(pragma)
-			if table == nil {
-				cols := []string{"cid", "name", "type", "notnull", "dflt_value", "pk"}
-				if xinfo {
-					cols = append(cols, "hidden")
-				}
-				return &multiRowRows{cols: cols}, nil
-			}
-			primaryKeyOrdinals := tablePrimaryKeyOrdinals(table)
-			rows := make([][]driver.Value, 0, len(table.Columns))
-			for i, column := range table.Columns {
-				pk := primaryKeyOrdinals[i]
-				notNull := column.NotNull
-				// WITHOUT ROWID primary-key columns are implicitly NOT
-				// NULL (SQLite reports notnull=1 for them).
-				if table.WithoutRowID && pk > 0 {
-					notNull = true
-				}
-				entry := []driver.Value{int64(i), column.Name, column.DeclType, boolToInt64(notNull), defaultValueSQL(column.Default), pk}
-				if xinfo {
-					hidden := int64(0)
-					if column.Generated != nil {
-						hidden = 2
-						if column.GeneratedStored {
-							hidden = 3
-						}
-					}
-					entry = append(entry, hidden)
-				}
-				rows = append(rows, entry)
-			}
 			cols := []string{"cid", "name", "type", "notnull", "dflt_value", "pk"}
 			if xinfo {
 				cols = append(cols, "hidden")
 			}
-			return &multiRowRows{cols: cols, rows: rows}, nil
+			return &multiRowRows{cols: cols, rows: pragmaTableInfoRows(s.pragmaTable(pragma), xinfo)}, nil
 		}
 		if name == "index_list" && pragma.Value != "" {
-			table := s.pragmaTable(pragma)
-			rows := make([][]driver.Value, 0)
-			if table != nil {
-				// WITHOUT ROWID tables always declare a primary key and
-				// expose its autoindex.
-				if table.WithoutRowID {
-					rows = append(rows, []driver.Value{int64(0), "sqlite_autoindex_" + table.Name + "_1", int64(1), "pk", int64(0)})
-				}
-				// SQLite exposes the most recently created index first, including
-				// implicit indexes that predate later explicit ones.
-				for i := len(table.Indexes) - 1; i >= 0; i-- {
-					index := table.Indexes[i]
-					origin := index.Origin
-					if origin == "" {
-						origin = "c"
-					}
-					partial := int64(0)
-					if index.Where != nil {
-						partial = 1
-					}
-					rows = append(rows, []driver.Value{int64(len(table.Indexes) - 1 - i), index.Name, boolToInt64(index.Unique), origin, partial})
-				}
-			}
-			return &multiRowRows{cols: []string{"seq", "name", "unique", "origin", "partial"}, rows: rows}, nil
+			return &multiRowRows{
+				cols: []string{"seq", "name", "unique", "origin", "partial"},
+				rows: pragmaIndexListRows(s.pragmaTable(pragma)),
+			}, nil
 		}
 		if name == "foreign_key_list" && pragma.Value != "" {
-			table := s.pragmaTable(pragma)
-			rows := make([][]driver.Value, 0)
-			if table != nil {
-				fkID := 0
-				for _, constraint := range table.Constraints {
-					if constraint.Kind != analyzer.ConstraintForeignKey {
-						continue
-					}
-					parentColumns := constraint.FCols
-					if len(parentColumns) == 0 {
-						parent := s.catalog.Lookup(constraint.FTable)
-						if parent != nil {
-							for _, column := range parent.Columns {
-								if column.PrimaryKey {
-									parentColumns = append(parentColumns, column.Name)
-								}
-							}
-						}
-					}
-					for seq, from := range constraint.Cols {
-						to := ""
-						if seq < len(parentColumns) {
-							to = parentColumns[seq]
-						}
-						// SQLite accepts MATCH names but implements MATCH SIMPLE for
-						// all of them, and foreign_key_list reports that effective
-						// mode as NONE (including explicit MATCH SIMPLE).
-						match := "NONE"
-						rows = append(rows, []driver.Value{int64(fkID), int64(seq), constraint.FTable, from, to, fkActionName(constraint.OnUpdate), fkActionName(constraint.OnDelete), match})
-					}
-					fkID++
-				}
-			}
-			return &multiRowRows{cols: []string{"id", "seq", "table", "from", "to", "on_update", "on_delete", "match"}, rows: rows}, nil
+			return &multiRowRows{
+				cols: []string{"id", "seq", "table", "from", "to", "on_update", "on_delete", "match"},
+				rows: pragmaForeignKeyListRows(s.catalog, s.pragmaTable(pragma)),
+			}, nil
 		}
 		if name == "foreign_key_check" {
 			if s.conn.wpager == nil {
@@ -1762,129 +1681,12 @@ func (s *Stmt) QueryContext(ctx context.Context, args []driver.NamedValue) (rows
 			return &multiRowRows{cols: []string{"table", "rowid", "parent", "fkid"}, rows: result}, nil
 		}
 		if (name == "index_info" || name == "index_xinfo") && pragma.Value != "" {
-			var index *analyzer.Index
-			for _, table := range s.catalog.Tables() {
-				for _, candidate := range table.Indexes {
-					if strings.EqualFold(candidate.Name, pragma.Value) {
-						index = candidate
-						break
-					}
-				}
-				if index != nil {
-					break
-				}
-				// WITHOUT ROWID tables expose their primary-key autoindex.
-				if table.WithoutRowID && strings.EqualFold(pragma.Value, "sqlite_autoindex_"+table.Name+"_1") {
-					ordinals := tablePrimaryKeyOrdinals(table)
-					cols := make([]int, 0, len(ordinals))
-					// PK ordinal 1 first, then 2, ...
-					for pos := 1; pos <= len(ordinals); pos++ {
-						for i, ordinal := range ordinals {
-							if int(ordinal) == pos {
-								cols = append(cols, i)
-							}
-						}
-					}
-					index = &analyzer.Index{Name: pragma.Value, Table: table.Name, Columns: cols, Unique: true, Origin: "pk"}
-					break
-				}
+			xinfo := name == "index_xinfo"
+			cols := []string{"seqno", "cid", "name"}
+			if xinfo {
+				cols = []string{"seqno", "cid", "name", "desc", "coll", "key"}
 			}
-			if name == "index_info" {
-				rows := make([][]driver.Value, 0)
-				if index != nil {
-					table := s.catalog.Lookup(index.Table)
-					for seq, ordinal := range index.Columns {
-						if table != nil && ordinal >= 0 && ordinal < len(table.Columns) {
-							rows = append(rows, []driver.Value{int64(seq), int64(ordinal), table.Columns[ordinal].Name})
-						}
-					}
-				}
-				return &multiRowRows{cols: []string{"seqno", "cid", "name"}, rows: rows}, nil
-			}
-			rows := make([][]driver.Value, 0)
-			if index != nil {
-				table := s.catalog.Lookup(index.Table)
-				for seq, ordinal := range index.Columns {
-					desc, collate := int64(0), "BINARY"
-					var name any
-					if table != nil && ordinal >= 0 && ordinal < len(table.Columns) {
-						name = table.Columns[ordinal].Name
-						collate = table.Columns[ordinal].Collation
-					}
-					if seq < len(index.Keys) {
-						if index.Keys[seq].Desc {
-							desc = 1
-						}
-						if index.Keys[seq].Collate != "" {
-							collate = index.Keys[seq].Collate
-						}
-						if index.Keys[seq].Expr != nil && index.Keys[seq].Column == "" {
-							ordinal = -2
-							name = nil
-						}
-					}
-					if collate == "" {
-						collate = "BINARY"
-					}
-					if ordinal < 0 && name == nil && !(seq < len(index.Keys) && index.Keys[seq].Column == "" && index.Keys[seq].Expr != nil) {
-						continue
-					}
-					cid := int64(ordinal)
-					if seq < len(index.Keys) && index.Keys[seq].Column == "" && index.Keys[seq].Expr != nil {
-						cid = -2
-					}
-					rows = append(rows, []driver.Value{int64(seq), cid, name, desc, collate, int64(1)})
-				}
-				// Rowid tables append the rowid as an auxiliary (non-key) field
-				// to every secondary index record. SQLite exposes that physical
-				// suffix through index_xinfo with cid=-1 and key=0.
-				// WITHOUT ROWID tables append the primary-key columns instead.
-				if table != nil && !table.WithoutRowID {
-					rows = append(rows, []driver.Value{int64(len(index.Columns)), int64(-1), nil, int64(0), "BINARY", int64(0)})
-				}
-				if table != nil && table.WithoutRowID && index.Origin != "pk" {
-					pkOrdinals := make([]int, 0)
-					for i, column := range table.Columns {
-						if column.PrimaryKey {
-							pkOrdinals = append(pkOrdinals, i)
-						}
-					}
-					for _, constraint := range table.Constraints {
-						if constraint.Kind != analyzer.ConstraintPrimaryKey {
-							continue
-						}
-						pkOrdinals = pkOrdinals[:0]
-						keys := constraint.Keys
-						if len(keys) == 0 {
-							for _, name := range constraint.Cols {
-								keys = append(keys, ast.IndexKey{Column: name})
-							}
-						}
-						for _, key := range keys {
-							for i, column := range table.Columns {
-								if strings.EqualFold(column.Name, key.Column) {
-									pkOrdinals = append(pkOrdinals, i)
-									break
-								}
-							}
-						}
-						break
-					}
-					seq := len(index.Columns)
-					for _, ordinal := range pkOrdinals {
-						if ordinal < 0 || ordinal >= len(table.Columns) {
-							continue
-						}
-						collate := table.Columns[ordinal].Collation
-						if collate == "" {
-							collate = "BINARY"
-						}
-						rows = append(rows, []driver.Value{int64(seq), int64(ordinal), table.Columns[ordinal].Name, int64(0), collate, int64(0)})
-						seq++
-					}
-				}
-			}
-			return &multiRowRows{cols: []string{"seqno", "cid", "name", "desc", "coll", "key"}, rows: rows}, nil
+			return &multiRowRows{cols: cols, rows: pragmaIndexInfoRows(s.catalog, pragma.Value, xinfo)}, nil
 		}
 		if (name == "user_version" || name == "application_id" || name == "schema_version") && pragma.Value != "" {
 			// Assignment form: write the header field and return no rows.

@@ -89,6 +89,12 @@ type Table struct {
 	// table-valued function reference (FROM func(a, b)); nil for tables.
 	FuncArgs []ast.Expr
 
+	// FuncCatalog is the catalog the table-valued function was resolved
+	// against (FROM pragma_index_list('t')). Modules that introspect the
+	// schema (the pragma_* table functions) use it at scan time; nil for
+	// tables and non-introspecting table functions.
+	FuncCatalog *Catalog
+
 	// Indexes registered on this table. Populated by Catalog when a
 	// sqlite_schema row of type 'index' references the table.
 	Indexes []*Index
@@ -1425,7 +1431,7 @@ func flattenFromItem(fi ast.FromItem, cat *Catalog, rc *resolveContext) error {
 			if v.Schema == "" && v.Args != nil {
 				if mod, ok := lookupTableFunc(v.Name); ok {
 					schema := mod.Schema()
-					t = &Table{Name: v.Name, Virtual: true, VirtualTbl: mod, FuncArgs: v.Args}
+					t = &Table{Name: v.Name, Virtual: true, VirtualTbl: mod, FuncArgs: v.Args, FuncCatalog: cat}
 					for i, n := range schema.Names {
 						affStr := ""
 						if i < len(schema.Affinity) {

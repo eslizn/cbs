@@ -606,8 +606,16 @@ func buildVtabIterator(tbl *analyzer.Table, params *exec.EvalContext, sourceInde
 			}
 			args[i] = v
 		}
-		scan.OpenCursor = func() (vtab.Cursor, error) {
-			return ft.OpenFunc(context.Background(), args)
+		if pft, ok := ft.(pragmaFuncTable); ok {
+			// Pragma table functions resolve their argument against the
+			// statement's catalog, captured at analysis time.
+			scan.OpenCursor = func() (vtab.Cursor, error) {
+				return pft.OpenFuncIn(context.Background(), args, tbl.FuncCatalog)
+			}
+		} else {
+			scan.OpenCursor = func() (vtab.Cursor, error) {
+				return ft.OpenFunc(context.Background(), args)
+			}
 		}
 	} else {
 		vt, ok := tbl.VirtualTbl.(vtab.Table)
