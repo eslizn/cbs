@@ -217,7 +217,11 @@ func compileCloudSQLiteDaemonWithDefines(ctx context.Context, cloudDir, sqliteDi
 	}
 	args = append(args, "-o", tmp)
 	if runtime.GOOS == "windows" {
-		args = append(args, "-lws2_32", "-lcrypt32")
+		// The CloudSQLite sources include curl and OpenSSL headers on Windows
+		// too. Keep the platform socket/crypto libraries and explicitly link
+		// the MinGW development libraries so a GCC installation can build the
+		// pinned daemon (the runtime paths are supplied by the environment).
+		args = append(args, "-lcurl", "-lssl", "-lcrypto", "-lws2_32", "-lcrypt32")
 	} else {
 		args = append(args, pkgConfigFlags("openssl", "--cflags")...)
 		args = append(args, "-lcurl", "-lssl", "-lcrypto", "-lm", "-lpthread", "-ldl")
@@ -324,6 +328,13 @@ func uniqueCompilerOutput(dir, prefix string) (string, error) {
 }
 
 func installCompilerOutput(tmp, bin string) error {
+	// MinGW may append .exe when the temporary output path has no extension.
+	// Normalize that compiler-specific result before the atomic install.
+	if _, err := os.Stat(tmp); os.IsNotExist(err) {
+		if _, exeErr := os.Stat(tmp + ".exe"); exeErr == nil {
+			tmp += ".exe"
+		}
+	}
 	if err := os.Rename(tmp, bin); err == nil {
 		return nil
 	} else if _, statErr := os.Stat(bin); statErr == nil {
