@@ -150,9 +150,10 @@ func (in *SplittingInserter) Upsert(ctx context.Context, rowID int64, payload []
 // the same leaf until it splits. We verify the leaf is still a leaf
 // (one page read) and skip the full descent.
 func (in *SplittingInserter) descend(ctx context.Context, rowID int64) (pager.PageNo, []pager.PageNo, error) {
+	reader := in.Tx.AsReader()
 	// Fast path: cached leaf + sequential ascending rowID.
 	if in.cachedLeaf != 0 && rowID > in.cachedLeafMax {
-		raw, err := in.Tx.Page(ctx, in.cachedLeaf)
+		raw, err := reader.ReadPage(ctx, in.cachedLeaf)
 		if err == nil {
 			// Quick check: read page type byte without full DecodeBTreePage.
 			off := 0
@@ -177,7 +178,7 @@ func (in *SplittingInserter) descend(ctx context.Context, rowID int64) (pager.Pa
 	pgno := in.RootPage
 	var ancestors []pager.PageNo
 	for {
-		raw, err := in.Tx.Page(ctx, pgno)
+		raw, err := reader.ReadPage(ctx, pgno)
 		if err != nil {
 			return 0, nil, err
 		}
@@ -199,23 +200,54 @@ func (in *SplittingInserter) descend(ctx context.Context, rowID int64) (pager.Pa
 			return 0, nil, ErrNotTableBTree
 		}
 		ancestors = append(ancestors, pgno)
-		nextChild := bt.RightMost
-		for i := 0; i < int(bt.CellCount); i++ {
-			cellBuf, err := bt.CellSlice(i)
-			if err != nil {
-				return 0, nil, err
-			}
-			cell, _, err := format.DecodeTableInteriorCell(cellBuf)
-			if err != nil {
-				return 0, nil, err
-			}
-			if rowID <= cell.RowID {
-				nextChild = cell.LeftChild
-				break
-			}
+		nextChild, err := findTableInteriorChild(bt, rowID)
+		if err != nil {
+			return 0, nil, err
 		}
 		pgno = pager.PageNo(nextChild)
 	}
+}
+
+func decodeInteriorCell(bt *format.BTreePage, idx int) (format.TableInteriorCell, error) {
+	cellBuf, err := bt.CellSlice(idx)
+	if err != nil {
+		return format.TableInteriorCell{}, err
+	}
+	cell, _, err := format.DecodeTableInteriorCell(cellBuf)
+	return cell, err
+}
+
+// findTableInteriorChild locates the child page number for rowID on an
+// interior table page using an O(1) rightmost-divider check (fast path for
+// sequential appends) followed by binary search.
+func findTableInteriorChild(bt *format.BTreePage, rowID int64) (uint32, error) {
+	n := int(bt.CellCount)
+	if n == 0 {
+		return bt.RightMost, nil
+	}
+	lastCell, err := decodeInteriorCell(bt, n-1)
+	if err != nil {
+		return 0, err
+	}
+	if rowID > lastCell.RowID {
+		return bt.RightMost, nil
+	}
+	lo, hi := 0, n-1
+	child := lastCell.LeftChild
+	for lo < hi {
+		mid := (lo + hi) / 2
+		cell, err := decodeInteriorCell(bt, mid)
+		if err != nil {
+			return 0, err
+		}
+		if rowID <= cell.RowID {
+			child = cell.LeftChild
+			hi = mid
+		} else {
+			lo = mid + 1
+		}
+	}
+	return child, nil
 }
 
 // cachedIsRightmostLeaf reports whether the cached leaf is the tree's
@@ -229,12 +261,13 @@ func (in *SplittingInserter) cachedIsRightmostLeaf(ctx context.Context) bool {
 	if in.cachedAncestors[0] != in.RootPage {
 		return false
 	}
+	reader := in.Tx.AsReader()
 	for i, parentPgno := range in.cachedAncestors {
 		childPgno := in.cachedLeaf
 		if i+1 < len(in.cachedAncestors) {
 			childPgno = in.cachedAncestors[i+1]
 		}
-		raw, err := in.Tx.Page(ctx, parentPgno)
+		raw, err := reader.ReadPage(ctx, parentPgno)
 		if err != nil {
 			return false
 		}

@@ -27,6 +27,12 @@ func (f *File) ReadAt(ctx context.Context, p []byte, off int64) (int, error) {
 		return 0, err
 	}
 
+	if ctx.Done() == nil {
+		n, err := fd.ReadAt(p, off)
+		f.returnReader(fd, gen)
+		return n, err
+	}
+
 	// Cancellation watcher: closing fd forces pread64 to return EBADF.
 	//
 	// We use stopCh to make the wakeup deterministic: ReadAt's main path
@@ -91,6 +97,9 @@ func (f *File) WriteAt(ctx context.Context, p []byte, off int64) (int, error) {
 	if fd == nil {
 		return 0, vfs.ErrFileClosed
 	}
+	if ctx.Done() == nil {
+		return fd.WriteAt(p, off)
+	}
 
 	stopCh := make(chan struct{})
 	watcherDone := make(chan struct{})
@@ -137,6 +146,9 @@ func (f *File) Truncate(ctx context.Context, size int64) error {
 	fd := f.writeFd
 	if fd == nil {
 		return vfs.ErrFileClosed
+	}
+	if ctx.Done() == nil {
+		return fd.Truncate(size)
 	}
 	stopCh := make(chan struct{})
 	watcherDone := make(chan struct{})
@@ -186,14 +198,15 @@ func (f *File) Sync(ctx context.Context, flags vfs.SyncFlags) error {
 	if err := fd.Sync(); err != nil {
 		return err
 	}
-	if flags&vfs.SyncFull == vfs.SyncFull {
-		// fsync parent dir.
+	if flags&vfs.SyncFull == vfs.SyncFull && !f.dirSynced {
+		// fsync parent dir once per opened/reopened inode.
 		dir, err := os.Open(parentDir(f.path))
 		if err != nil {
 			return err
 		}
 		defer dir.Close()
 		_ = dir.Sync()
+		f.dirSynced = true
 	}
 	return nil
 }

@@ -670,6 +670,12 @@ func (c *Conn) dataVersion(ctx context.Context) (int64, error) {
 }
 
 func (c *Conn) recordOwnCommit(ctx context.Context, before int64) {
+	if c.wal != nil {
+		if after := int64(c.wal.CurrentStamp().MxFrame); after > before {
+			c.dataVersionOwnFrames += after - before
+		}
+		return
+	}
 	after, err := c.pager.DataVersion(ctx)
 	if err == nil && after > before {
 		c.dataVersionOwnFrames += after - before

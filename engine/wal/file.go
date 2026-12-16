@@ -72,13 +72,6 @@ type Event struct {
 // race-free and deterministic for benchmarks.
 type Observer func(Event)
 
-// Snapshot is an immutable view of the committed WAL index at the point it
-// was created.  It avoids the live reader's refresh work (header read and
-// frame scan) for every page in a statement.  Frame bytes remain owned by
-// File and are copied before being returned, just like File.Read.
-//
-// A Snapshot is intended for a statement on the same connection.  The owner
-// must not Reset or Close the File until the statement has finished.
 // StateStamp uniquely identifies a committed WAL state (frame count,
 // checkpoint sequence, and header salts) for cache invalidation.
 type StateStamp struct {
@@ -88,6 +81,13 @@ type StateStamp struct {
 	Salt2         uint32
 }
 
+// Snapshot is an immutable view of the committed WAL index at the point it
+// was created.  It avoids the live reader's refresh work (header read and
+// frame scan) for every page in a statement.  Frame bytes remain owned by
+// File and are copied before being returned, just like File.Read.
+//
+// A Snapshot is intended for a statement on the same connection.  The owner
+// must not Reset or Close the File until the statement has finished.
 type Snapshot struct {
 	file          *File
 	pageMap       map[uint32]uint32
@@ -422,25 +422,8 @@ func (w *File) AppendFrame(ctx context.Context, pageNo uint32, content []byte, c
 	off := FrameOffset(w.pageSize, idx)
 	frameSize := FrameSize(w.pageSize)
 	buf := w.frameScratch(frameSize)
-
-	fh := FrameHeader{
-		PageNo:     pageNo,
-		CommitSize: commitSize,
-		Salt1:      w.header.Salt1,
-		Salt2:      w.header.Salt2,
-	}
-	// Compute cksum chained from current accumulator.
 	order := byteOrderForMagic(w.header.Magic)
-	c := w.uncommittedCksumLocked()
-	c.Update(frameHeaderForChecksum(&fh), order) // first 8 bytes
-	copy(buf[FrameHeaderSize:], content)
-	c.Update(buf[FrameHeaderSize:], order)
-
-	fh.Cksum1 = c.S1
-	fh.Cksum2 = c.S2
-	if err := fh.Encode(buf[:FrameHeaderSize]); err != nil {
-		return 0, err
-	}
+	c := encodeFrame(buf, pageNo, commitSize, w.header.Salt1, w.header.Salt2, content, w.uncommittedCksumLocked(), order)
 	if _, err := w.file.WriteAt(ctx, buf, off); err != nil {
 		return 0, err
 	}
@@ -449,13 +432,78 @@ func (w *File) AppendFrame(ctx context.Context, pageNo uint32, content []byte, c
 	return idx, nil
 }
 
-// frameHeaderForChecksum returns the first 8 bytes (PageNo+CommitSize) used
-// in cksum continuation. Salt + cksum fields are NOT included.
-func frameHeaderForChecksum(fh *FrameHeader) []byte {
-	out := make([]byte, 8)
-	binary.BigEndian.PutUint32(out[0:4], fh.PageNo)
-	binary.BigEndian.PutUint32(out[4:8], fh.CommitSize)
-	return out
+// Frame is one (pageNo, content) pair passed to CommitFrames.
+type Frame struct {
+	PageNo  uint32
+	Content []byte
+}
+
+// CommitFrames encodes all frames into a single contiguous buffer, writes
+// them with one WriteAt, syncs the WAL once, and promotes them atomically.
+func (w *File) CommitFrames(ctx context.Context, frames []Frame, commitSize uint32) (uint32, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return 0, ErrFileClosed
+	}
+	if len(frames) == 0 {
+		return w.mxFrame, nil
+	}
+	if commitSize == 0 {
+		return 0, ErrMissingCommit
+	}
+	frameSize := FrameSize(w.pageSize)
+	baseIdx := w.uncommittedFrameCountLocked()
+	off := FrameOffset(w.pageSize, baseIdx)
+	buf := w.frameScratch(len(frames) * frameSize)
+	order := byteOrderForMagic(w.header.Magic)
+	c := w.uncommittedCksumLocked()
+	for i, fr := range frames {
+		if len(fr.Content) != w.pageSize {
+			return 0, fmt.Errorf("wal: page content must be %d bytes, got %d", w.pageSize, len(fr.Content))
+		}
+		cs := uint32(0)
+		if i == len(frames)-1 {
+			cs = commitSize
+		}
+		c = encodeFrame(buf[i*frameSize:(i+1)*frameSize], fr.PageNo, cs, w.header.Salt1, w.header.Salt2, fr.Content, c, order)
+	}
+	if _, err := w.file.WriteAt(ctx, buf, off); err != nil {
+		return 0, err
+	}
+	if err := w.file.Sync(ctx, vfs.SyncFull); err != nil {
+		return 0, err
+	}
+	w.ensurePageMapWritableLocked()
+	for _, pf := range w.pendingFrames {
+		w.pageMap[pf.pageNo] = pf.idx
+	}
+	for i, fr := range frames {
+		w.pageMap[fr.PageNo] = baseIdx + uint32(i)
+	}
+	w.mxFrame = baseIdx + uint32(len(frames))
+	w.committedSize = commitSize
+	w.cksum = c
+	w.scannedFrames = w.mxFrame
+	w.scanCksum = c
+	w.pendingFrames = w.pendingFrames[:0]
+	w.pendingChain = w.pendingChain[:0]
+	return w.mxFrame, nil
+}
+
+// encodeFrame writes a 24-byte WAL frame header + page payload into dst and
+// returns the updated chained checksum without heap allocations.
+func encodeFrame(dst []byte, pageNo, commitSize, salt1, salt2 uint32, content []byte, c Checksum, order binary.ByteOrder) Checksum {
+	binary.BigEndian.PutUint32(dst[0:4], pageNo)
+	binary.BigEndian.PutUint32(dst[4:8], commitSize)
+	binary.BigEndian.PutUint32(dst[8:12], salt1)
+	binary.BigEndian.PutUint32(dst[12:16], salt2)
+	c.Update(dst[0:8], order)
+	copy(dst[FrameHeaderSize:], content)
+	c.Update(dst[FrameHeaderSize:], order)
+	binary.BigEndian.PutUint32(dst[16:20], c.S1)
+	binary.BigEndian.PutUint32(dst[20:24], c.S2)
+	return c
 }
 
 // uncommitted state (mu held) ---------------------------------------------

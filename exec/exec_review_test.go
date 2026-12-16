@@ -559,3 +559,59 @@ func TestExec_IterErrorCleanupCTEWindowAndPageFree(t *testing.T) {
 	_, err = collectTreePages(ctx, tx, pager.PageNo(999))
 	require.Error(t, err)
 }
+
+func TestInsertExec_LazyMaxRowIDErrors(t *testing.T) {
+	ctx := context.Background()
+	mem := membuf.NewRW(4096)
+	raw1 := make([]byte, 4096)
+	_, err := format.NewLeafPage(format.LeafTable, raw1, 1)
+	require.NoError(t, err)
+	binary.BigEndian.PutUint32(raw1[28:32], 1)
+	_, err = mem.WriteAt(ctx, raw1, 0)
+	require.NoError(t, err)
+	wp, err := pager.NewWithWAL(mem, 4096, 0, pager.WriteOpts{DirectWrite: true})
+	require.NoError(t, err)
+	defer wp.Close(ctx)
+	tx, err := wp.Begin(ctx, pager.TxWrite)
+	require.NoError(t, err)
+	// Close the transaction so maxRowID fails with ErrTxClosed.
+	require.NoError(t, tx.Rollback())
+
+	nullVal := func(*Row, *EvalContext) (format.Value, error) {
+		return format.Value{Kind: format.ValueNull}, nil
+	}
+	intVal := func(*Row, *EvalContext) (format.Value, error) {
+		return format.Value{Kind: format.ValueInt, Int: 1}, nil
+	}
+
+	// AutoIncrement path calls ensureMaxRowID up front.
+	ieAuto := &InsertExec{
+		Tx: tx,
+		Table: &analyzer.Table{
+			Name:          "t_auto",
+			RootPage:      2,
+			AutoIncrement: true,
+			Columns:       []analyzer.Column{{Name: "id", Affinity: analyzer.AffinityInteger, PrimaryKey: true, AutoIncrement: true}},
+		},
+		Cols:     []int{0},
+		Rows:     [][]Eval{{nullVal}},
+		PageSize: 4096,
+	}
+	_, err = ieAuto.Run(ctx)
+	require.Error(t, err)
+
+	// Non-AutoIncrement implicit rowID path calls ensureMaxRowID lazily in the loop.
+	ieLazy := &InsertExec{
+		Tx: tx,
+		Table: &analyzer.Table{
+			Name:     "t_lazy",
+			RootPage: 2,
+			Columns:  []analyzer.Column{{Name: "a", Affinity: analyzer.AffinityInteger}},
+		},
+		Cols:     []int{0},
+		Rows:     [][]Eval{{intVal}},
+		PageSize: 4096,
+	}
+	_, err = ieLazy.Run(ctx)
+	require.Error(t, err)
+}

@@ -35,6 +35,7 @@ func (f *File) Reopen() error {
 		return err
 	}
 	f.writeFd = fd
+	f.dirSynced = false
 	// Reader-pool fds point at the old file; drop them (re-opened lazily).
 	f.poolMu.Lock()
 	f.poolGen++

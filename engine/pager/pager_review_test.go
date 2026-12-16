@@ -316,6 +316,13 @@ func TestPager_WALReadCacheAndInvalidation(t *testing.T) {
 	require.ErrorIs(t, err, wal.ErrPageSizeMismatch)
 	_, err = wp.ReadBTreePage(ctx, 1)
 	require.ErrorIs(t, err, wal.ErrPageSizeMismatch)
+	_, err = wp.readWALPageWithStamp(ctx, wal.StateStamp{}, 1)
+	require.ErrorIs(t, err, wal.ErrPageSizeMismatch)
+	txBadWAL, err := wp.Begin(ctx, TxWrite)
+	require.NoError(t, err)
+	_, err = txBadWAL.Page(ctx, 1)
+	require.ErrorIs(t, err, wal.ErrPageSizeMismatch)
+	require.NoError(t, txBadWAL.Rollback())
 
 	// PageCount error during Commit aborts commit cleanly (tx.go:1018-1021).
 	fsBase := membuf.NewRW(4096)

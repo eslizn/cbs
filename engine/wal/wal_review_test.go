@@ -58,3 +58,47 @@ func TestWAL_RefreshTruncatedAndSaltReset(t *testing.T) {
 	require.False(t, ok)
 	require.Equal(t, uint32(0), w.CommittedSize())
 }
+
+func TestWAL_CommitFrames(t *testing.T) {
+	ctx := context.Background()
+	w, _ := openTmpWAL(t)
+	defer w.Close()
+
+	// Empty frame slice is a no-op.
+	mx, err := w.CommitFrames(ctx, nil, 1)
+	require.NoError(t, err)
+	require.Equal(t, uint32(0), mx)
+
+	p1 := make([]byte, testPageSize)
+	p1[0] = 0x11
+	p2 := make([]byte, testPageSize)
+	p2[0] = 0x22
+
+	// commitSize == 0 rejects commit.
+	_, err = w.CommitFrames(ctx, []Frame{{PageNo: 1, Content: p1}}, 0)
+	require.ErrorIs(t, err, ErrMissingCommit)
+
+	// Content length mismatch returns an error.
+	_, err = w.CommitFrames(ctx, []Frame{{PageNo: 1, Content: []byte{1, 2, 3}}}, 1)
+	require.Error(t, err)
+
+	// Pending frame from AppendFrame is promoted alongside CommitFrames.
+	_, err = w.AppendFrame(ctx, 1, p1, 0)
+	require.NoError(t, err)
+	mx, err = w.CommitFrames(ctx, []Frame{{PageNo: 2, Content: p2}}, 2)
+	require.NoError(t, err)
+	require.Equal(t, uint32(2), mx)
+	got1, ok, err := w.Read(ctx, 1)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, byte(0x11), got1[0])
+	got2, ok, err := w.Read(ctx, 2)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, byte(0x22), got2[0])
+
+	// Closed WAL rejects CommitFrames.
+	require.NoError(t, w.Close())
+	_, err = w.CommitFrames(ctx, []Frame{{PageNo: 1, Content: p1}}, 1)
+	require.ErrorIs(t, err, ErrFileClosed)
+}

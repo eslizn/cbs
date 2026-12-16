@@ -57,6 +57,7 @@ func (f *File) Reopen() error {
 		_ = f.writeFd.Close()
 	}
 	f.writeFd = fd
+	f.dirSynced = false
 	// Reader-pool fds point at the old inode; drop idle ones and bump poolGen
 	// so any currently borrowed reader fds close on return instead of re-pooling.
 	f.poolMu.Lock()

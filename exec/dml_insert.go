@@ -62,21 +62,33 @@ func (ie *InsertExec) Run(ctx context.Context) (ExecResult, error) {
 		Reserved: ie.Reserved,
 	}
 
-	// Allocate rowIDs. Fast path: when the table is empty (First() returns
-	// no valid row), we know maxRowID=0 without a btree Last() scan. This
-	// benefits auto-commit INSERT benchmarks where every statement starts
-	// from an empty or near-empty table.
-	maxRowID, err := ie.maxRowID(ctx)
-	if err != nil {
-		return ExecResult{}, err
+	// Allocate rowIDs lazily: INSERT statements that supply explicit rowIDs
+	// (and do not use AUTOINCREMENT) never need the TableCursor.Last() scan.
+	var maxRowID int64
+	var maxRowIDLoaded bool
+	ensureMaxRowID := func() error {
+		if maxRowIDLoaded {
+			return nil
+		}
+		v, err := ie.maxRowID(ctx)
+		if err != nil {
+			return err
+		}
+		maxRowID = v
+		maxRowIDLoaded = true
+		return nil
 	}
 	var sequenceTable *analyzer.Table
 	var sequence int64
 	if ie.Table.AutoIncrement {
+		if err := ensureMaxRowID(); err != nil {
+			return ExecResult{}, err
+		}
 		sequenceTable = ie.Catalog.Lookup("sqlite_sequence")
 		if sequenceTable == nil {
 			return ExecResult{}, errors.New("exec: AUTOINCREMENT table without sqlite_sequence")
 		}
+		var err error
 		sequence, _, err = readSequence(ctx, ie.Tx, sequenceTable, ie.Table.Name)
 		if err != nil {
 			return ExecResult{}, err
@@ -90,6 +102,25 @@ func (ie *InsertExec) Run(ctx context.Context) (ExecResult, error) {
 	numCols := len(ie.Table.Columns)
 	var values []format.Value // reused across rows
 	hasFK := hasForeignKeyRefs(ie.Table)
+	alias := analyzer.RowIDAlias(ie.Table)
+	hasColConstraints := false
+	for _, col := range ie.Table.Columns {
+		if col.NotNull || col.Unique || col.Check != nil {
+			hasColConstraints = true
+			break
+		}
+	}
+	aliasPKConflict := ""
+	if alias >= 0 {
+		aliasPKConflict = ie.Table.Columns[alias].PrimaryKeyConflict
+	}
+	// When the table has no triggers, FKs, constraints, or custom conflict
+	// handling, SplittingInserter.Insert already checks for duplicate rowIDs
+	// before mutating the leaf, avoiding a separate TableCursor.SeekRowID scan.
+	deferRowIDCheck := len(ie.Triggers) == 0 && !hasFK && !ie.Table.Strict && !hasColConstraints &&
+		len(ie.Table.Constraints) == 0 && len(ie.Table.Indexes) == 0 &&
+		ie.ConflictHandler == nil && ie.ConflictAction == "" && aliasPKConflict == ""
+
 	// Pre-build index inserters (reused across rows).
 	idxInserters := make([]btree.IndexInserter, len(ie.Table.Indexes))
 	for i, idx := range ie.Table.Indexes {
@@ -145,23 +176,34 @@ func (ie *InsertExec) Run(ctx context.Context) (ExecResult, error) {
 			return ExecResult{RowsAffected: affected, LastInsertID: lastRowID, LastInsertIDValid: lastRowIDValid, IndirectChanges: indirect}, err
 		}
 
-		alias := analyzer.RowIDAlias(ie.Table)
 		if alias >= 0 && (explicitRowID == nil || values[alias].Kind != format.ValueNull) {
 			aliasValue := values[alias]
 			explicitRowID = &aliasValue
+		}
+		if explicitRowID == nil || explicitRowID.Kind == format.ValueNull {
+			if err := ensureMaxRowID(); err != nil {
+				return ExecResult{RowsAffected: affected, LastInsertID: lastRowID, LastInsertIDValid: lastRowIDValid, IndirectChanges: indirect}, err
+			}
 		}
 		rowID, err := ie.chooseRowID(ctx, maxRowID, explicitRowID)
 		if err != nil {
 			return ExecResult{RowsAffected: affected, LastInsertID: lastRowID, LastInsertIDValid: lastRowIDValid, IndirectChanges: indirect}, err
 		}
-		if rowID > maxRowID {
+		if maxRowIDLoaded && rowID > maxRowID {
 			maxRowID = rowID
 		}
 		if alias >= 0 {
 			values[alias] = format.Value{Kind: format.ValueInt, Int: rowID}
 		}
 
-		rowIDConstraint := rowIDConflict(ctx, ie.Tx, ie.Table, rowID, nil, ie.ConflictAction)
+		var (
+			rowIDConstraint rowConstraintResult
+			constraint      rowConstraintResult
+		)
+		if deferRowIDCheck {
+			goto insertRow
+		}
+		rowIDConstraint = rowIDConflict(ctx, ie.Tx, ie.Table, rowID, nil, ie.ConflictAction)
 		if rowIDConstraint.Err != nil {
 			if ie.ConflictHandler != nil {
 				changes, handled, handlerErr := ie.ConflictHandler(ctx, values, MutationConflict{
@@ -205,7 +247,7 @@ func (ie *InsertExec) Run(ctx context.Context) (ExecResult, error) {
 			}
 		}
 
-		constraint := validateRowConstraints(ctx, ie.Tx, ie.Table, values, ie.ConflictAction, 0, ie.Params)
+		constraint = validateRowConstraints(ctx, ie.Tx, ie.Table, values, ie.ConflictAction, 0, ie.Params)
 		if constraint.Err != nil {
 			if ie.ConflictHandler != nil && (constraint.Err.Err.ExtendedCode == errs.ConstraintUnique ||
 				constraint.Err.Err.ExtendedCode == errs.ConstraintPrimaryKey) {
@@ -239,8 +281,12 @@ func (ie *InsertExec) Run(ctx context.Context) (ExecResult, error) {
 			}
 		}
 
+	insertRow:
 		payload := encodeTableRecord(ie.Table, values)
 		if err := in.Insert(ctx, rowID, payload); err != nil {
+			if deferRowIDCheck && errors.Is(err, btree.ErrUniqueViolation) {
+				err = newRowIDConflictResult(ie.Table, rowID, ie.ConflictAction).Err
+			}
 			return ExecResult{RowsAffected: affected, LastInsertID: lastRowID, LastInsertIDValid: lastRowIDValid, IndirectChanges: indirect}, err
 		}
 		ie.InsertedRowIDs = append(ie.InsertedRowIDs, rowID)
@@ -713,6 +759,16 @@ func computeVirtualGeneratedColumns(tbl *analyzer.Table, values []format.Value, 
 }
 
 func computeGeneratedColumnsFiltered(tbl *analyzer.Table, values []format.Value, evalContext *EvalContext, virtualOnly bool) error {
+	hasGenerated := false
+	for i := range tbl.Columns {
+		if tbl.Columns[i].Generated != nil {
+			hasGenerated = true
+			break
+		}
+	}
+	if !hasGenerated {
+		return nil
+	}
 	state := make([]uint8, len(tbl.Columns)) // 0=unseen, 1=visiting, 2=done
 	var compute func(int) error
 	compute = func(i int) error {

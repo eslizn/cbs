@@ -335,10 +335,8 @@ func (p *WriteablePager) PageCount(ctx context.Context) (PageNo, error) {
 // databases use the file header counter.
 func (p *WriteablePager) DataVersion(ctx context.Context) (int64, error) {
 	if p.wal != nil {
-		// A data-version probe is best-effort: the next actual page read
-		// surfaces WAL I/O errors, while the frame count remains a stable
-		// marker for this metadata-only query.
-		_, _, _ = p.wal.Read(ctx, 1)
+		// MxFrame refreshes the WAL header/index once and returns the latest
+		// committed frame count without reading page 1 from disk.
 		return int64(p.wal.MxFrame()), nil
 	}
 	page, err := p.ReadPage(ctx, 1)
@@ -350,6 +348,26 @@ func (p *WriteablePager) DataVersion(ctx context.Context) (int64, error) {
 		return 0, err
 	}
 	return int64(header.FileChangeCounter), nil
+}
+
+// readWALPageWithStamp reads pgno against a previously synced WAL StateStamp,
+// returning the cached buffer directly on hit without another WAL disk refresh.
+func (p *WriteablePager) readWALPageWithStamp(ctx context.Context, stamp wal.StateStamp, pgno PageNo) ([]byte, error) {
+	if buf, ok := p.getWALCached(stamp, pgno); ok {
+		return buf, nil
+	}
+	buf, ok, err := p.wal.Read(ctx, uint32(pgno))
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		buf, err = p.readMainFilePage(ctx, pgno)
+		if err != nil {
+			return nil, err
+		}
+	}
+	p.putWALCached(stamp, pgno, buf, nil)
+	return buf, nil
 }
 
 // ReadPage returns the latest committed bytes for pgno: WAL takes precedence
@@ -364,20 +382,10 @@ func (p *WriteablePager) ReadPage(ctx context.Context, pgno PageNo) ([]byte, err
 		if err != nil {
 			return nil, err
 		}
-		if buf, ok := p.getWALCached(stamp, pgno); ok {
-			return append([]byte(nil), buf...), nil
-		}
-		buf, ok, err := p.wal.Read(ctx, uint32(pgno))
+		buf, err := p.readWALPageWithStamp(ctx, stamp, pgno)
 		if err != nil {
 			return nil, err
 		}
-		if !ok {
-			buf, err = p.readMainFilePage(ctx, pgno)
-			if err != nil {
-				return nil, err
-			}
-		}
-		p.putWALCached(stamp, pgno, buf, nil)
 		return append([]byte(nil), buf...), nil
 	}
 	if p.directWrite {
@@ -556,7 +564,9 @@ type Tx struct {
 	// clean caches pages read by a write transaction before they become
 	// dirty.  A write transaction has a stable committed base view, so B-tree
 	// navigation can reuse these buffers instead of re-reading WAL frames.
-	clean map[PageNo][]byte
+	clean        map[PageNo][]byte
+	walStamp     wal.StateStamp
+	walStampInit bool
 	// seq is a per-tx monotonic counter advanced at every savepoint and at
 	// every dirty-page (re)write. It orders savepoint frames against page
 	// writes so snapshots can be taken lazily (copy-on-write).
@@ -571,6 +581,7 @@ type Tx struct {
 	// extends the implicit logical page count appropriately.
 	allocated    PageNo
 	savepoints   []savepointFrame
+	savedPool    [][]byte
 	statementSeq uint64
 
 	// Freelist state, snapshotted from the committed page-1 header at first
@@ -736,6 +747,14 @@ func (t *Tx) Release(name string) error {
 	if index < 0 {
 		return fmt.Errorf("pager: no such savepoint: %s", name)
 	}
+	for i := index; i < len(t.savepoints); i++ {
+		for _, buf := range t.savepoints[i].saved {
+			if len(t.savedPool) < 16 {
+				t.savedPool = append(t.savedPool, buf)
+			}
+		}
+		t.savepoints[i].saved = nil
+	}
 	t.savepoints = t.savepoints[:index]
 	return nil
 }
@@ -774,7 +793,15 @@ func (t *Tx) saveRewrittenLocked(pgno PageNo, buf []byte) {
 		if f.saved == nil {
 			f.saved = make(map[PageNo][]byte)
 		}
-		f.saved[pgno] = append([]byte(nil), buf...)
+		var dup []byte
+		if n := len(t.savedPool); n > 0 && len(t.savedPool[n-1]) == len(buf) {
+			dup = t.savedPool[n-1]
+			t.savedPool = t.savedPool[:n-1]
+			copy(dup, buf)
+		} else {
+			dup = append([]byte(nil), buf...)
+		}
+		f.saved[pgno] = dup
 	}
 }
 
@@ -828,12 +855,28 @@ func (t *Tx) pageForReader(ctx context.Context, pgno PageNo) ([]byte, error) {
 }
 
 func (t *Tx) readCleanLocked(ctx context.Context, pgno PageNo) ([]byte, error) {
+	var (
+		buf []byte
+		err error
+	)
 	if t.mode == TxWrite {
-		if buf, ok := t.clean[pgno]; ok {
-			return buf, nil
+		if cached, ok := t.clean[pgno]; ok {
+			return cached, nil
 		}
+		if t.pager.wal != nil && pgno != 0 {
+			if !t.walStampInit {
+				if t.walStamp, err = t.pager.syncWALCache(ctx); err != nil {
+					return nil, err
+				}
+				t.walStampInit = true
+			}
+			buf, err = t.pager.readWALPageWithStamp(ctx, t.walStamp, pgno)
+		} else {
+			buf, err = t.pager.ReadPage(ctx, pgno)
+		}
+	} else {
+		buf, err = t.pager.ReadPage(ctx, pgno)
 	}
-	buf, err := t.pager.ReadPage(ctx, pgno)
 	if err != nil {
 		return nil, err
 	}
@@ -887,12 +930,13 @@ func (t *Tx) dirtyPageLocked(ctx context.Context, pgno PageNo) ([]byte, error) {
 			t.pager.cache.pinDirty(pgno, len(buf))
 			return buf, nil
 		}
-	} else {
-		t.pager.cache.del(pgno)
 	}
 	src, err := t.readCleanLocked(ctx, pgno)
 	if err != nil {
 		return nil, err
+	}
+	if !t.pager.directWrite {
+		t.pager.cache.del(pgno)
 	}
 	delete(t.clean, pgno)
 	dup := make([]byte, len(src))
@@ -1093,18 +1137,11 @@ func (t *Tx) Commit(ctx context.Context) error {
 	}
 	sortPageNos(pgnos)
 
+	frames := make([]wal.Frame, len(pgnos))
 	for i, pgno := range pgnos {
-		commit := uint32(0)
-		if i == len(pgnos)-1 {
-			commit = uint32(totalCount)
-		}
-		if _, err := w.AppendFrame(ctx, uint32(pgno), dirty[pgno], commit); err != nil {
-			w.Rollback()
-			t.abortCommit()
-			return err
-		}
+		frames[i] = wal.Frame{PageNo: uint32(pgno), Content: dirty[pgno]}
 	}
-	if _, err := w.Commit(ctx); err != nil {
+	if _, err := w.CommitFrames(ctx, frames, uint32(totalCount)); err != nil {
 		w.Rollback()
 		t.abortCommit()
 		return err
@@ -1158,6 +1195,7 @@ func (t *Tx) Rollback() error {
 	}
 	t.dirty = nil
 	t.clean = nil
+	t.savedPool = nil
 	t.pager.cache.resetPinned()
 	t.closed = true
 	mode := t.mode
@@ -1180,6 +1218,7 @@ func (t *Tx) finalize() error {
 	t.mu.Lock()
 	t.closed = true
 	t.clean = nil
+	t.savedPool = nil
 	mode := t.mode
 	readPager := t.readPager
 	t.readPager = nil
@@ -1210,6 +1249,7 @@ func (t *Tx) abortCommit() {
 	}
 	t.closed = true
 	t.clean = nil
+	t.savedPool = nil
 	readPager := t.readPager
 	t.readPager = nil
 	t.mu.Unlock()

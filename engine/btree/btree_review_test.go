@@ -446,6 +446,60 @@ func TestSplittingInserter_ThreeLevelRightmostLeaf(t *testing.T) {
 	require.GreaterOrEqual(t, len(ins.cachedAncestors), 2)
 }
 
+func TestBTree_FindTableInteriorChildEdges(t *testing.T) {
+	ctx := context.Background()
+	_, tx := newBTreeReviewPager(t, false)
+
+	// Empty interior page returns RightMost directly.
+	empty := &format.BTreePage{Type: format.InteriorTable, CellCount: 0, RightMost: 9}
+	child, err := findTableInteriorChild(empty, 1)
+	require.NoError(t, err)
+	require.Equal(t, uint32(9), child)
+
+	// Out-of-range index returns error from CellSlice inside decodeInteriorCell.
+	_, err = decodeInteriorCell(empty, -1)
+	require.Error(t, err)
+
+	// Truncated last cell returns error from DecodeTableInteriorCell.
+	truncLast := &format.BTreePage{
+		Type:         format.InteriorTable,
+		CellCount:    1,
+		CellPointers: []uint16{4094},
+		Raw:          make([]byte, 4096),
+		PageSize:     4096,
+		RightMost:    9,
+	}
+	_, err = findTableInteriorChild(truncLast, 1)
+	require.Error(t, err)
+
+	// Valid last cell with corrupt mid cell exercises binary-search error return.
+	raw := make([]byte, 4096)
+	lastCell := format.EncodeTableInteriorCell(4, 100).Bytes
+	copy(raw[4000:], lastCell)
+	// Cell 0 points near end of page with <5 bytes so DecodeTableInteriorCell fails.
+	btMidErr := &format.BTreePage{
+		Type:         format.InteriorTable,
+		CellCount:    2,
+		CellPointers: []uint16{4094, 4000},
+		Raw:          raw,
+		PageSize:     4096,
+		RightMost:    9,
+	}
+	_, err = findTableInteriorChild(btMidErr, 50)
+	require.Error(t, err)
+
+	// Corrupt interior root page causes SplittingInserter.Insert -> descend -> findTableInteriorChild error.
+	badRoot, buf, err := tx.Allocate(ctx)
+	require.NoError(t, err)
+	buf[0] = byte(format.InteriorTable)
+	binary.BigEndian.PutUint16(buf[3:5], 1)    // 1 cell
+	binary.BigEndian.PutUint16(buf[5:7], 4094) // cell content start
+	binary.BigEndian.PutUint32(buf[8:12], 9)   // rightmost
+	binary.BigEndian.PutUint16(buf[12:14], 4094)
+	ins := &SplittingInserter{Tx: tx, RootPage: badRoot, PageSize: 4096}
+	require.Error(t, ins.Insert(ctx, 1, []byte("x")))
+}
+
 type mapPager struct {
 	pageSize int
 	pages    map[pager.PageNo][]byte

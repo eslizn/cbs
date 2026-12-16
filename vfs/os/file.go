@@ -145,9 +145,10 @@ type File struct {
 	nOut    int32      // currently borrowed reader fds (atomic for cheap reads)
 	maxFD   int
 
-	writeMu  sync.Mutex
-	writeFd  *os.File
-	readOnly bool
+	writeMu   sync.Mutex
+	writeFd   *os.File
+	readOnly  bool
+	dirSynced bool
 
 	lockMu    sync.Mutex
 	lockLevel vfs.LockLevel

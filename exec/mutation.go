@@ -611,6 +611,10 @@ func rowIDConflict(ctx context.Context, tx *pager.Tx, table *analyzer.Table, row
 	if !cursor.Valid() {
 		return rowConstraintResult{}
 	}
+	return newRowIDConflictResult(table, rowID, statementAction)
+}
+
+func newRowIDConflictResult(table *analyzer.Table, rowID int64, statementAction string) rowConstraintResult {
 	alias := analyzer.RowIDAlias(table)
 	name := "rowid"
 	declaredAction := ""
