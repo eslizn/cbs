@@ -38,6 +38,11 @@ func DefaultCacheDirectory() string {
 
 // Run starts the daemon and blocks until its server exits.
 func Run(args []string, stderr io.Writer) error {
+	return RunContext(context.Background(), args, stderr)
+}
+
+// RunContext starts the daemon and blocks until ctx is canceled or the server exits.
+func RunContext(ctx context.Context, args []string, stderr io.Writer) error {
 	if stderr == nil {
 		stderr = os.Stderr
 	}
@@ -47,6 +52,7 @@ func Run(args []string, stderr io.Writer) error {
 	port := flags.Int("port", 0, "TCP port (default: first available port from 22002)")
 	cacheSize := flags.String("cachesize", "1G", "maximum cache size (for example 1G or 512M)")
 	cacheDir := flags.String("cache-dir", DefaultCacheDirectory(), "shared cache directory")
+	fsRoot := flags.String("fs-root", "", "allowed root directory for storage=fs containers (empty disables storage=fs)")
 	logLevel := flags.String("log-level", "info", "log level: debug, info, warn, or error")
 	if err := flags.Parse(args); err != nil {
 		if err == flag.ErrHelp {
@@ -71,40 +77,7 @@ func Run(args []string, stderr io.Writer) error {
 		return err
 	}
 	defer listener.Close()
-	factory := func(ctx context.Context, storage, account, containerName, auth string) (backend.Backend, error) {
-		switch strings.ToLower(storage) {
-		case "s3":
-			var accountConfig struct {
-				Region       string `json:"region"`
-				Endpoint     string `json:"endpoint"`
-				KeyPrefix    string `json:"key_prefix"`
-				UsePathStyle bool   `json:"path_style"`
-				AccessKeyID  string `json:"access_key_id"`
-			}
-			var authConfig struct {
-				SecretKey    string `json:"secret_key"`
-				SessionToken string `json:"session_token"`
-			}
-			if err := json.Unmarshal([]byte(account), &accountConfig); err != nil {
-				return nil, fmt.Errorf("cloudsqlite daemon: invalid S3 account config: %w", err)
-			}
-			if err := json.Unmarshal([]byte(auth), &authConfig); err != nil {
-				return nil, fmt.Errorf("cloudsqlite daemon: invalid S3 auth config: %w", err)
-			}
-			return s3.New(ctx, s3.Config{Region: accountConfig.Region, Bucket: containerName,
-				Endpoint: accountConfig.Endpoint, KeyPrefix: accountConfig.KeyPrefix,
-				UsePathStyle: accountConfig.UsePathStyle, AWSAccessKeyID: accountConfig.AccessKeyID,
-				AWSSecretKey: authConfig.SecretKey, AWSSessionToken: authConfig.SessionToken})
-		case "azure":
-			return azure.New(azure.Config{AccountName: account, AccountKey: auth, Container: containerName})
-		case "google":
-			return gcs.New(gcs.Config{Bucket: containerName, AuthMethod: gcs.AccessTokenAuth{Token: auth}})
-		case "fs":
-			return fs.New(containerName)
-		default:
-			return nil, fmt.Errorf("cloudsqlite daemon: unsupported storage module %q", storage)
-		}
-	}
+	factory := newBackendFactory(*fsRoot)
 	openDB := func(ctx context.Context, path string) (*sql.DB, error) {
 		db, err := sql.Open("sqlite", path+"?mode=rwc")
 		if err != nil {
@@ -117,16 +90,31 @@ func Run(args []string, stderr io.Writer) error {
 		}
 		return db, nil
 	}
-	svc, err := service.New(context.Background(), dir, 4*1024*1024, size, openDB, factory)
+	svc, err := service.New(ctx, dir, 4*1024*1024, size, openDB, factory)
 	if err != nil {
 		return err
 	}
 	defer svc.Shutdown()
-	if err := os.WriteFile(filepath.Join(dir, "portnumber.bcv"), []byte(actualAddr), 0o600); err != nil {
+	portPath, err := writePortFile(dir, actualAddr)
+	if err != nil {
 		return err
 	}
+	defer os.Remove(portPath)
 	logDaemonStarted(logger, actualAddr, dir)
-	return (&server.Server{Listener: listener, Handler: svc}).Serve(context.Background())
+	return (&server.Server{Listener: listener, Handler: svc}).Serve(ctx)
+}
+
+func writePortFile(dir, actualAddr string) (string, error) {
+	portPath := filepath.Join(dir, "portnumber.bcv")
+	tmpPath := portPath + ".tmp"
+	if err := os.WriteFile(tmpPath, []byte(actualAddr), 0o600); err != nil {
+		return "", err
+	}
+	if err := os.Rename(tmpPath, portPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", err
+	}
+	return portPath, nil
 }
 
 func newDaemonLogger(stderr io.Writer, value string) (*slog.Logger, error) {
@@ -175,8 +163,79 @@ func parseSize(value string) (int64, error) {
 		s = value[:len(value)-1]
 	}
 	n, err := strconv.ParseInt(s, 10, 64)
-	if err != nil || n <= 0 {
+	if err != nil || n <= 0 || n > (1<<63-1)/unit {
 		return 0, fmt.Errorf("invalid cache size %q", value)
 	}
 	return n * unit, nil
+}
+
+func newBackendFactory(fsRoot string) service.BackendFactory {
+	return func(ctx context.Context, storage, account, containerName, auth string) (backend.Backend, error) {
+		switch strings.ToLower(storage) {
+		case "s3":
+			var accountConfig struct {
+				Region       string `json:"region"`
+				Endpoint     string `json:"endpoint"`
+				KeyPrefix    string `json:"key_prefix"`
+				UsePathStyle bool   `json:"path_style"`
+				AccessKeyID  string `json:"access_key_id"`
+			}
+			var authConfig struct {
+				SecretKey    string `json:"secret_key"`
+				SessionToken string `json:"session_token"`
+			}
+			if err := json.Unmarshal([]byte(account), &accountConfig); err != nil {
+				return nil, fmt.Errorf("cloudsqlite daemon: invalid S3 account config: %w", err)
+			}
+			if err := json.Unmarshal([]byte(auth), &authConfig); err != nil {
+				return nil, fmt.Errorf("cloudsqlite daemon: invalid S3 auth config: %w", err)
+			}
+			return s3.New(ctx, s3.Config{Region: accountConfig.Region, Bucket: containerName,
+				Endpoint: accountConfig.Endpoint, KeyPrefix: accountConfig.KeyPrefix,
+				UsePathStyle: accountConfig.UsePathStyle, AWSAccessKeyID: accountConfig.AccessKeyID,
+				AWSSecretKey: authConfig.SecretKey, AWSSessionToken: authConfig.SessionToken})
+		case "azure":
+			return azure.New(azure.Config{AccountName: account, AccountKey: auth, Container: containerName})
+		case "google":
+			return gcs.New(gcs.Config{Bucket: containerName, AuthMethod: gcs.AccessTokenAuth{Token: auth}})
+		case "fs":
+			resolved, err := resolveFSContainer(fsRoot, containerName)
+			if err != nil {
+				return nil, err
+			}
+			return fs.New(resolved)
+		default:
+			return nil, fmt.Errorf("cloudsqlite daemon: unsupported storage module %q", storage)
+		}
+	}
+}
+
+// resolveFSContainer confines storage="fs" containers under fsRoot, preventing
+// arbitrary filesystem access or symlink escapes outside the configured root.
+func resolveFSContainer(fsRoot, containerName string) (string, error) {
+	if strings.TrimSpace(fsRoot) == "" {
+		return "", fmt.Errorf("cloudsqlite daemon: storage=fs is disabled (pass -fs-root to enable)")
+	}
+	if strings.TrimSpace(containerName) == "" {
+		return "", fmt.Errorf("cloudsqlite daemon: empty fs container path")
+	}
+	realRoot, err := filepath.EvalSymlinks(fsRoot)
+	if err != nil {
+		return "", fmt.Errorf("cloudsqlite daemon: invalid fs-root %q: %w", fsRoot, err)
+	}
+	realRoot, _ = filepath.Abs(realRoot)
+	candidate := containerName
+	if !filepath.IsAbs(candidate) {
+		candidate = filepath.Join(realRoot, candidate)
+	}
+	realTarget, err := filepath.EvalSymlinks(candidate)
+	if err != nil {
+		return "", fmt.Errorf("cloudsqlite daemon: invalid fs container %q: %w", containerName, err)
+	}
+	realTarget, _ = filepath.Abs(realTarget)
+	rel, err := filepath.Rel(realRoot, realTarget)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("cloudsqlite daemon: fs container %q escapes fs-root", containerName)
+	}
+	return realTarget, nil
 }

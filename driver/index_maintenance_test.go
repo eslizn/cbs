@@ -79,7 +79,8 @@ func TestCollatedIndex_NOCASEUniqueAndLookup(t *testing.T) {
 	require.Error(t, exec0(db, ctx, "INSERT INTO t VALUES(2,'alpha')"))
 	require.NoError(t, exec0(db, ctx, "INSERT INTO t VALUES(2,'Beta')"))
 	var id int64
-	require.NoError(t, db.QueryRowContext(ctx, "SELECT id FROM t WHERE v='ALPHA'").Scan(&id))
+	require.ErrorIs(t, db.QueryRowContext(ctx, "SELECT id FROM t WHERE v='ALPHA'").Scan(&id), sql.ErrNoRows)
+	require.NoError(t, db.QueryRowContext(ctx, "SELECT id FROM t WHERE v='ALPHA' COLLATE NOCASE").Scan(&id))
 	require.Equal(t, int64(1), id)
 	require.NoError(t, exec0(db, ctx, "UPDATE t SET v='gamma' WHERE id=2"))
 	require.Error(t, exec0(db, ctx, "UPDATE t SET v='ALPHA' WHERE id=2"))

@@ -91,7 +91,7 @@ func Open(ctx context.Context, dir string, blockSize int64, openDB DBOpener) (*C
 	if openDB == nil {
 		return nil, errors.New("cachefile: DB opener is required")
 	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
 	lock, err := acquireDirectoryLock(dir, true)
@@ -189,7 +189,10 @@ func (c *CacheFile) Close() error {
 }
 
 func (c *CacheFile) PutBlock(ctx context.Context, meta BlockMeta, data []byte) error {
-	return c.PutBlockWithKey(ctx, meta, data, c.key, true)
+	c.mu.Lock()
+	key := append([]byte(nil), c.key...)
+	c.mu.Unlock()
+	return c.PutBlockWithKey(ctx, meta, data, key, true)
 }
 
 // PutBlockWithKey writes a block using an optional in-memory encryption key.
@@ -207,6 +210,9 @@ func (c *CacheFile) PutBlockWithKey(ctx context.Context, meta BlockMeta, data, k
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.data == nil || (persist && c.db == nil) {
+		return errors.New("cachefile: closed")
+	}
 	buf := make([]byte, c.blockSize)
 	copy(buf, data)
 	if len(key) > 0 {
@@ -228,7 +234,10 @@ ON CONFLICT(cachefilepos) DO UPDATE SET blockid=excluded.blockid, container=excl
 }
 
 func (c *CacheFile) GetBlock(meta BlockMeta, dst []byte) error {
-	return c.GetBlockWithKey(meta, dst, c.key)
+	c.mu.Lock()
+	key := append([]byte(nil), c.key...)
+	c.mu.Unlock()
+	return c.GetBlockWithKey(meta, dst, key)
 }
 
 func (c *CacheFile) GetBlockWithKey(meta BlockMeta, dst, key []byte) error {
@@ -237,6 +246,9 @@ func (c *CacheFile) GetBlockWithKey(meta BlockMeta, dst, key []byte) error {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.data == nil {
+		return errors.New("cachefile: closed")
+	}
 	_, err := io.ReadFull(io.NewSectionReader(c.data, meta.Position*c.blockSize, c.blockSize), dst[:c.blockSize])
 	if err == nil && len(key) > 0 {
 		err = encrypt.Transform(key, meta.Position*c.blockSize, dst[:c.blockSize])
@@ -250,6 +262,11 @@ func (c *CacheFile) DeletePosition(ctx context.Context, position int64) error {
 	}
 	if position < 0 {
 		return errors.New("cachefile: negative position")
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.db == nil {
+		return errors.New("cachefile: closed")
 	}
 	_, err := c.db.ExecContext(ctx, "DELETE FROM block WHERE cachefilepos=?", position)
 	return err
@@ -273,6 +290,11 @@ func (c *CacheFile) PutContainer(ctx context.Context, meta ContainerMeta) error 
 	if c.readOnly {
 		return errors.New("cachefile: read-only")
 	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.db == nil {
+		return errors.New("cachefile: closed")
+	}
 	_, err := c.db.ExecContext(ctx, `INSERT INTO container(name,storage,user,container,manifest,etag)
 VALUES(?,?,?,?,?,?) ON CONFLICT(name) DO UPDATE SET storage=excluded.storage,user=excluded.user,container=excluded.container,manifest=excluded.manifest,etag=excluded.etag`,
 		meta.Name, meta.Storage, meta.User, meta.Container, meta.Manifest, meta.ETag)
@@ -280,6 +302,11 @@ VALUES(?,?,?,?,?,?) ON CONFLICT(name) DO UPDATE SET storage=excluded.storage,use
 }
 
 func (c *CacheFile) ListContainers(ctx context.Context) ([]ContainerMeta, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.db == nil {
+		return nil, errors.New("cachefile: closed")
+	}
 	rows, err := c.db.QueryContext(ctx, "SELECT name,storage,user,container,manifest,etag FROM container ORDER BY name")
 	if err != nil {
 		return nil, err
@@ -300,6 +327,11 @@ func (c *CacheFile) ListContainers(ctx context.Context) ([]ContainerMeta, error)
 func (c *CacheFile) DeleteContainer(ctx context.Context, name string) error {
 	if c.readOnly {
 		return errors.New("cachefile: read-only")
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.db == nil {
+		return errors.New("cachefile: closed")
 	}
 	_, err := c.db.ExecContext(ctx, "DELETE FROM container WHERE name=?", name)
 	return err

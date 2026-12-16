@@ -106,36 +106,39 @@ func Reconcile(ctx context.Context, b backend.Backend,
 		State:         st,
 	}
 
-	// case A: state already records the new etag and matches cloud.
-	if st.ManifestPutETag != "" && string(eCloud) == st.ManifestPutETag {
-		r.Outcome = OutcomeCommitLanded
-		return r, nil
-	}
-
-	// case B: cloud generation matches our targetGen but etag differs.
-	if matchesTargetGen(mCloud, st.TargetGen) && string(eCloud) != st.ContainerETag {
+	// case A: state already records the new etag from a completed PutIfMatch,
+	// so our commit landed even if another writer subsequently advanced the cloud etag.
+	if st.ManifestPutETag != "" {
 		r.Outcome = OutcomeCommitLanded
 		return r, nil
 	}
 
 	// §9.4: if we recorded the target manifest hash before kicking off
-	// PutIfMatch and the cloud's current manifest hashes to that value,
-	// the PUT did land (and nobody else committed since). This rescues
-	// us from the "manifestPutStarted=true, etag matches our begin"
-	// race where matchesTargetGen alone is insufficient (e.g. a no-op
-	// rebase that lifted the version without a per-db version bump).
+	// PutIfMatch, check whether the cloud's current manifest hashes to that
+	// value. A match proves our PUT landed even when targetGen didn't change
+	// uniquely; a mismatch proves cloud currently holds a different manifest.
+	targetHashChecked := false
+	targetHashMatched := false
 	if st.TargetManifestHash != "" {
-		// Re-encode the cloud manifest's bytes to compare. We didn't
-		// stash the raw bytes from the GET in ReconcileResult, so
-		// re-fetch into a buffer and hash the wire form.
 		cloudBytes, err := encodeManifestForHash(mCloud)
 		if err == nil {
+			targetHashChecked = true
 			h := sha256.Sum256(cloudBytes)
 			if hex.EncodeToString(h[:]) == st.TargetManifestHash {
+				targetHashMatched = true
 				r.Outcome = OutcomeCommitLanded
 				return r, nil
 			}
 		}
+	}
+
+	// case B: cloud generation matches our targetGen and etag moved past our
+	// begin etag. Only treat as landed if we actually started the manifest PUT
+	// and didn't disprove it via TargetManifestHash.
+	if st.ManifestPutStarted && !targetHashChecked && !targetHashMatched &&
+		matchesTargetGen(mCloud, st.TargetGen) && string(eCloud) != st.ContainerETag {
+		r.Outcome = OutcomeCommitLanded
+		return r, nil
 	}
 
 	// case C: cloud etag still equals what we started with -> nothing

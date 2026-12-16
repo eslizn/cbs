@@ -73,6 +73,7 @@ type FTS5Table struct {
 	structure *fts5Structure
 	cookie    int32
 	writeCnt  int64
+	pgsz      int // target leaf page size in bytes (0 = default 4096)
 }
 
 // newFTS5Table parses the CREATE VIRTUAL TABLE arguments.
@@ -108,7 +109,12 @@ func newFTS5Table(args []string) (*FTS5Table, error) {
 					return nil, err
 				}
 			case "prefix":
-				for _, p := range strings.Split(val, " ") {
+				unquoted := strings.Trim(val, "'\"")
+				parts := strings.Fields(unquoted)
+				if len(parts) == 0 {
+					return nil, fmt.Errorf("fts5: invalid prefix option: %s", a)
+				}
+				for _, p := range parts {
 					n, err := strconv.Atoi(p)
 					if err != nil || n <= 0 {
 						return nil, fmt.Errorf("fts5: invalid prefix option: %s", a)
@@ -158,7 +164,18 @@ func newFTS5Table(args []string) (*FTS5Table, error) {
 			}
 			continue
 		}
-		cols = append(cols, strings.Trim(a, "'\","))
+		colName, unindexed := parseFTS5ColumnArg(a)
+		if colName == "" {
+			continue
+		}
+		colIdx := len(cols)
+		cols = append(cols, colName)
+		if unindexed {
+			for len(t.unindexed) <= colIdx {
+				t.unindexed = append(t.unindexed, false)
+			}
+			t.unindexed[colIdx] = true
+		}
 	}
 	if len(cols) == 0 {
 		cols = []string{"content"}
@@ -168,6 +185,38 @@ func newFTS5Table(args []string) (*FTS5Table, error) {
 		t.unindexed = append(t.unindexed, false)
 	}
 	return t, nil
+}
+
+// parseFTS5ColumnArg parses one column argument such as "title UNINDEXED",
+// "content TEXT", or "\"my col\" UNINDEXED".
+func parseFTS5ColumnArg(arg string) (string, bool) {
+	arg = strings.TrimSpace(arg)
+	if arg == "" {
+		return "", false
+	}
+	var name, rest string
+	if arg[0] == '"' || arg[0] == '\'' || arg[0] == '`' || arg[0] == '[' {
+		closeCh := arg[0]
+		if closeCh == '[' {
+			closeCh = ']'
+		}
+		if end := strings.IndexByte(arg[1:], closeCh); end >= 0 {
+			name = arg[1 : 1+end]
+			rest = arg[2+end:]
+		}
+	}
+	if name == "" {
+		fields := strings.Fields(arg)
+		name = strings.Trim(fields[0], "'\"`,")
+		rest = strings.Join(fields[1:], " ")
+	}
+	unindexed := false
+	for _, mod := range strings.Fields(rest) {
+		if strings.EqualFold(mod, "UNINDEXED") {
+			unindexed = true
+		}
+	}
+	return name, unindexed
 }
 
 // ShadowTables lists the shadow tables owned by this table.
@@ -211,6 +260,30 @@ func (t *FTS5Table) SetStore(store ShadowStore) {
 	defer t.mu.Unlock()
 	t.store = store
 	t.structure = nil
+}
+
+// Begin implements Transactioner.
+func (t *FTS5Table) Begin() error { return nil }
+
+// Commit implements Transactioner.
+func (t *FTS5Table) Commit() error { return nil }
+
+// Rollback implements Transactioner: discard cached structure and pending
+// writes so the next operation reloads from the reverted shadow tables.
+func (t *FTS5Table) Rollback() error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.structure = nil
+	t.pending = make(map[string]*fts5Doclist)
+	return nil
+}
+
+// Savepoint implements Savepointer: invalidate cached state on ROLLBACK TO.
+func (t *FTS5Table) Savepoint(kind, _ string) error {
+	if kind == "rollbackto" {
+		return t.Rollback()
+	}
+	return nil
 }
 
 // InitShadow initializes the empty index: the averages and structure
@@ -281,6 +354,7 @@ func (t *FTS5Table) Rename(newName string) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.name = newName
+	t.structure = nil
 	return nil
 }
 
@@ -291,3 +365,5 @@ var _ ShadowDDLer = (*FTS5Table)(nil)
 var _ Storer = (*FTS5Table)(nil)
 var _ ShadowInitializer = (*FTS5Table)(nil)
 var _ Renamer = (*FTS5Table)(nil)
+var _ Transactioner = (*FTS5Table)(nil)
+var _ Savepointer = (*FTS5Table)(nil)

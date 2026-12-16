@@ -43,8 +43,9 @@ type Options struct {
 	BatchPause time.Duration
 	// GracePeriod controls how long a DelBlock entry must wait after
 	// being scheduled before its block is actually deleted from the
-	// backend. Default 60s. Stray blocks (Time==0) are eligible
-	// immediately.
+	// backend. Default 60s. Stray blocks discovered via List are scheduled
+	// into DelBlocks with the current timestamp (Phase 1) and physically
+	// deleted only after GracePeriod elapses (Phase 2).
 	GracePeriod time.Duration
 	// DryRun reports what would happen without mutating anything.
 	DryRun bool
@@ -85,7 +86,8 @@ func Run(ctx context.Context, b backend.Backend, opts Options) (*Stats, error) {
 	if opts.BatchSize <= 0 {
 		opts.BatchSize = 64
 	}
-	if opts.MaxObjectsPerRun < 0 {
+	unbounded := opts.MaxObjectsPerRun < 0
+	if unbounded {
 		opts.MaxObjectsPerRun = 0
 	} else if opts.MaxObjectsPerRun == 0 {
 		opts.MaxObjectsPerRun = 1024
@@ -113,8 +115,8 @@ func Run(ctx context.Context, b backend.Backend, opts Options) (*Stats, error) {
 		defer release()
 	}
 
-	for stats.BatchesProcessed == 0 || (opts.MaxObjectsPerRun > 0 &&
-		stats.DelEntriesCleared+stats.StrayBlocksDeleted < opts.MaxObjectsPerRun) {
+	for stats.BatchesProcessed == 0 || unbounded ||
+		(opts.MaxObjectsPerRun > 0 && stats.DelEntriesCleared+stats.StrayBlocksFound < opts.MaxObjectsPerRun) {
 		if err := ctx.Err(); err != nil {
 			return stats, err
 		}
@@ -124,6 +126,11 @@ func Run(ctx context.Context, b backend.Backend, opts Options) (*Stats, error) {
 		}
 		if conflict {
 			stats.ConflictRetries++
+			select {
+			case <-ctx.Done():
+				return stats, ctx.Err()
+			case <-time.After(opts.BatchPause):
+			}
 			continue
 		}
 		stats.BatchesProcessed++
@@ -143,14 +150,15 @@ func Run(ctx context.Context, b backend.Backend, opts Options) (*Stats, error) {
 	return stats, nil
 }
 
-// runOneBatch performs one (load, plan, delete, putifmatch) cycle.
+// runOneBatch performs one (load, plan, putifmatch, delete) cycle.
 //
-// Returns:
+// Phase 1 (stray discovery): unreferenced objects not yet in DelBlocks are
+// appended to DelBlocks with the current timestamp so concurrent writers have
+// GracePeriod to finish committing before any physical deletion occurs.
 //
-//	processed: number of objects deleted in this batch
-//	conflict:  true if PutIfMatch lost the race; caller should retry
-//	done:      true if there's nothing left to clean up
-//	err:       transient or fatal error
+// Phase 2 (expired collection): DelBlocks entries past GracePeriod are removed
+// from the manifest via PutIfMatch first, then physically deleted if still
+// unreferenced by any live DB.
 func runOneBatch(ctx context.Context, b backend.Backend, opts Options, stats *Stats,
 	now func() time.Time) (processed int, conflict, done bool, err error) {
 
@@ -180,23 +188,28 @@ func runOneBatch(ctx context.Context, b backend.Backend, opts Options, stats *St
 	}
 
 	type plan struct {
-		idx   int // index in m.DelBlocks (-1 for stray)
-		entry manifest.GCEntry
+		idx      int // index in m.DelBlocks (-1 for stray scheduled in phase 1)
+		entry    manifest.GCEntry
+		skipBody bool // true when block is still live (remove stale DelBlocks entry only)
 	}
 	var batch []plan
 
-	// Pull eligible DelBlocks first.
+	// Phase 2: pull eligible DelBlocks first. Never physically delete a block
+	// that is still referenced by a live DB (e.g. via dedup or parent-child sharing).
 	for i, e := range m.DelBlocks {
 		if len(batch) >= opts.BatchSize {
 			break
 		}
 		if eligible(e, opts.GracePeriod, now) {
-			batch = append(batch, plan{idx: i, entry: e})
+			_, alive := live[e.BlockID.String()]
+			batch = append(batch, plan{idx: i, entry: e, skipBody: alive})
 		}
 	}
-	// Then fill with stray blocks discovered via List, capped to
-	// BatchSize total.
+	// Phase 1: fill remaining batch capacity with newly discovered stray blocks
+	// via List, scheduling them into DelBlocks with now() rather than deleting
+	// immediately (prevents racing against concurrent in-flight block uploads).
 	if len(batch) < opts.BatchSize {
+		nowMs := uint64(now().UnixMilli())
 		for info, lerr := range b.List(ctx, "") {
 			if lerr != nil {
 				return 0, false, false, lerr
@@ -219,11 +232,11 @@ func runOneBatch(ctx context.Context, b backend.Backend, opts Options, stats *St
 			if _, dup := pending[key]; dup {
 				continue
 			}
+			pending[key] = struct{}{}
 			batch = append(batch, plan{idx: -1, entry: manifest.GCEntry{
 				BlockID: id,
-				Time:    0,
+				Time:    nowMs,
 			}})
-			stats.StrayBlocksFound++
 			if len(batch) >= opts.BatchSize {
 				break
 			}
@@ -236,7 +249,7 @@ func runOneBatch(ctx context.Context, b backend.Backend, opts Options, stats *St
 
 	// Honour MaxObjectsPerRun: trim the batch.
 	if opts.MaxObjectsPerRun > 0 {
-		room := opts.MaxObjectsPerRun - (stats.DelEntriesCleared + stats.StrayBlocksDeleted)
+		room := opts.MaxObjectsPerRun - (stats.DelEntriesCleared + stats.StrayBlocksFound)
 		if room <= 0 {
 			return 0, false, true, nil
 		}
@@ -246,12 +259,12 @@ func runOneBatch(ctx context.Context, b backend.Backend, opts Options, stats *St
 	}
 
 	if opts.DryRun {
-		// Count what we *would* clear/delete; don't touch backend.
+		// Count what we *would* clear/schedule; don't touch backend.
 		for _, p := range batch {
 			if p.idx >= 0 {
 				stats.DelEntriesCleared++
 			} else {
-				stats.StrayBlocksDeleted++
+				stats.StrayBlocksFound++
 			}
 			processed++
 		}
@@ -261,56 +274,59 @@ func runOneBatch(ctx context.Context, b backend.Backend, opts Options, stats *St
 		return processed, false, true, nil
 	}
 
-	// Build the new manifest. DelBlocks must be removed from the manifest
-	// before their physical blocks are deleted: if a concurrent writer
-	// re-references one of them, a failed CAS must not leave that writer
-	// pointing at an already-deleted block. Stray blocks have no manifest
-	// mutation and can be deleted directly below.
+	// Build the new manifest: remove expired DelBlocks entries (Phase 2) and
+	// append newly discovered stray blocks (Phase 1). The manifest CAS MUST
+	// succeed before any physical block deletion occurs.
 	consumed := make(map[int]bool)
+	var scheduled []manifest.GCEntry
 	for _, p := range batch {
 		if p.idx >= 0 {
 			consumed[p.idx] = true
-		}
-	}
-	if len(consumed) > 0 {
-		newDel := make([]manifest.GCEntry, 0, len(m.DelBlocks)-len(consumed))
-		for i, e := range m.DelBlocks {
-			if consumed[i] {
-				continue
-			}
-			newDel = append(newDel, e)
-		}
-		m.DelBlocks = newDel
-
-		enc, err := m.Encode()
-		if err != nil {
-			return 0, false, false, err
-		}
-		_, err = b.PutIfMatch(ctx, manifest.ManifestFile, bytes.NewReader(enc),
-			backend.PutOptions{ContentLength: int64(len(enc))},
-			backend.ETag(m.ETag))
-		if err != nil {
-			if errors.Is(err, backend.ErrPreconditionFailed) {
-				return 0, true, false, nil
-			}
-			return 0, false, false, err
-		}
-	}
-
-	// Delete the actual blocks after the manifest CAS. A delete failure is
-	// safe: the block is now unreferenced and a later stray-block scan can
-	// retry it. Missing blocks are already in the desired state.
-	for _, p := range batch {
-		if derr := b.Delete(ctx, p.entry.BlockID.Filename()); derr != nil {
-			if !errors.Is(derr, backend.ErrNotFound) {
-				return processed, false, false, derr
-			}
-		}
-		if p.idx >= 0 {
-			stats.DelEntriesCleared++
 		} else {
-			stats.StrayBlocksDeleted++
+			scheduled = append(scheduled, p.entry)
 		}
+	}
+	newDel := make([]manifest.GCEntry, 0, len(m.DelBlocks)-len(consumed)+len(scheduled))
+	for i, e := range m.DelBlocks {
+		if consumed[i] {
+			continue
+		}
+		newDel = append(newDel, e)
+	}
+	newDel = append(newDel, scheduled...)
+	m.DelBlocks = newDel
+
+	enc, err := m.Encode()
+	if err != nil {
+		return 0, false, false, err
+	}
+	_, err = b.PutIfMatch(ctx, manifest.ManifestFile, bytes.NewReader(enc),
+		backend.PutOptions{ContentLength: int64(len(enc))},
+		backend.ETag(m.ETag))
+	if err != nil {
+		if errors.Is(err, backend.ErrPreconditionFailed) {
+			return 0, true, false, nil
+		}
+		return 0, false, false, err
+	}
+
+	// Delete expired Phase 2 blocks after the manifest CAS. Phase 1 strays
+	// were only scheduled into DelBlocks and will wait GracePeriod before
+	// physical deletion.
+	for _, p := range batch {
+		if p.idx < 0 {
+			stats.StrayBlocksFound++
+			processed++
+			continue
+		}
+		if !p.skipBody {
+			if derr := b.Delete(ctx, p.entry.BlockID.Filename()); derr != nil {
+				if !errors.Is(derr, backend.ErrNotFound) {
+					return processed, false, false, derr
+				}
+			}
+		}
+		stats.DelEntriesCleared++
 		processed++
 	}
 	return processed, false, false, nil
@@ -348,55 +364,59 @@ const defaultLockTTL = 5 * time.Minute
 // can create it; if it already exists we check whether the previous
 // owner's marker has expired and steal it if so.
 //
-// Returns a release closure that deletes the lock; callers must defer
-// it.
+// Returns a release closure that conditionally deletes only our own lock
+// (by ETag) so a slow runner whose lock expired cannot delete a successor's
+// lock.
 func acquireLock(ctx context.Context, b backend.Backend, ownerID string,
 	now func() time.Time) (func(), error) {
 
 	encoded := encodeMarker(lockMarker{OwnerID: ownerID, Until: now().Add(defaultLockTTL)})
-	_, err := b.PutIfMatch(ctx, lockKey, bytes.NewReader(encoded),
-		backend.PutOptions{ContentLength: int64(len(encoded))},
-		backend.ETagAny)
-	if err == nil {
-		return func() { _ = b.Delete(context.Background(), lockKey) }, nil
-	}
-	if !errors.Is(err, backend.ErrPreconditionFailed) {
-		return nil, err
-	}
+	for attempt := 0; attempt < 5; attempt++ {
+		etag, err := b.PutIfMatch(ctx, lockKey, bytes.NewReader(encoded),
+			backend.PutOptions{ContentLength: int64(len(encoded))},
+			backend.ETagAny)
+		if err == nil {
+			return func() { _ = b.DeleteIfMatch(context.Background(), lockKey, etag) }, nil
+		}
+		if !errors.Is(err, backend.ErrPreconditionFailed) {
+			return nil, err
+		}
 
-	// Lock exists. Check expiry.
-	obj, gerr := b.Get(ctx, lockKey)
-	if gerr != nil {
-		if errors.Is(gerr, backend.ErrNotFound) {
-			// raced; try once more.
-			return acquireLock(ctx, b, ownerID, now)
+		// Lock exists. Check expiry.
+		obj, gerr := b.Get(ctx, lockKey)
+		if gerr != nil {
+			if errors.Is(gerr, backend.ErrNotFound) {
+				// raced with release; retry.
+				continue
+			}
+			return nil, gerr
 		}
-		return nil, gerr
-	}
-	body, _ := io.ReadAll(obj.Body)
-	_ = obj.Body.Close()
-	prev := decodeMarker(body)
-	if now().Before(prev.Until) {
-		return nil, ErrCleanupRunning
-	}
-	// Stale: replace via DeleteIfMatch + PutIfMatch ETagAny so we don't
-	// race with another challenger.
-	if err := b.DeleteIfMatch(ctx, lockKey, obj.ETag); err != nil {
-		if errors.Is(err, backend.ErrPreconditionFailed) {
+		body, _ := io.ReadAll(obj.Body)
+		_ = obj.Body.Close()
+		prev := decodeMarker(body)
+		if now().Before(prev.Until) {
 			return nil, ErrCleanupRunning
 		}
-		return nil, err
-	}
-	_, err = b.PutIfMatch(ctx, lockKey, bytes.NewReader(encoded),
-		backend.PutOptions{ContentLength: int64(len(encoded))},
-		backend.ETagAny)
-	if err != nil {
-		if errors.Is(err, backend.ErrPreconditionFailed) {
-			return nil, ErrCleanupRunning
+		// Stale: replace via DeleteIfMatch + PutIfMatch ETagAny so we don't
+		// race with another challenger.
+		if err := b.DeleteIfMatch(ctx, lockKey, obj.ETag); err != nil {
+			if errors.Is(err, backend.ErrPreconditionFailed) {
+				return nil, ErrCleanupRunning
+			}
+			return nil, err
 		}
-		return nil, err
+		etag, err = b.PutIfMatch(ctx, lockKey, bytes.NewReader(encoded),
+			backend.PutOptions{ContentLength: int64(len(encoded))},
+			backend.ETagAny)
+		if err != nil {
+			if errors.Is(err, backend.ErrPreconditionFailed) {
+				return nil, ErrCleanupRunning
+			}
+			return nil, err
+		}
+		return func() { _ = b.DeleteIfMatch(context.Background(), lockKey, etag) }, nil
 	}
-	return func() { _ = b.Delete(context.Background(), lockKey) }, nil
+	return nil, ErrCleanupRunning
 }
 
 // encodeMarker / decodeMarker use a tiny ad-hoc binary form so the
@@ -418,24 +438,32 @@ type ManifestGCEntry struct {
 }
 
 // CollectManifestVersions scans the backend for manifest version files
-// and returns entries older than the most recent ManifestKeepVersions that
-// should be deleted.
+// and returns entries matching "manifest.bcv.<digits>".
 func CollectManifestVersions(ctx context.Context, b backend.Backend) ([]ManifestGCEntry, error) {
+	prefix := manifest.ManifestFile + "."
 	var entries []ManifestGCEntry
-	for info, err := range b.List(ctx, "") {
+	for info, err := range b.List(ctx, prefix) {
 		if err != nil {
 			return nil, err
 		}
-		if !strings.HasPrefix(info.Key, manifest.ManifestFile) {
+		if !strings.HasPrefix(info.Key, prefix) {
 			continue
 		}
-		// Extract version from filename suffix, e.g. "manifest.bcv.00042".
-		parts := strings.Split(info.Key, ".")
-		if len(parts) < 3 {
+		suffix := strings.TrimPrefix(info.Key, prefix)
+		if suffix == "" || strings.Contains(suffix, ".") {
 			continue
 		}
 		var ver int64
-		if _, scanErr := fmt.Sscanf(parts[len(parts)-1], "%d", &ver); scanErr != nil {
+		allDigits := true
+		for i := 0; i < len(suffix); i++ {
+			c := suffix[i]
+			if c < '0' || c > '9' {
+				allDigits = false
+				break
+			}
+			ver = ver*10 + int64(c-'0')
+		}
+		if !allDigits {
 			continue
 		}
 		entries = append(entries, ManifestGCEntry{

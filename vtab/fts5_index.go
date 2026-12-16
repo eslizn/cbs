@@ -28,36 +28,22 @@ func fts5SegmentRowid(segid, pgno int64) int64 {
 // ---- SQLite varint ----
 
 func fts5PutVarint(buf []byte, v uint64) int {
-	n := 0
-	for {
-		b := byte(v & 0x7f)
-		v >>= 7
-		if v != 0 {
-			b |= 0x80
-		}
-		buf[n] = b
-		n++
-		if v == 0 {
-			return n
-		}
-	}
+	return format.EncodeVarint(int64(v), buf)
 }
 
 func fts5VarintLen(v uint64) int {
-	var buf [9]byte
-	return fts5PutVarint(buf[:], v)
+	return format.VarintSize(int64(v))
 }
 
 func fts5GetVarint(data []byte) (uint64, int) {
-	var v uint64
-	for i := 0; i < len(data) && i < 9; i++ {
-		b := data[i]
-		v |= uint64(b&0x7f) << (7 * i)
-		if b&0x80 == 0 {
-			return v, i + 1
-		}
+	if len(data) == 0 {
+		return 0, 0
 	}
-	return v, len(data)
+	v, n, err := format.DecodeVarint(data)
+	if err != nil {
+		return 0, len(data)
+	}
+	return uint64(v), n
 }
 
 // ---- structure record ----
@@ -87,7 +73,7 @@ type fts5Structure struct {
 // SQLite when no secure-delete is in use).
 func fts5EncodeStructure(cookie int32, levels []fts5Level, nWriteCnt int64) []byte {
 	var buf []byte
-	var tmp [9]byte
+	var tmp [10]byte
 	put32 := func(v int32) {
 		buf = append(buf, byte(v>>24), byte(v>>16), byte(v>>8), byte(v))
 	}
@@ -125,24 +111,20 @@ func fts5DecodeStructure(data []byte) (*fts5Structure, error) {
 	s := &fts5Structure{}
 	s.cookie = int32(uint32(data[0])<<24 | uint32(data[1])<<16 | uint32(data[2])<<8 | uint32(data[3]))
 	i := 4
-	if len(data)-i >= 4 && data[i] == 0xff && data[i+1] == 0x00 && data[i+2] == 0x00 && data[i+3] == 0x01 {
+	isV2 := len(data)-i >= 4 && data[i] == 0xff && data[i+1] == 0x00 && data[i+2] == 0x00 && data[i+3] == 0x01
+	if isV2 {
 		i += 4 // FTS5_STRUCTURE_V2 marker
 	}
 	readVarint := func() (uint64, error) {
 		if i >= len(data) {
 			return 0, fmt.Errorf("fts5: truncated structure varint")
 		}
-		v, width := fts5GetVarint(data[i:])
-		if width <= 0 || i+width > len(data) || data[i+width-1]&0x80 != 0 {
+		v, width, err := format.DecodeVarint(data[i:])
+		if err != nil {
 			return 0, fmt.Errorf("fts5: malformed structure varint")
 		}
 		i += width
-		return v, nil
-	}
-	// Re-read the header fields through the checked helper.
-	i = 4
-	if len(data)-i >= 4 && data[i] == 0xff && data[i+1] == 0x00 && data[i+2] == 0x00 && data[i+3] == 0x01 {
-		i += 4
+		return uint64(v), nil
 	}
 	var err error
 	var nLevel uint64
@@ -199,14 +181,12 @@ func fts5DecodeStructure(data []byte) (*fts5Structure, error) {
 			if seg.segid > s.segidMax {
 				s.segidMax = seg.segid
 			}
-			if l > 0 {
+			if isV2 && l > 0 && len(data)-i >= 5 {
 				// Interior levels carry V2 fields after the page range
 				// in secure-delete databases; skip them if present.
-				if len(data)-i >= 5 {
-					for skip := 0; skip < 5; skip++ {
-						if _, err := readVarint(); err != nil {
-							return nil, err
-						}
+				for skip := 0; skip < 5; skip++ {
+					if _, err := readVarint(); err != nil {
+						return nil, err
 					}
 				}
 			}
@@ -272,7 +252,7 @@ func fts5PackPos(col, pos int) uint64 {
 // for each entry: varint(rowid delta), varint(nPos*2+bDel), poslist.
 func fts5EncodeDoclist(entries []fts5DocEntry, detail string) []byte {
 	var buf []byte
-	var tmp [9]byte
+	var tmp [10]byte
 	putVar := func(v uint64) {
 		n := fts5PutVarint(tmp[:], v)
 		buf = append(buf, tmp[:n]...)
@@ -283,7 +263,7 @@ func fts5EncodeDoclist(entries []fts5DocEntry, detail string) []byte {
 		putVar(uint64(e.rowid - prev))
 		prev = e.rowid
 		var posBytes []byte
-		var pv [9]byte
+		var pv [10]byte
 		// Delete markers keep any retained position bytes, exactly like
 		// SQLite's hash flush (nPos = nSz*2 + bDel); a delete without
 		// retained positions encodes as nPos = 1.
@@ -329,6 +309,9 @@ func fts5DecodeDoclist(data []byte) []fts5DocEntry {
 		delta, n := fts5GetVarint(data[i:])
 		i += n
 		rowid += int64(delta)
+		if i >= len(data) {
+			break
+		}
 		nPos, n := fts5GetVarint(data[i:])
 		i += n
 		nSz := int(nPos >> 1)
@@ -353,6 +336,9 @@ func fts5DecodePoslist(data []byte) []uint64 {
 		if data[i] == 0x01 {
 			i++
 			v, n := fts5GetVarint(data[i:])
+			if n == 0 {
+				break
+			}
 			i += n
 			col = int(v)
 			pos = 0
@@ -378,10 +364,10 @@ type fts5SegDoclist struct {
 // query-time doclist. SQLite's multi-segment query iterator gives the
 // newest segment priority for a duplicate rowid: an entry from a newer
 // segment suppresses the same rowid in older segments, with level 0
-// before level 1 and segments newest-first within a level. An entry
-// with no position bytes (nPos=1 delete marker, or an empty live entry)
-// is skipped entirely; entries with retained position bytes (odd nPos
-// with data) remain live.
+// before level 1 and segments newest-first within a level. A delete
+// marker without retained positions (nPos=1) suppresses older entries;
+// live entries (including detail=none/column entries with empty poslist)
+// and entries with retained positions remain live.
 func fts5DoclistMerge(segs []fts5SegDoclist) []fts5DocEntry {
 	type acc struct {
 		rowid int64
@@ -407,9 +393,9 @@ func fts5DoclistMerge(segs []fts5SegDoclist) []fts5DocEntry {
 			if excluded[e.rowid] || byRow[e.rowid] != nil {
 				continue
 			}
-			if len(e.poslist) == 0 {
-				// Empty entry: the rowid is excluded from this term and
-				// older entries for it are suppressed.
+			if e.del && len(e.poslist) == 0 {
+				// Delete marker without retained positions: exclude this
+				// rowid and suppress older entries for it.
 				excluded[e.rowid] = true
 				order = append(order, e.rowid)
 				continue
@@ -444,6 +430,18 @@ type fts5Leaf struct {
 // decoding prefix compression and using the trailing pgidx to find the
 // doclist boundaries.
 func (l *fts5Leaf) terms() ([][]byte, [][]byte, error) {
+	terms, doclists, _, err := l.parseTerms()
+	return terms, doclists, err
+}
+
+// parseTerms decodes the terms and doclists starting on l and also
+// returns contEnd, the byte offset (relative to l.data) where any
+// leading continuation bytes from the previous page's last term end
+// (4 when no continuation precedes the first term on this page).
+func (l *fts5Leaf) parseTerms() ([][]byte, [][]byte, int, error) {
+	if len(l.data) < 4 {
+		return nil, nil, 0, fmt.Errorf("fts5: corrupt leaf (header)")
+	}
 	// [2:4] is the byte offset of the page footer start (including the
 	// 4-byte header); the term/doclist data area ends there.
 	end := l.szLeaf
@@ -457,43 +455,53 @@ func (l *fts5Leaf) terms() ([][]byte, [][]byte, error) {
 	pgidx := l.data[end:]
 	// Term start offsets in data-area coordinates (after the 4-byte
 	// header). The first pgidx entry is the header-inclusive byte offset
-	// of the first term (4); the rest are deltas from the previous term
-	// offset.
+	// of the first term (4 when no continuation precedes it); the rest
+	// are deltas from the previous term offset.
 	var starts []int
 	off := 0
 	i := 0
 	for i < len(pgidx) {
 		v, n := fts5GetVarint(pgidx[i:])
 		i += n
+		if v > uint64(len(l.data)-off) {
+			return nil, nil, 0, fmt.Errorf("fts5: corrupt leaf (pgidx offset)")
+		}
 		off += int(v)
+		if off < 4 || off-4 >= len(data) {
+			return nil, nil, 0, fmt.Errorf("fts5: corrupt leaf (pgidx bounds)")
+		}
 		starts = append(starts, off-4)
+	}
+	contEnd := end
+	if len(starts) > 0 {
+		contEnd = 4 + starts[0]
 	}
 	var terms [][]byte
 	var doclists [][]byte
-	pos := 0
 	first := true
 	var prev []byte
 	for k := 0; k < len(starts); k++ {
-		start := starts[k]
-		i := start
+		i := starts[k]
 		var prefix int
-		var n int
 		if first {
 			first = false
 		} else {
 			v, j := fts5GetVarint(data[i:])
+			if j == 0 || v > uint64(len(prev)) {
+				return nil, nil, 0, fmt.Errorf("fts5: corrupt leaf (prefix)")
+			}
 			i += j
 			prefix = int(v)
-			if prefix > len(prev) {
-				return nil, nil, fmt.Errorf("fts5: corrupt leaf (prefix)")
-			}
+		}
+		if i >= len(data) {
+			return nil, nil, 0, fmt.Errorf("fts5: corrupt leaf (term len)")
 		}
 		v, j := fts5GetVarint(data[i:])
-		i += j
-		n = int(v)
-		if i+n > len(data) {
-			return nil, nil, fmt.Errorf("fts5: corrupt leaf (term)")
+		if j == 0 || v > uint64(len(data)-(i+j)) {
+			return nil, nil, 0, fmt.Errorf("fts5: corrupt leaf (term)")
 		}
+		i += j
+		n := int(v)
 		term := make([]byte, 0, prefix+n)
 		term = append(term, prev[:prefix]...)
 		term = append(term, data[i:i+n]...)
@@ -504,13 +512,43 @@ func (l *fts5Leaf) terms() ([][]byte, [][]byte, error) {
 			docEnd = starts[k+1]
 		}
 		if docEnd < i || docEnd > len(data) {
-			return nil, nil, fmt.Errorf("fts5: corrupt leaf (doclist)")
+			return nil, nil, 0, fmt.Errorf("fts5: corrupt leaf (doclist)")
 		}
 		terms = append(terms, term)
 		doclists = append(doclists, data[i:docEnd])
 	}
-	_ = pos
-	return terms, doclists, nil
+	return terms, doclists, contEnd, nil
+}
+
+// fts5AppendContinuation folds a continuation prefix (blob[4:contEnd])
+// from a subsequent leaf page into the active doclist byte chunks.
+// SQLite stores header[0:2] as the byte offset of the first new rowid on
+// the continuation page (encoded as an absolute rowid, starting a fresh
+// chunk); bytes before that offset complete the previous page's split
+// entry. header[0:2] == 0 means no new rowid begins on this page.
+func fts5AppendContinuation(chunks [][]byte, blob []byte, contEnd int) [][]byte {
+	if len(chunks) == 0 || contEnd <= 4 {
+		return chunks
+	}
+	firstOff := int(blob[0])<<8 | int(blob[1])
+	if firstOff == 0 || firstOff > contEnd {
+		chunks[len(chunks)-1] = append(chunks[len(chunks)-1], blob[4:contEnd]...)
+		return chunks
+	}
+	if firstOff > 4 {
+		chunks[len(chunks)-1] = append(chunks[len(chunks)-1], blob[4:firstOff]...)
+	}
+	return append(chunks, append([]byte(nil), blob[firstOff:contEnd]...))
+}
+
+// fts5DecodeDoclistChunks decodes one or more doclist chunks (each chunk
+// beginning with an absolute rowid) into a combined entry slice.
+func fts5DecodeDoclistChunks(chunks [][]byte) []fts5DocEntry {
+	var out []fts5DocEntry
+	for _, c := range chunks {
+		out = append(out, fts5DecodeDoclist(c)...)
+	}
+	return out
 }
 
 // readFTS5ShadowRow reads one row (rowID, blob) from a shadow btree.

@@ -1,5 +1,7 @@
 package format
 
+import "unicode/utf16"
+
 // SchemaFormat identifies the sqlite_schema table format version.
 // SQLite supports formats 1-6; CBS handles formats 1-3 as a compatibility
 // baseline. See the three-valued comment in format_info_metadata comment.
@@ -138,11 +140,23 @@ func AssemblePayload(
 		}
 		return inline, nil
 	}
-	out := make([]byte, 0, totalPayload)
+	if totalPayload < len(inline) || usable <= 4 {
+		return nil, ErrCellOverflow
+	}
+	capHint := totalPayload
+	if capHint > len(inline)+64*1024 {
+		capHint = len(inline) + 64*1024
+	}
+	out := make([]byte, 0, capHint)
 	out = append(out, inline...)
 
+	visited := make(map[uint32]struct{})
 	pgno := firstOverflowPgno
 	for pgno != 0 {
+		if _, seen := visited[pgno]; seen {
+			return nil, ErrCellOverflow
+		}
+		visited[pgno] = struct{}{}
 		page, err := fetch(pgno)
 		if err != nil {
 			return nil, err
@@ -232,17 +246,15 @@ func decodeUTF16(b []byte, bigEndian bool) string {
 	if len(b)%2 != 0 {
 		return ""
 	}
-	runes := make([]rune, 0, len(b)/2)
-	for i := 0; i+1 < len(b); i += 2 {
-		var c uint16
+	units := make([]uint16, len(b)/2)
+	for i := range units {
 		if bigEndian {
-			c = uint16(b[i])<<8 | uint16(b[i+1])
+			units[i] = uint16(b[i*2])<<8 | uint16(b[i*2+1])
 		} else {
-			c = uint16(b[i+1])<<8 | uint16(b[i])
+			units[i] = uint16(b[i*2+1])<<8 | uint16(b[i*2])
 		}
-		runes = append(runes, rune(c))
 	}
-	return string(runes)
+	return string(utf16.Decode(units))
 }
 
 // pageStack is a tiny LIFO of page numbers used during sqlite_schema traversal.

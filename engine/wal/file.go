@@ -79,11 +79,21 @@ type Observer func(Event)
 //
 // A Snapshot is intended for a statement on the same connection.  The owner
 // must not Reset or Close the File until the statement has finished.
+// StateStamp uniquely identifies a committed WAL state (frame count,
+// checkpoint sequence, and header salts) for cache invalidation.
+type StateStamp struct {
+	MxFrame       uint32
+	CheckpointSeq uint32
+	Salt1         uint32
+	Salt2         uint32
+}
+
 type Snapshot struct {
 	file          *File
 	pageMap       map[uint32]uint32
 	mxFrame       uint32
 	committedSize uint32
+	stamp         StateStamp
 	released      bool
 }
 
@@ -255,10 +265,9 @@ func (w *File) scanFramesLocked(ctx context.Context, h *Header) error {
 		}
 		pendingMap[fh.PageNo] = i
 		c = probe
-		w.scannedFrames = i + 1
-		w.scanCksum = c
 		if fh.CommitSize != 0 {
-			// Commit boundary: promote pendingMap into pageMap.
+			// Commit boundary: promote pendingMap into pageMap and advance the
+			// incremental scan watermark only for committed frames.
 			w.ensurePageMapWritableLocked()
 			for k, v := range pendingMap {
 				w.pageMap[k] = v
@@ -267,6 +276,8 @@ func (w *File) scanFramesLocked(ctx context.Context, h *Header) error {
 			w.mxFrame = i + 1
 			w.committedSize = fh.CommitSize
 			w.cksum = c
+			w.scannedFrames = i + 1
+			w.scanCksum = c
 		}
 	}
 	return nil
@@ -313,7 +324,17 @@ func (w *File) refreshLocked(ctx context.Context) error {
 		}
 	}
 	hdrBuf := w.headerScratch()
-	if _, err := w.file.ReadAt(ctx, hdrBuf, 0); err != nil {
+	if n, err := w.file.ReadAt(ctx, hdrBuf, 0); err != nil || n < HeaderSize {
+		if size, serr := w.file.FileSize(ctx); serr == nil && size == 0 {
+			w.header = Header{}
+			w.pageMap = make(map[uint32]uint32)
+			w.pageMapShared = false
+			w.mxFrame = 0
+			w.committedSize = 0
+			w.scannedFrames = 0
+			w.cksum = Checksum{}
+			w.scanCksum = Checksum{}
+		}
 		return nil // header unreadable: keep current view
 	}
 	h, err := DecodeHeader(hdrBuf)
@@ -330,6 +351,7 @@ func (w *File) refreshLocked(ctx context.Context) error {
 		w.pageMap = make(map[uint32]uint32)
 		w.pageMapShared = false
 		w.mxFrame = 0
+		w.committedSize = 0
 		w.scannedFrames = 0
 		w.scanCksum = w.cksum
 	}
@@ -365,6 +387,9 @@ func (w *File) initFreshLocked(ctx context.Context) error {
 	}
 	w.cksum = Checksum{S1: w.header.HeaderCksum1, S2: w.header.HeaderCksum2}
 	w.mxFrame = 0
+	w.committedSize = 0
+	w.scannedFrames = 0
+	w.scanCksum = w.cksum
 	w.pageMap = make(map[uint32]uint32)
 	w.pageMapShared = false
 	return nil
@@ -501,6 +526,8 @@ func (w *File) Commit(ctx context.Context) (uint32, error) {
 		w.committedSize = last.commitSize
 	}
 	w.cksum = w.pendingChain[len(w.pendingChain)-1]
+	w.scannedFrames = w.mxFrame
+	w.scanCksum = w.cksum
 	w.pendingFrames = w.pendingFrames[:0]
 	w.pendingChain = w.pendingChain[:0]
 	return w.mxFrame, nil
@@ -562,6 +589,32 @@ func (w *File) Read(ctx context.Context, pageNo uint32) ([]byte, bool, error) {
 	return buf, true, nil
 }
 
+func (w *File) stateStampLocked() StateStamp {
+	return StateStamp{
+		MxFrame:       w.mxFrame,
+		CheckpointSeq: w.header.CheckpointSeq,
+		Salt1:         w.header.Salt1,
+		Salt2:         w.header.Salt2,
+	}
+}
+
+// StateStamp refreshes from disk and returns the current committed WAL stamp.
+func (w *File) StateStamp(ctx context.Context) (StateStamp, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if err := w.refreshLocked(ctx); err != nil {
+		return StateStamp{}, err
+	}
+	return w.stateStampLocked(), nil
+}
+
+// CurrentStamp returns the in-memory committed WAL stamp without disk refresh.
+func (w *File) CurrentStamp() StateStamp {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.stateStampLocked()
+}
+
 // Snapshot captures the latest committed WAL mapping.  Unlike Read, reads
 // through the returned snapshot never refresh the WAL, so a multi-page query
 // pays discovery cost once rather than once per page.
@@ -586,13 +639,17 @@ func (w *File) Snapshot(ctx context.Context) (*Snapshot, error) {
 		pageMap:       w.pageMap,
 		mxFrame:       w.mxFrame,
 		committedSize: w.committedSize,
+		stamp:         w.stateStampLocked(),
 	}, nil
 }
+
+// StateStamp returns the WAL state stamp captured when this snapshot was created.
+func (s *Snapshot) StateStamp() StateStamp { return s.stamp }
 
 // Close releases the statement reference held by this snapshot. It is
 // idempotent so pager/Rows cleanup can safely call it more than once.
 func (s *Snapshot) Close() error {
-	if s == nil || s.released {
+	if s == nil {
 		return nil
 	}
 	w := s.file

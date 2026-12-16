@@ -255,9 +255,9 @@ func jsonNormalizeBlob(v format.Value) (format.Value, error) {
 
 // jsonExtractBlob implements json_extract on a JSONB blob.
 func jsonExtractBlob(args []format.Value) (format.Value, error) {
-	blob, _, err := jsonbArgBlob(args[0])
-	if err != nil {
-		return format.Value{}, err
+	blob, ok, err := jsonbArgBlob(args[0])
+	if err != nil || !ok {
+		return format.Value{Kind: format.ValueNull}, err
 	}
 	if len(args) == 2 {
 		if args[1].Kind == format.ValueNull {
@@ -300,9 +300,9 @@ func jsonExtractBlob(args []format.Value) (format.Value, error) {
 
 // jsonTypeBlob implements json_type on a JSONB blob (with optional path).
 func jsonTypeBlob(args []format.Value) (format.Value, error) {
-	blob, _, err := jsonbArgBlob(args[0])
-	if err != nil {
-		return format.Value{}, err
+	blob, ok, err := jsonbArgBlob(args[0])
+	if err != nil || !ok {
+		return format.Value{Kind: format.ValueNull}, err
 	}
 	if len(args) == 2 {
 		if args[1].Kind == format.ValueNull {
@@ -329,9 +329,9 @@ func jsonTypeBlob(args []format.Value) (format.Value, error) {
 
 // jsonArrayLengthBlob implements json_array_length on a JSONB blob.
 func jsonArrayLengthBlob(args []format.Value) (format.Value, error) {
-	blob, _, err := jsonbArgBlob(args[0])
-	if err != nil {
-		return format.Value{}, err
+	blob, ok, err := jsonbArgBlob(args[0])
+	if err != nil || !ok {
+		return format.Value{Kind: format.ValueNull}, err
 	}
 	if len(args) == 2 {
 		if args[1].Kind == format.ValueNull {
@@ -371,9 +371,9 @@ func jsonPrettyBlob(args []format.Value) (format.Value, error) {
 	if len(args) == 2 && args[1].Kind == format.ValueText {
 		indent = string(args[1].Bytes)
 	}
-	blob, _, err := jsonbArgBlob(args[0])
-	if err != nil {
-		return format.Value{}, err
+	blob, ok, err := jsonbArgBlob(args[0])
+	if err != nil || !ok {
+		return format.Value{Kind: format.ValueNull}, err
 	}
 	if indent == "    " {
 		text, err := jsonbRenderPretty(blob)
@@ -428,6 +428,9 @@ func replacePrettyIndent(text, indent string) string {
 // (strict) is set; a non-JSONB blob falls through to the text
 // interpretation (SQLite tag-20240123-a compatibility).
 func jsonValidBlob(args []format.Value) (format.Value, error) {
+	if args[0].Kind == format.ValueNull {
+		return format.Value{Kind: format.ValueNull}, nil
+	}
 	flags := int64(1)
 	if len(args) == 2 {
 		if args[1].Kind == format.ValueNull {
@@ -441,7 +444,7 @@ func jsonValidBlob(args []format.Value) (format.Value, error) {
 			return format.Value{}, errors.New("FLAGS parameter to json_valid() must be between 1 and 15")
 		}
 	}
-	if jsonbValidOffset(args[0].Bytes) == 0 {
+	if args[0].Kind == format.ValueBlob && jsonbValidOffset(args[0].Bytes) == 0 {
 		if flags&4 != 0 || flags&8 != 0 {
 			return format.Value{Kind: format.ValueInt, Int: 1}, nil
 		}
@@ -450,7 +453,7 @@ func jsonValidBlob(args []format.Value) (format.Value, error) {
 	if flags&3 == 0 {
 		return format.Value{Kind: format.ValueInt, Int: 0}, nil
 	}
-	s := string(args[0].Bytes)
+	s := valueToText(args[0])
 	if _, err := jsonParse(s); err != nil {
 		return format.Value{Kind: format.ValueInt, Int: 0}, nil
 	}

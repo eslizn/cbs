@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	awsConfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	awsS3 "github.com/aws/aws-sdk-go-v2/service/s3"
@@ -47,7 +48,7 @@ type Config struct {
 	AWSSecretKey    string // required
 	AWSSessionToken string
 	KeyPrefix       string        // multi-tenant prefix; "" == bucket root
-	HTTPTimeout     time.Duration // unused today; reserved for future hook
+	HTTPTimeout     time.Duration // optional per-request HTTP client timeout
 }
 
 // Backend is the S3-backed implementation of backend.Backend.
@@ -55,6 +56,19 @@ type Backend struct {
 	cfg    Config
 	client *awsS3.Client
 	prefix string // normalised KeyPrefix (always ends with "/" if non-empty)
+}
+
+func normalizeS3Endpoint(endpoint string, disableSSL bool) string {
+	if endpoint == "" || !disableSSL {
+		return endpoint
+	}
+	if strings.HasPrefix(endpoint, "https://") {
+		return "http://" + strings.TrimPrefix(endpoint, "https://")
+	}
+	if !strings.Contains(endpoint, "://") {
+		return "http://" + endpoint
+	}
+	return endpoint
 }
 
 // New constructs a Backend. Credentials must be supplied explicitly; it does
@@ -72,21 +86,25 @@ func New(ctx context.Context, cfg Config) (*Backend, error) {
 
 	loadOpts := []func(*awsConfig.LoadOptions) error{
 		awsConfig.WithRegion(cfg.Region),
-	}
-	loadOpts = append(loadOpts, awsConfig.WithCredentialsProvider(
-		credentials.NewStaticCredentialsProvider(
-			cfg.AWSAccessKeyID, cfg.AWSSecretKey, cfg.AWSSessionToken,
+		awsConfig.WithCredentialsProvider(
+			credentials.NewStaticCredentialsProvider(
+				cfg.AWSAccessKeyID, cfg.AWSSecretKey, cfg.AWSSessionToken,
+			),
 		),
-	))
+	}
+	if cfg.HTTPTimeout > 0 {
+		loadOpts = append(loadOpts, awsConfig.WithHTTPClient(awshttp.NewBuildableClient().WithTimeout(cfg.HTTPTimeout)))
+	}
 
 	awsCfg, err := awsConfig.LoadDefaultConfig(ctx, loadOpts...)
 	if err != nil {
 		return nil, fmt.Errorf("s3 backend: load aws config: %w", err)
 	}
 
+	endpoint := normalizeS3Endpoint(cfg.Endpoint, cfg.DisableSSL)
 	client := awsS3.NewFromConfig(awsCfg, func(o *awsS3.Options) {
-		if cfg.Endpoint != "" {
-			o.BaseEndpoint = aws.String(cfg.Endpoint)
+		if endpoint != "" {
+			o.BaseEndpoint = aws.String(endpoint)
 		}
 		o.UsePathStyle = cfg.UsePathStyle
 	})
@@ -154,6 +172,10 @@ func (b *Backend) Get(ctx context.Context, key string) (*backend.Object, error) 
 		return nil, mapErr(err)
 	}
 	modified := derefTime(out.LastModified)
+	dateTime := modified
+	if parsed, parseErr := http.ParseTime(dateHeader); parseErr == nil {
+		dateTime = parsed
+	}
 	if dateHeader == "" {
 		dateHeader = formatHTTPTime(modified)
 	}
@@ -165,7 +187,7 @@ func (b *Backend) Get(ctx context.Context, key string) (*backend.Object, error) 
 			Key:              key,
 			Size:             deref(out.ContentLength),
 			ETag:             backend.ETag(strings.Trim(deref(out.ETag), `"`)),
-			Date:             modified,
+			Date:             dateTime,
 			LastModified:     modified,
 			HTTPDate:         dateHeader,
 			HTTPLastModified: lastModifiedHeader,
@@ -195,6 +217,10 @@ func (b *Backend) GetIfNoneMatch(ctx context.Context, key string, ifNoneMatch ba
 		return nil, mapErr(err)
 	}
 	modified := derefTime(out.LastModified)
+	dateTime := modified
+	if parsed, parseErr := http.ParseTime(dateHeader); parseErr == nil {
+		dateTime = parsed
+	}
 	if dateHeader == "" {
 		dateHeader = formatHTTPTime(modified)
 	}
@@ -206,7 +232,7 @@ func (b *Backend) GetIfNoneMatch(ctx context.Context, key string, ifNoneMatch ba
 			Key:              key,
 			Size:             deref(out.ContentLength),
 			ETag:             backend.ETag(strings.Trim(deref(out.ETag), `"`)),
-			Date:             modified,
+			Date:             dateTime,
 			LastModified:     modified,
 			HTTPDate:         dateHeader,
 			HTTPLastModified: lastModifiedHeader,
@@ -300,8 +326,9 @@ func (b *Backend) DeleteIfMatch(ctx context.Context, key string, ifMatch backend
 		return backend.ErrPreconditionFailed
 	}
 	_, err = b.client.DeleteObject(ctx, &awsS3.DeleteObjectInput{
-		Bucket: aws.String(b.cfg.Bucket),
-		Key:    aws.String(b.keyOf(key)),
+		Bucket:  aws.String(b.cfg.Bucket),
+		Key:     aws.String(b.keyOf(key)),
+		IfMatch: aws.String(quoteETag(string(ifMatch))),
 	})
 	return mapErr(err)
 }
@@ -361,7 +388,7 @@ func mapErr(err error) error {
 	if isHTTPStatus(err, http.StatusNotFound) {
 		return backend.ErrNotFound
 	}
-	if isHTTPStatus(err, http.StatusPreconditionFailed) {
+	if isHTTPStatus(err, http.StatusPreconditionFailed) || isHTTPStatus(err, http.StatusConflict) {
 		return backend.ErrPreconditionFailed
 	}
 	if isHTTPStatus(err, http.StatusNotModified) {

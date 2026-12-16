@@ -37,7 +37,15 @@ func (s *Server) Serve(ctx context.Context) error {
 	if s.Handler == nil {
 		return errors.New("cloudsqlite daemon: nil handler")
 	}
-	go func() { <-ctx.Done(); _ = s.Listener.Close() }()
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = s.Listener.Close()
+		case <-done:
+		}
+	}()
 	for {
 		conn, err := s.Listener.Accept()
 		if err != nil {

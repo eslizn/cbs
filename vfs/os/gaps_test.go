@@ -88,7 +88,10 @@ func TestOS_CancelledContext(t *testing.T) {
 	_, err = f.FileSize(cancelled)
 	require.ErrorIs(t, err, context.Canceled)
 	require.ErrorIs(t, f.Lock(cancelled, vfs.SharedLock), context.Canceled)
-	require.ErrorIs(t, f.Unlock(cancelled, vfs.NoLock), context.Canceled)
+	// Unlock must succeed even when ctx is already canceled so deferred
+	// cleanup reliably releases held locks.
+	require.NoError(t, f.Lock(context.Background(), vfs.SharedLock))
+	require.NoError(t, f.Unlock(cancelled, vfs.NoLock))
 }
 
 // TestOS_Exists covers the VFS Exists helper for present and absent paths.
@@ -131,9 +134,9 @@ func TestOS_ReaderPoolExhaustion(t *testing.T) {
 	require.NoError(t, err)
 
 	// Occupy the only reader slot.
-	held, err := f.(*File).borrowReader(ctx)
+	held, gen, err := f.(*File).borrowReader(ctx)
 	require.NoError(t, err)
-	defer f.(*File).returnReader(held)
+	defer f.(*File).returnReader(held, gen)
 
 	blocked, cancel := context.WithTimeout(ctx, 30*time.Millisecond)
 	defer cancel()
@@ -143,14 +146,20 @@ func TestOS_ReaderPoolExhaustion(t *testing.T) {
 	require.Less(t, time.Since(start), 2*time.Second)
 }
 
-// TestOS_UnlockFileKeyError drives the releaseLock early return when the
-// file path can no longer be resolved (simulated by an un-stat-able path).
+// TestOS_UnlockFileKeyError verifies unlocked Unlock is a no-op and drives the
+// releaseLock early return when an unregistered handle's path cannot be resolved.
 func TestOS_UnlockFileKeyError(t *testing.T) {
 	_, f, _ := newFile(t, 0)
 	defer f.Close()
 	fc := f.(*File)
+	origPath := fc.path
 	fc.path = filepath.Join(t.TempDir(), "missing.bin")
+	require.NoError(t, f.Unlock(context.Background(), vfs.NoLock))
+
+	fc.lockLevel = vfs.SharedLock
 	require.Error(t, f.Unlock(context.Background(), vfs.NoLock))
+	fc.lockLevel = vfs.NoLock
+	fc.path = origPath
 }
 
 // TestOS_LockFileKeyError drives the acquireLock early return for a path

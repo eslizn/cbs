@@ -193,7 +193,10 @@ func init() {
 				return format.Value{Kind: format.ValueFloat, Float: r}, nil
 			}
 			// TEXT/BLOB: coerce to double per SQLite; if unparseable → 0.0.
-			r, _ := strconv.ParseFloat(strings.TrimSpace(valueToText(a)), 64)
+			r, err := strconv.ParseFloat(strings.TrimSpace(valueToText(a)), 64)
+			if err != nil || math.IsNaN(r) || math.IsInf(r, 0) {
+				r = 0
+			}
 			if r < 0 {
 				r = -r
 			}
@@ -608,7 +611,7 @@ func init() {
 				n = v.Float
 			case format.ValueText:
 				parsed, err := strconv.ParseFloat(strings.TrimSpace(string(v.Bytes)), 64)
-				if err != nil {
+				if err != nil || math.IsNaN(parsed) || math.IsInf(parsed, 0) {
 					return format.Value{Kind: format.ValueNull}, nil
 				}
 				n = parsed
@@ -845,7 +848,10 @@ func printfHelper(args []format.Value) (format.Value, error) {
 		return format.Value{Kind: format.ValueNull}, nil
 	}
 	fmtStr := valueToText(args[0])
-	formatted, isNull := sqlitePrintf(fmtStr, args[1:])
+	formatted, isNull, err := sqlitePrintfErr(fmtStr, args[1:])
+	if err != nil {
+		return format.Value{}, err
+	}
 	if isNull {
 		return format.Value{Kind: format.ValueNull}, nil
 	}
@@ -863,7 +869,10 @@ func scalarFloat(value format.Value) (float64, bool) {
 		return value.Float, true
 	case format.ValueText:
 		parsed, err := strconv.ParseFloat(strings.TrimSpace(string(value.Bytes)), 64)
-		return parsed, err == nil
+		if err != nil || math.IsNaN(parsed) || math.IsInf(parsed, 0) {
+			return 0, false
+		}
+		return parsed, true
 	}
 	return 0, false
 }
@@ -895,13 +904,13 @@ func roundHelper(args []format.Value) (format.Value, error) {
 		f = a.Float
 	default:
 		parsed, err := strconv.ParseFloat(strings.TrimSpace(valueToText(a)), 64)
-		if err != nil {
+		if err != nil || math.IsNaN(parsed) || math.IsInf(parsed, 0) {
 			return format.Value{Kind: format.ValueFloat, Float: 0}, nil
 		}
 		f = parsed
 	}
-	if f > 4503599627370496.0 || f < -4503599627370496.0 {
-		// No fractional part: nothing to round.
+	if math.IsNaN(f) || math.IsInf(f, 0) || f > 4503599627370496.0 || f < -4503599627370496.0 {
+		// No fractional part (or special float): nothing to round.
 		return format.Value{Kind: format.ValueFloat, Float: f}, nil
 	}
 	if n == 0 {
@@ -996,98 +1005,85 @@ func substrHelper(args []format.Value) (format.Value, error) {
 	return format.Value{Kind: format.ValueText, Bytes: []byte(string(sub))}, nil
 }
 
-// substrRunes / substrBytes share the index-arithmetic core; kept as two
-// small functions rather than one generic to avoid a []rune conversion
-// path for BLOBs.
-func substrRunes(s []rune, start, length int64, haveLen bool) []rune {
-	total := int64(len(s))
-	// Normalise start.
+// substrBounds computes overflow-safe 0-based [lo, hi) bounds for SUBSTR.
+func substrBounds(total, start, length int64, haveLen bool) (int, int) {
+	if total <= 0 {
+		return 0, 0
+	}
 	if start == 0 {
-		if haveLen && length > 0 {
+		if haveLen {
+			if length <= 0 {
+				return 0, 0
+			}
 			length--
 		}
 		start = 1
 	}
 	if start < 0 {
-		start = total + start + 1 // -1 → total; -total → 1
-		if start < 1 {
-			// Following SQLite: too-negative start clamps to 1 with the
-			// length reduced accordingly (length may go non-positive → "").
-			if haveLen {
-				length -= (1 - start)
-				if length <= 0 {
-					return nil
-				}
+		if start < -total {
+			if !haveLen {
+				return 0, int(total)
 			}
-			start = 1
+			if length <= 0 {
+				return 0, 0
+			}
+			// Since total >= 1 and start >= math.MinInt64, total+start >= math.MinInt64+1
+			// so -(total+start) cannot overflow int64.
+			skip := -(total + start)
+			if length <= skip {
+				return 0, 0
+			}
+			rem := length - skip
+			if rem > total {
+				rem = total
+			}
+			return 0, int(rem)
 		}
+		start = total + start + 1
 	}
-	// If length is negative, we take |length| chars ending at start-1.
-	var i, j int64
+	pos := start - 1
 	if !haveLen {
-		i = start - 1
-		j = total
-	} else if length >= 0 {
-		i = start - 1
-		j = i + length
-	} else {
-		j = start - 1
-		i = j + length // length is negative
+		if pos >= total {
+			return 0, 0
+		}
+		return int(pos), int(total)
 	}
-	if i < 0 {
-		i = 0
+	if length >= 0 {
+		if pos >= total {
+			return 0, 0
+		}
+		if length >= total-pos {
+			return int(pos), int(total)
+		}
+		return int(pos), int(pos + length)
 	}
-	if j > total {
-		j = total
+	// length < 0 and pos >= 0, so pos+length cannot overflow int64.
+	lo := pos + length
+	hi := pos
+	if lo < 0 {
+		lo = 0
 	}
-	if i > j {
-		i = j
+	if hi > total {
+		hi = total
+	}
+	if lo >= hi {
+		return 0, 0
+	}
+	return int(lo), int(hi)
+}
+
+// substrRunes / substrBytes share substrBounds; kept as two small functions
+// rather than one generic to avoid a []rune conversion path for BLOBs.
+func substrRunes(s []rune, start, length int64, haveLen bool) []rune {
+	i, j := substrBounds(int64(len(s)), start, length, haveLen)
+	if i >= j {
+		return nil
 	}
 	return s[i:j]
 }
 
 func substrBytes(s []byte, start, length int64, haveLen bool, kind format.ValueKind) format.Value {
-	// Reuse the rune impl by treating each byte as a rune-slot; correct
-	// for BLOB per SQLite (byte-indexed).
-	total := int64(len(s))
-	if start == 0 {
-		if haveLen && length > 0 {
-			length--
-		}
-		start = 1
-	}
-	if start < 0 {
-		start = total + start + 1
-		if start < 1 {
-			if haveLen {
-				length -= (1 - start)
-				if length <= 0 {
-					return format.Value{Kind: kind, Bytes: []byte{}}
-				}
-			}
-			start = 1
-		}
-	}
-	var i, j int64
-	if !haveLen {
-		i = start - 1
-		j = total
-	} else if length >= 0 {
-		i = start - 1
-		j = i + length
-	} else {
-		j = start - 1
-		i = j + length
-	}
-	if i < 0 {
-		i = 0
-	}
-	if j > total {
-		j = total
-	}
-	if i > j {
-		i = j
-	}
+	i, j := substrBounds(int64(len(s)), start, length, haveLen)
 	out := make([]byte, j-i)
 	copy(out, s[i:j])
 	return format.Value{Kind: kind, Bytes: out}

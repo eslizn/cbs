@@ -97,7 +97,7 @@ func NewManager(file *CacheFile, maxBytes int64) (*Manager, error) {
 		if len(meta.BlockID) > 0 {
 			m.byID[string(meta.BlockID)] = entry
 		}
-		m.lru.PushBack(entry)
+		entry.elem = m.lru.PushBack(entry)
 	}
 	return m, nil
 }
@@ -131,40 +131,63 @@ func (m *Manager) put(ctx context.Context, meta BlockMeta, data, key []byte) (*L
 		}
 	}
 	if old := m.byPos[meta.Position]; old != nil && len(old.meta.BlockID) > 0 {
-		delete(m.byID, string(old.meta.BlockID))
+		if m.byID[string(old.meta.BlockID)] == old {
+			delete(m.byID, string(old.meta.BlockID))
+		}
 	}
 	entry := m.byPos[meta.Position]
 	if entry == nil {
-		entry = &runtimeEntry{meta: meta}
+		entry = &runtimeEntry{meta: BlockMeta{Position: meta.Position}}
 		entry.elem = m.lru.PushFront(entry)
 		m.byPos[meta.Position] = entry
 	} else {
-		entry.meta = meta
+		entry.meta = BlockMeta{Position: meta.Position}
+		entry.data = nil
 		m.touchLocked(entry)
 	}
 	m.generation++
 	entry.generation = m.generation
-	entry.data = pad(data, int(m.file.blockSize))
-	entry.key = append(entry.key[:0], key...)
+	// Pin the reserved slot while writing to disk so it cannot be evicted,
+	// without publishing entry.data or m.byID until the disk write succeeds.
 	entry.refs++
-	if len(meta.BlockID) > 0 {
-		m.byID[string(meta.BlockID)] = entry
-	}
-	lease := &Lease{manager: m, entry: entry, Data: entry.data}
 	m.mu.Unlock()
+
+	rollbackReservation := func() {
+		m.mu.Lock()
+		if entry.refs > 0 {
+			entry.refs--
+		}
+		entry.meta = BlockMeta{Position: meta.Position}
+		entry.data = nil
+		entry.key = nil
+		m.mu.Unlock()
+	}
+
 	if len(key) > 0 {
 		// A secure entry cannot leave a plaintext metadata row pointing at an
 		// encrypted slot after restart. Official secure entries are therefore
 		// process-local and remove any prior persistent slot metadata.
 		if err := m.file.DeletePosition(ctx, meta.Position); err != nil {
-			lease.Release()
+			rollbackReservation()
 			return nil, err
 		}
 	}
 	if err := m.file.PutBlockWithKey(ctx, meta, data, key, len(key) == 0); err != nil {
-		lease.Release()
+		rollbackReservation()
 		return nil, err
 	}
+
+	padded := pad(data, int(m.file.blockSize))
+	m.mu.Lock()
+	entry.meta = meta
+	entry.data = padded
+	entry.key = append(entry.key[:0], key...)
+	if len(meta.BlockID) > 0 {
+		m.byID[string(meta.BlockID)] = entry
+	}
+	m.touchLocked(entry)
+	lease := &Lease{manager: m, entry: entry, Data: entry.data}
+	m.mu.Unlock()
 	return lease, nil
 }
 
@@ -288,7 +311,7 @@ func (m *Manager) evictOneLocked() (*runtimeEntry, error) {
 		if e.refs != 0 {
 			continue
 		}
-		if len(e.meta.BlockID) > 0 {
+		if len(e.meta.BlockID) > 0 && m.byID[string(e.meta.BlockID)] == e {
 			delete(m.byID, string(e.meta.BlockID))
 		}
 		e.meta.BlockID = nil

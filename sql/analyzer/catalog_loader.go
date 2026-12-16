@@ -69,9 +69,15 @@ func ParseCreateTable(sql string) (string, []Column, error) {
 			break
 		}
 		// Detect a table-level constraint vs a column definition.
-		if isTableConstraintStart(peekUpper(l)) {
-			if err := skipBalanced(l, lexer.TokRParen); err != nil {
+		// Quoted identifiers (TokIdent) like "check" or "primary" are column
+		// names, not table-level constraints.
+		if l.Peek().Kind == lexer.TokKeyword && isTableConstraintStart(l.Peek().UpperValue()) {
+			if err := skipColumnConstraints(l); err != nil {
 				return name, cols, err
+			}
+			if l.Peek().Kind == lexer.TokComma {
+				l.Next()
+				continue
 			}
 			break
 		}
@@ -134,7 +140,7 @@ func parseColumnDef(l *lexer.Lexer) (Column, error) {
 			break
 		}
 		upper := next.UpperValue()
-		if isColumnConstraintStart(upper) {
+		if next.Kind == lexer.TokKeyword && isColumnConstraintStart(upper) {
 			break
 		}
 		typeWords = append(typeWords, upper)
@@ -145,14 +151,14 @@ func parseColumnDef(l *lexer.Lexer) (Column, error) {
 	col.Affinity = AffinityForDeclType(strings.Join(typeWords, " "))
 	col.DeclType = strings.Join(typeWords, " ")
 
-	// Extract COLLATE before skipping other column-level constraints.
-	col.Collation = parseCollate(l)
-
-	// Skip remaining column-level constraints (NOT NULL, DEFAULT ...,
-	// PRIMARY KEY, REFERENCES table(col), CHECK (...)).
-	if err := skipColumnConstraints(l); err != nil {
+	// Scan column-level constraints up to the next "," or ")" at depth 0,
+	// extracting any top-level COLLATE clause regardless of constraint order
+	// (e.g., "TEXT NOT NULL COLLATE NOCASE").
+	collation, err := scanColumnConstraints(l)
+	if err != nil {
 		return col, err
 	}
+	col.Collation = collation
 	return col, nil
 }
 
@@ -167,45 +173,47 @@ func isColumnConstraintStart(upper string) bool {
 
 // skipColumnConstraints consumes tokens until the next "," / ")" at depth 0.
 func skipColumnConstraints(l *lexer.Lexer) error {
+	_, err := scanColumnConstraints(l)
+	return err
+}
+
+// scanColumnConstraints consumes tokens until the next "," / ")" at depth 0
+// and returns the last top-level COLLATE name encountered (or "").
+func scanColumnConstraints(l *lexer.Lexer) (string, error) {
 	depth := 0
+	collation := ""
 	for {
 		tk := l.Peek()
 		switch tk.Kind {
 		case lexer.TokEOF:
-			return nil
+			return collation, nil
 		case lexer.TokLParen:
 			depth++
 			l.Next()
 		case lexer.TokRParen:
 			if depth == 0 {
-				return nil
+				return collation, nil
 			}
 			depth--
 			l.Next()
 		case lexer.TokComma:
 			if depth == 0 {
-				return nil
+				return collation, nil
 			}
 			l.Next()
 		default:
+			if depth == 0 && tk.Kind == lexer.TokKeyword && tk.UpperValue() == "COLLATE" {
+				l.Next()
+				nameTk := l.Peek()
+				if nameTk.Kind == lexer.TokIdent || nameTk.Kind == lexer.TokKeyword {
+					l.Next()
+					collation = nameTk.UpperValue()
+				}
+				continue
+			}
 			l.Next()
 		}
 	}
-}
-
-// parseCollate looks for "COLLATE <name>" at the current position and
-// returns the collation name. Returns "" if no COLLATE clause is present.
-func parseCollate(l *lexer.Lexer) string {
-	if l.Peek().UpperValue() != "COLLATE" {
-		return ""
-	}
-	l.Next() // consume COLLATE
-	tk := l.Next()
-	if tk.Kind != lexer.TokIdent && tk.Kind != lexer.TokKeyword {
-		// malformed; leave it for skipColumnConstraints
-		return ""
-	}
-	return tk.UpperValue()
 }
 
 // skipBalanced consumes a parenthesised group up to the matching paren at
@@ -224,34 +232,6 @@ func skipBalancedAt(l *lexer.Lexer) error {
 		}
 	}
 	return nil
-}
-
-// skipBalanced consumes tokens until the next stopAt at depth 0.
-func skipBalanced(l *lexer.Lexer, stopAt lexer.Kind) error {
-	depth := 0
-	for {
-		tk := l.Peek()
-		switch tk.Kind {
-		case lexer.TokEOF:
-			return nil
-		case lexer.TokLParen:
-			depth++
-			l.Next()
-		case lexer.TokRParen:
-			if depth == 0 {
-				return nil
-			}
-			depth--
-			l.Next()
-		case stopAt:
-			if depth == 0 {
-				return nil
-			}
-			l.Next()
-		default:
-			l.Next()
-		}
-	}
 }
 
 // helpers

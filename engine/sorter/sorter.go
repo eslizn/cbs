@@ -10,9 +10,13 @@
 package sorter
 
 import (
+	"bufio"
 	"container/heap"
 	"context"
+	"encoding/binary"
 	"fmt"
+	"io"
+	"os"
 	"sort"
 
 	"github.com/eslizn/cbs/engine/btree"
@@ -97,18 +101,27 @@ func CompareKeysOrdered(a, b []format.Value, orders []KeyOrder) int {
 	return 0
 }
 
-// run represents one sorted batch — either in-memory or a temp B-Tree cursor.
+// run represents one sorted batch — in-memory, temp B-Tree cursor, or sequential disk run.
 type run struct {
-	// Exactly one of these is non-nil:
-	cursor *btree.TableCursor // temp B-Tree cursor (spilled run)
+	// Temp B-Tree spilled run (when Sorter was constructed with New(tx, ...)):
+	cursor   *btree.TableCursor
+	rootPgno pager.PageNo
 
-	// In-memory fallback:
+	// Sequential disk-backed spilled run (when Sorter was constructed with NewDisk):
+	diskReader *bufio.Reader
+	diskCur    Entry
+	diskValid  bool
+
+	// In-memory run:
 	entries []Entry
 	pos     int
 }
 
 // done reports whether the run has been fully consumed.
 func (r *run) done() bool {
+	if r.diskReader != nil {
+		return !r.diskValid
+	}
 	if r.cursor != nil {
 		return !r.cursor.Valid()
 	}
@@ -116,15 +129,42 @@ func (r *run) done() bool {
 }
 
 // peek returns the current entry without advancing.
-func (r *run) peek() Entry {
-	if r.cursor != nil {
-		return r.currentFromCursor()
+func (r *run) peek() (Entry, error) {
+	if r.diskReader != nil {
+		return r.diskCur, nil
 	}
-	return r.entries[r.pos]
+	if r.cursor != nil {
+		return decodeSpilledEntry(r.cursor.Payload())
+	}
+	return r.entries[r.pos], nil
 }
 
 // advance moves past the current entry.
 func (r *run) advance(ctx context.Context) error {
+	if r.diskReader != nil {
+		var lenBuf [4]byte
+		_, err := io.ReadFull(r.diskReader, lenBuf[:])
+		if err == io.EOF {
+			r.diskValid = false
+			r.diskCur = Entry{}
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("sorter: read spilled run header: %w", err)
+		}
+		n := binary.BigEndian.Uint32(lenBuf[:])
+		buf := make([]byte, n)
+		if _, err := io.ReadFull(r.diskReader, buf); err != nil {
+			return fmt.Errorf("sorter: read spilled run record: %w", err)
+		}
+		e, err := decodeSpilledEntry(buf)
+		if err != nil {
+			return err
+		}
+		r.diskCur = e
+		r.diskValid = true
+		return nil
+	}
 	if r.cursor != nil {
 		return r.cursor.Next(ctx)
 	}
@@ -132,25 +172,33 @@ func (r *run) advance(ctx context.Context) error {
 	return nil
 }
 
-// currentFromCursor decodes the entry at the cursor position.
-func (r *run) currentFromCursor() Entry {
-	rec, _, err := format.DecodeRecord(r.cursor.Payload())
-	if err != nil || len(rec.Values) < 2 {
-		return Entry{}
+// decodeSpilledEntry decodes a serialized spilled entry record.
+func decodeSpilledEntry(raw []byte) (Entry, error) {
+	rec, _, err := format.DecodeRecord(raw)
+	if err != nil {
+		return Entry{}, fmt.Errorf("sorter: decode spilled record: %w", err)
+	}
+	if len(rec.Values) < 2 || rec.Values[0].Kind != format.ValueInt {
+		return Entry{}, fmt.Errorf("sorter: corrupt spilled record")
 	}
 	keyCount := int(rec.Values[0].Int)
+	if keyCount < 0 || 1+keyCount >= len(rec.Values) {
+		return Entry{}, fmt.Errorf("sorter: spilled key count %d out of range", keyCount)
+	}
 	key := rec.Values[1 : 1+keyCount]
 	payload := rec.Values[1+keyCount]
-	return Entry{Key: key, Payload: payload.Bytes}
+	return Entry{Key: key, Payload: payload.Bytes}, nil
 }
 
 // Sorter accumulates rows and yields them in sorted order.
 type Sorter struct {
-	tx       *pager.Tx
-	pageSize uint32
-	reserved uint32
-	memLimit int
-	orders   []KeyOrder
+	tx         *pager.Tx
+	pageSize   uint32
+	reserved   uint32
+	memLimit   int
+	orders     []KeyOrder
+	tempFile   *os.File
+	tempOffset int64
 
 	entries []Entry
 	memUsed int
@@ -179,6 +227,16 @@ func New(tx *pager.Tx, pageSize, reserved uint32, memLimit int) *Sorter {
 		reserved: reserved,
 		memLimit: memLimit,
 	}
+}
+
+// NewDisk creates a Sorter that spills sorted runs directly to a temporary OS
+// file on disk when the in-memory buffer exceeds memLimit bytes, bounding RAM
+// usage during large ORDER BY operations.
+func NewDisk(memLimit int) *Sorter {
+	if memLimit <= 0 {
+		memLimit = DefaultMemLimit
+	}
+	return &Sorter{memLimit: memLimit}
 }
 
 // Insert adds one entry. If the in-memory buffer exceeds the limit, it is
@@ -231,7 +289,11 @@ func (s *Sorter) Sort(ctx context.Context) error {
 		if r.done() {
 			continue
 		}
-		heap.Push(&s.mh, heapItem{entry: r.peek(), runIdx: i})
+		e, err := r.peek()
+		if err != nil {
+			return err
+		}
+		heap.Push(&s.mh, heapItem{entry: e, runIdx: i})
 	}
 	heap.Init(&s.mh)
 	s.merging = true
@@ -252,7 +314,10 @@ func (s *Sorter) Next(ctx context.Context) (*Entry, error) {
 		if r.done() {
 			return nil, nil
 		}
-		e := r.peek()
+		e, err := r.peek()
+		if err != nil {
+			return nil, err
+		}
 		if err := r.advance(ctx); err != nil {
 			return nil, err
 		}
@@ -271,21 +336,109 @@ func (s *Sorter) Next(ctx context.Context) (*Entry, error) {
 		return nil, err
 	}
 	if !r.done() {
-		heap.Push(&s.mh, heapItem{entry: r.peek(), runIdx: item.runIdx})
+		nextEntry, err := r.peek()
+		if err != nil {
+			return nil, err
+		}
+		heap.Push(&s.mh, heapItem{entry: nextEntry, runIdx: item.runIdx})
 	}
 	return &e, nil
 }
 
 // Close releases temp B-Tree pages and resets state.
 func (s *Sorter) Close(ctx context.Context) error {
+	var firstErr error
 	for _, r := range s.runs {
 		if r.cursor != nil {
 			_ = r.cursor.Close()
 		}
+		if r.rootPgno != 0 && s.tx != nil {
+			if err := s.freeTempTree(ctx, r.rootPgno); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	if s.tempFile != nil {
+		name := s.tempFile.Name()
+		_ = s.tempFile.Close()
+		_ = os.Remove(name)
+		s.tempFile = nil
+		s.tempOffset = 0
 	}
 	s.runs = nil
 	s.entries = nil
 	s.merging = false
+	return firstErr
+}
+
+// freeTempTree returns all B-Tree and overflow pages of a spilled table B-Tree
+// back to the transaction's freelist.
+func (s *Sorter) freeTempTree(ctx context.Context, root pager.PageNo) error {
+	var pages []pager.PageNo
+	visited := make(map[pager.PageNo]struct{})
+	stack := []pager.PageNo{root}
+	for len(stack) > 0 {
+		pgno := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if pgno <= 1 {
+			continue
+		}
+		if _, seen := visited[pgno]; seen {
+			continue
+		}
+		visited[pgno] = struct{}{}
+		raw, err := s.tx.Page(ctx, pgno)
+		if err != nil {
+			return err
+		}
+		bt, err := format.DecodeBTreePage(raw, uint32(pgno), 0)
+		if err != nil {
+			return err
+		}
+		pages = append(pages, pgno)
+		if bt.Type == format.InteriorTable {
+			if bt.RightMost != 0 {
+				stack = append(stack, pager.PageNo(bt.RightMost))
+			}
+			for i := 0; i < int(bt.CellCount); i++ {
+				cb, _ := bt.CellSlice(i)
+				c, _, err := format.DecodeTableInteriorCell(cb)
+				if err != nil {
+					return err
+				}
+				if c.LeftChild != 0 {
+					stack = append(stack, pager.PageNo(c.LeftChild))
+				}
+			}
+		} else if bt.Type == format.LeafTable {
+			for i := 0; i < int(bt.CellCount); i++ {
+				cb, _ := bt.CellSlice(i)
+				c, _, err := format.DecodeTableLeafCell(cb, s.pageSize, s.reserved)
+				if err != nil {
+					return err
+				}
+				ov := c.OverflowFirstPage
+				for ov != 0 {
+					ovPg := pager.PageNo(ov)
+					if _, seen := visited[ovPg]; seen {
+						break
+					}
+					visited[ovPg] = struct{}{}
+					ovRaw, err := s.tx.Page(ctx, ovPg)
+					if err != nil {
+						return err
+					}
+					pages = append(pages, ovPg)
+					ov = uint32(ovRaw[0])<<24 | uint32(ovRaw[1])<<16 | uint32(ovRaw[2])<<8 | uint32(ovRaw[3])
+				}
+			}
+		}
+	}
+	for _, pgno := range pages {
+		if err := s.tx.Free(ctx, pgno); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -315,13 +468,17 @@ func sortEntries(entries []Entry) {
 	})
 }
 
-// spill sorts the in-memory buffer, writes it to a temp B-Tree, and clears
-// the buffer.
+// spill sorts the in-memory buffer, writes it to a temp B-Tree (when backed by
+// a transaction) or directly to a sequential OS temp file on disk, and clears
+// the in-memory buffer.
 func (s *Sorter) spill(ctx context.Context) error {
 	if len(s.entries) == 0 {
 		return nil
 	}
 	s.sortEntries()
+	if s.tx == nil {
+		return s.spillDisk(ctx)
+	}
 
 	// Create a temp B-Tree: allocate a root page.
 	rootPgno, raw, err := s.tx.Allocate(ctx)
@@ -336,6 +493,12 @@ func (s *Sorter) spill(ctx context.Context) error {
 	if err := s.tx.PtrmapSet(ctx, rootPgno, pager.PtrmapRootPage, 0); err != nil {
 		return fmt.Errorf("sorter: ptrmap temp root: %w", err)
 	}
+	spillOK := false
+	defer func() {
+		if !spillOK {
+			_ = s.freeTempTree(ctx, rootPgno)
+		}
+	}()
 	in := &btree.SplittingInserter{
 		Tx:       s.tx,
 		RootPage: rootPgno,
@@ -352,8 +515,46 @@ func (s *Sorter) spill(ctx context.Context) error {
 	if err := cur.First(ctx); err != nil {
 		return fmt.Errorf("sorter: temp cursor: %w", err)
 	}
-	s.runs = append(s.runs, &run{cursor: cur})
+	spillOK = true
+	s.runs = append(s.runs, &run{cursor: cur, rootPgno: rootPgno})
 
+	s.entries = s.entries[:0]
+	s.memUsed = 0
+	return nil
+}
+
+func (s *Sorter) spillDisk(ctx context.Context) error {
+	if s.tempFile == nil {
+		f, err := os.CreateTemp("", "cbs-sort-*.tmp")
+		if err != nil {
+			return fmt.Errorf("sorter: create temp spill file: %w", err)
+		}
+		s.tempFile = f
+	}
+	start := s.tempOffset
+	if _, err := s.tempFile.Seek(start, io.SeekStart); err != nil {
+		return fmt.Errorf("sorter: seek temp spill file: %w", err)
+	}
+	bw := bufio.NewWriterSize(s.tempFile, 32*1024)
+	var lenBuf [4]byte
+	var written int64
+	for _, e := range s.entries {
+		payload := encodeEntry(e)
+		binary.BigEndian.PutUint32(lenBuf[:], uint32(len(payload)))
+		_, _ = bw.Write(lenBuf[:])
+		_, _ = bw.Write(payload)
+		written += 4 + int64(len(payload))
+	}
+	if err := bw.Flush(); err != nil {
+		return fmt.Errorf("sorter: flush spill file: %w", err)
+	}
+	s.tempOffset = start + written
+	sr := io.NewSectionReader(s.tempFile, start, written)
+	r := &run{diskReader: bufio.NewReaderSize(sr, 16*1024)}
+	if err := r.advance(ctx); err != nil {
+		return err
+	}
+	s.runs = append(s.runs, r)
 	s.entries = s.entries[:0]
 	s.memUsed = 0
 	return nil

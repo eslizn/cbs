@@ -7,7 +7,12 @@ import (
 	"strings"
 
 	"github.com/eslizn/cbs/engine/format"
+	"github.com/eslizn/cbs/errs"
 )
+
+// maxSQLStringOrBlobLen caps single-allocation sizes in zeroblob, randomblob,
+// and printf so hostile SQL inputs return SQLITE_TOOBIG instead of OOM-panicking.
+const maxSQLStringOrBlobLen = 100_000_000
 
 // isIdentChar reports whether c is an identifier character in SQLite's
 // sense (used for sqlite_compileoption_used prefix matching).
@@ -100,7 +105,7 @@ func init() {
 		Fn: func(args []format.Value) (format.Value, error) {
 			// SQLite deliberately excludes INT64_MIN because its absolute
 			// value cannot be represented as a signed 64-bit integer.
-			value := sqliteRandomInt64(rand.Int64)
+			value := sqliteRandomInt64(func() int64 { return int64(rand.Uint64()) })
 			return format.Value{Kind: format.ValueInt, Int: value}, nil
 		},
 	})
@@ -154,8 +159,11 @@ func init() {
 		Name: "ZEROBLOB", MinArgs: 1, MaxArgs: 1,
 		Fn: func(args []format.Value) (format.Value, error) {
 			n, ok := coerceInt(args[0])
-			if !ok || n < 1 {
+			if !ok || n < 0 {
 				n = 0
+			}
+			if n > maxSQLStringOrBlobLen {
+				return format.Value{}, errs.New(errs.TooBig, "string or blob too big")
 			}
 			return format.Value{Kind: format.ValueBlob, Bytes: make([]byte, n)}, nil
 		},
@@ -167,29 +175,12 @@ func init() {
 			if !ok || n < 1 {
 				n = 1
 			}
+			if n > maxSQLStringOrBlobLen {
+				return format.Value{}, errs.New(errs.TooBig, "string or blob too big")
+			}
 			b := make([]byte, n)
-			if n > 0 {
-				if _, err := cryptorand.Read(b); err != nil {
-					return format.Value{Kind: format.ValueNull}, err
-				}
-			}
+			_, _ = cryptorand.Read(b)
 			return format.Value{Kind: format.ValueBlob, Bytes: b}, nil
-		},
-	})
-	registerScalar(&ScalarSpec{
-		Name: "ZEROBLOB", MinArgs: 1, MaxArgs: 1,
-		Fn: func(args []format.Value) (format.Value, error) {
-			n, ok := coerceInt(args[0])
-			if !ok || n < 0 {
-				n = 0
-			}
-			return format.Value{Kind: format.ValueBlob, Bytes: make([]byte, n)}, nil
-		},
-	})
-	registerScalar(&ScalarSpec{
-		Name: "SQLITE_VERSION", MinArgs: 0, MaxArgs: 0,
-		Fn: func(args []format.Value) (format.Value, error) {
-			return format.Value{Kind: format.ValueText, Bytes: []byte("3.53.4")}, nil
 		},
 	})
 }

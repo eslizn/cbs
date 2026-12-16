@@ -139,19 +139,28 @@ func (b *Backend) Get(ctx context.Context, key string) (*backend.Object, error) 
 	if err := validateKey(key); err != nil {
 		return nil, err
 	}
-	data, etag, err := b.readWithETag(key)
+	f, err := os.Open(b.pathFor(key))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, backend.ErrNotFound
+		}
+		return nil, err
+	}
+	defer f.Close()
+	st, err := f.Stat()
 	if err != nil {
 		return nil, err
 	}
-	st, err := os.Stat(b.pathFor(key))
+	data, err := io.ReadAll(f)
 	if err != nil {
 		return nil, err
 	}
+	etag := computeETag(data)
 	modifiedHeader := st.ModTime().UTC().Format(http.TimeFormat)
 	return &backend.Object{
 		ObjectInfo: backend.ObjectInfo{
 			Key:              key,
-			Size:             st.Size(),
+			Size:             int64(len(data)),
 			ETag:             etag,
 			Date:             st.ModTime(),
 			LastModified:     st.ModTime(),

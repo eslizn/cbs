@@ -128,9 +128,19 @@ func TestJSONBIntToValueEdges(t *testing.T) {
 		op      byte
 		want    format.Value
 	}{
-		{[]byte("-9223372036854775809"), jsonbInt, format.Value{Kind: format.ValueInt, Int: math.MinInt64}},
+		{[]byte("-9223372036854775808"), jsonbInt, format.Value{Kind: format.ValueInt, Int: math.MinInt64}},
+		{[]byte("-9223372036854775809"), jsonbInt, format.Value{Kind: format.ValueFloat, Float: -9.223372036854776e18}},
 		{[]byte("9223372036854775808"), jsonbInt, format.Value{Kind: format.ValueFloat, Float: 9.223372036854776e18}},
+		{[]byte("-0x8000000000000000"), jsonbInt5, format.Value{Kind: format.ValueInt, Int: math.MinInt64}},
+		{[]byte("0x8000000000000000"), jsonbInt5, format.Value{Kind: format.ValueFloat, Float: float64(uint64(1 << 63))}},
+		{[]byte("-0x8000000000000001"), jsonbInt5, format.Value{Kind: format.ValueFloat, Float: -float64(uint64(1<<63) + 1)}},
+		{[]byte("0x10000000000000000"), jsonbInt5, format.Value{Kind: format.ValueFloat, Float: 18446744073709551616.0}},
+		{[]byte("-0x10000000000000000"), jsonbInt5, format.Value{Kind: format.ValueFloat, Float: -18446744073709551616.0}},
 		{[]byte(""), jsonbInt, format.Value{Kind: format.ValueNull}},
+		{[]byte("-"), jsonbInt, format.Value{Kind: format.ValueNull}},
+		{[]byte("12x"), jsonbInt, format.Value{Kind: format.ValueNull}},
+		{[]byte("1" + strings.Repeat("0", 400)), jsonbInt, format.Value{Kind: format.ValueNull}},
+		{[]byte("0x" + strings.Repeat("f", 300)), jsonbInt5, format.Value{Kind: format.ValueNull}},
 	}
 	for _, tc := range cases {
 		got, err := jsonbIntToValue(tc.payload, tc.op)
@@ -146,18 +156,14 @@ func TestJSONBIntToValueEdges(t *testing.T) {
 		}
 		if got.Kind != tc.want.Kind {
 			t.Errorf("jsonbIntToValue(%q) kind = %d, want %d", tc.payload, got.Kind, tc.want.Kind)
+			continue
 		}
-	}
-	if _, err := jsonbIntToValue([]byte("0x10000000000000000"), jsonbInt5); err == nil {
-		t.Error("17-digit hex overflow not rejected")
-	}
-	// 16 hex digits with the high bit set -> float via bit pattern.
-	got, err := jsonbIntToValue([]byte("0x8000000000000000"), jsonbInt5)
-	if err != nil {
-		t.Fatalf("jsonbIntToValue(0x8000...): %v", err)
-	}
-	if got.Kind != format.ValueFloat || got.Float != math.Float64frombits(0x8000000000000000) {
-		t.Errorf("high-bit hex = %+v", got)
+		if got.Kind == format.ValueInt && got.Int != tc.want.Int {
+			t.Errorf("jsonbIntToValue(%q) int = %d, want %d", tc.payload, got.Int, tc.want.Int)
+		}
+		if got.Kind == format.ValueFloat && got.Float != tc.want.Float {
+			t.Errorf("jsonbIntToValue(%q) float = %v, want %v", tc.payload, got.Float, tc.want.Float)
+		}
 	}
 }
 

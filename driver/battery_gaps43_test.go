@@ -229,10 +229,12 @@ func TestBattery43_VtabInsertPlainPath(t *testing.T) {
 		"CREATE VIRTUAL TABLE pt USING plain43(a, b)",
 		"INSERT INTO pt(a, b) VALUES (1, 'x'), (2, 'y')",
 		"INSERT OR IGNORE INTO pt(a, b) VALUES (-999, 'skip')",
-		"INSERT INTO pt(a, rowid) VALUES (3)",
-		"INSERT INTO pt(a, b) SELECT 1",
+		"INSERT INTO pt(a, rowid) VALUES (3, NULL)",
+		"INSERT INTO pt(a) SELECT 1",
 	)
 	batteryVal(t, db, "SELECT count(*) FROM pt", int64(4))
+	batteryErr(t, db, "INSERT INTO pt(a, rowid) VALUES (3)", "1 values for 2 columns")
+	batteryErr(t, db, "INSERT INTO pt(a, b) SELECT 1", "1 values for 2 columns")
 	batteryErr(t, db, "INSERT INTO pt(a, b) VALUES (-1, 'boom')", "plain insert conflict")
 	batteryErr(t, db, "INSERT INTO pt(z) VALUES (1)", "column not found")
 	batteryErr(t, db, "INSERT INTO pt(a, b) VALUES (1, 2, 3)", "values for 2 columns")
@@ -303,10 +305,14 @@ func TestBattery43_InsertSelectEdges(t *testing.T) {
 	)
 	batteryErr(t, db, "INSERT INTO g(b) SELECT 1", "cannot INSERT into generated column b")
 	batteryErr(t, db, "INSERT INTO t(a) SELECT x FROM nope", "table not found")
+	batteryErr(t, db, "INSERT INTO t(a) SELECT 1, 2", "2 values for 1 columns")
+	batteryErr(t, db, "INSERT INTO t(a, b) SELECT 7", "1 values for 2 columns")
+	batteryErr(t, db, "INSERT INTO t(a, b) SELECT 7 WHERE 0", "1 values for 2 columns")
+	batteryErr(t, db, "INSERT OR IGNORE INTO t(a, b) VALUES (8)", "1 values for 2 columns")
 	batteryOK(t, db,
-		"INSERT INTO t(a) SELECT 1, 2",
-		"INSERT INTO t(a, b) SELECT 7",
-		"INSERT OR IGNORE INTO t(a, b) VALUES (8)",
+		"INSERT INTO t(a) SELECT 1",
+		"INSERT INTO t(a, b) SELECT 7, 8",
+		"INSERT OR IGNORE INTO t(a, b) VALUES (8, 9)",
 	)
 	batteryVal(t, db, "SELECT count(*) FROM t", int64(3))
 }

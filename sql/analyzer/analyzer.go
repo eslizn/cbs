@@ -9,6 +9,7 @@
 package analyzer
 
 import (
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"sort"
@@ -241,6 +242,10 @@ type Catalog struct {
 	// AttachedDBs holds catalogs for ATTACHed databases, keyed by
 	// schema name (lowercase). Populated by the driver on ATTACH.
 	AttachedDBs map[string]*Catalog //
+
+	// activeViews tracks views currently being expanded to prevent infinite
+	// recursion on circular view definitions.
+	activeViews map[string]bool
 }
 
 // TriggerInfo carries a stored trigger definition.
@@ -362,14 +367,21 @@ func (c *Catalog) AttachIndex(idx *Index) {
 
 // RemoveIndex drops an explicit or implicit index from its owning table.
 func (c *Catalog) RemoveIndex(name string) {
-	for _, table := range c.tables {
-		for i, index := range table.Indexes {
-			if strings.EqualFold(index.Name, name) {
-				table.Indexes = append(table.Indexes[:i], table.Indexes[i+1:]...)
-				return
+	removeFrom := func(tables map[string]*Table) bool {
+		for _, table := range tables {
+			for i, index := range table.Indexes {
+				if strings.EqualFold(index.Name, name) {
+					table.Indexes = append(table.Indexes[:i], table.Indexes[i+1:]...)
+					return true
+				}
 			}
 		}
+		return false
 	}
+	if removeFrom(c.TempTables) {
+		return
+	}
+	removeFrom(c.tables)
 }
 
 // RemoveTable drops the table by case-insensitive name. Idempotent.
@@ -686,6 +698,10 @@ type resolveContext struct {
 	// indexes they cover (e.g. `(b JOIN c) AS x` → [bIdx, cIdx]).
 	aliasGroups map[string][]int
 
+	// fromSources maps each FROM AST node to the source indices in rc.sources
+	// that belong to that subtree (in logical left-to-right order).
+	fromSources map[ast.FromItem][]int
+
 	// joinCols maps a USING/NATURAL join column name (lowercase) to the
 	// coalesced output slot: the preserved side's slot. joinColOrder is
 	// the ordered common-column list for star projection. joinColBySource
@@ -844,24 +860,31 @@ func AnalyzeOuter(s *ast.SelectStmt, cat *Catalog, outer *OuterScope) (*Analyzed
 		// Detect `t.*` (parser encodes as ColumnRef{Table: t, Column: "*"}).
 		if cr, ok := rcol.Expr.(*ast.ColumnRef); ok && cr.Column == "*" && cr.Table != "" {
 			si := rc.findAlias(cr.Table)
-			if si < 0 {
+			var sourceIndices []int
+			if si >= 0 {
+				sourceIndices = []int{si}
+			} else if group, ok := rc.aliasGroups[strings.ToLower(cr.Table)]; ok {
+				sourceIndices = group
+			} else {
 				return nil, fmt.Errorf("%w: unknown table qualifier %s", ErrTableNotFound, cr.Table)
 			}
-			for i, col := range rc.sources[si].Columns {
-				expanded := &ast.ColumnRef{
-					Table:  cr.Table,
-					Column: col.Name,
-					Resolved: &ast.ResolvedColumn{
-						TableIndex: si,
-						ColIndex:   i,
-						SlotIndex:  rc.offsets[si] + i,
-						Name:       col.Name,
-						Affinity:   uint8(col.Affinity),
-						Collation:  col.Collation,
-					},
+			for _, gsi := range sourceIndices {
+				for i, col := range rc.sources[gsi].Columns {
+					expanded := &ast.ColumnRef{
+						Table:  cr.Table,
+						Column: col.Name,
+						Resolved: &ast.ResolvedColumn{
+							TableIndex: gsi,
+							ColIndex:   i,
+							SlotIndex:  rc.offsets[gsi] + i,
+							Name:       col.Name,
+							Affinity:   uint8(col.Affinity),
+							Collation:  col.Collation,
+						},
+					}
+					out.OutputCols = append(out.OutputCols, ast.ResultCol{Expr: expanded})
+					out.OutputNames = append(out.OutputNames, col.Name)
 				}
-				out.OutputCols = append(out.OutputCols, ast.ResultCol{Expr: expanded})
-				out.OutputNames = append(out.OutputNames, col.Name)
 			}
 			continue
 		}
@@ -891,18 +914,38 @@ func AnalyzeOuter(s *ast.SelectStmt, cat *Catalog, outer *OuterScope) (*Analyzed
 		if exprHasAggregate(s.Where) {
 			return nil, fmt.Errorf("%w: aggregate not allowed in WHERE", ErrAggregate)
 		}
+		if exprHasWindow(s.Where) {
+			return nil, fmt.Errorf("%w: window function not allowed in WHERE", ErrAggregate)
+		}
 	}
 	for i := range s.GroupBy {
-		if err := resolveExpr(s.GroupBy[i], rc); err != nil {
-			return nil, err
+		if lit, ok := s.GroupBy[i].(*ast.Literal); ok && lit.Kind == ast.LitInt {
+			idx := int(lit.Int)
+			if idx < 1 || idx > len(out.OutputCols) {
+				return nil, fmt.Errorf("%w: GROUP BY term out of range - should be between 1 and %d", ErrAnalyze, len(out.OutputCols))
+			}
+			s.GroupBy[i] = out.OutputCols[idx-1].Expr
+		} else if err := resolveExpr(s.GroupBy[i], rc); err != nil {
+			if aliasExpr := matchOutputAlias(s.GroupBy[i], out.OutputCols); aliasExpr != nil {
+				s.GroupBy[i] = aliasExpr
+			} else {
+				return nil, err
+			}
 		}
 		if exprHasAggregate(s.GroupBy[i]) {
 			return nil, fmt.Errorf("%w: aggregate not allowed in GROUP BY", ErrAggregate)
 		}
+		if exprHasWindow(s.GroupBy[i]) {
+			return nil, fmt.Errorf("%w: window function not allowed in GROUP BY", ErrAggregate)
+		}
 	}
+	out.GroupBy = s.GroupBy
 	if s.Having != nil {
 		if err := resolveExpr(s.Having, rc); err != nil {
 			return nil, err
+		}
+		if exprHasWindow(s.Having) {
+			return nil, fmt.Errorf("%w: window function not allowed in HAVING", ErrAggregate)
 		}
 		if !out.HasAggregate && len(s.GroupBy) == 0 {
 			if exprHasAggregate(s.Having) {
@@ -914,9 +957,6 @@ func AnalyzeOuter(s *ast.SelectStmt, cat *Catalog, outer *OuterScope) (*Analyzed
 	}
 	for i := range s.OrderBy {
 		ot := &s.OrderBy[i]
-		if err := resolveExpr(ot.Expr, rc); err != nil {
-			return nil, err
-		}
 		// ORDER BY <ordinal> sorts by the corresponding output column
 		// (SQLite resolves ordinals to the select-list expressions).
 		if lit, ok := ot.Expr.(*ast.Literal); ok && lit.Kind == ast.LitInt {
@@ -925,6 +965,14 @@ func AnalyzeOuter(s *ast.SelectStmt, cat *Catalog, outer *OuterScope) (*Analyzed
 				return nil, fmt.Errorf("%w: ORDER BY term out of range - should be between 1 and %d", ErrAnalyze, len(out.OutputCols))
 			}
 			ot.Expr = out.OutputCols[idx-1].Expr
+			continue
+		}
+		if err := resolveExpr(ot.Expr, rc); err != nil {
+			if aliasExpr := matchOutputAlias(ot.Expr, out.OutputCols); aliasExpr != nil {
+				ot.Expr = aliasExpr
+			} else {
+				return nil, err
+			}
 		}
 	}
 	if s.Limit != nil {
@@ -946,6 +994,27 @@ func AnalyzeOuter(s *ast.SelectStmt, cat *Catalog, outer *OuterScope) (*Analyzed
 	return out, nil
 }
 
+// matchOutputAlias matches an unqualified ColumnRef (or CollateExpr wrapping
+// one) against explicit SELECT column aliases.
+func matchOutputAlias(e ast.Expr, cols []ast.ResultCol) ast.Expr {
+	switch v := e.(type) {
+	case *ast.ColumnRef:
+		if v.Table != "" {
+			return nil
+		}
+		for _, col := range cols {
+			if col.Alias != "" && strings.EqualFold(col.Alias, v.Column) {
+				return col.Expr
+			}
+		}
+	case *ast.CollateExpr:
+		if inner := matchOutputAlias(v.Expr, cols); inner != nil {
+			return &ast.CollateExpr{Expr: inner, Name: v.Name}
+		}
+	}
+	return nil
+}
+
 // UpdateAnalysis is the result of AnalyzeUpdate: the joined source
 // layout plus the offset at which the UPDATE target's columns start.
 type UpdateAnalysis struct {
@@ -961,18 +1030,20 @@ type UpdateAnalysis struct {
 // plus the FROM sources form a joined row layout against which the SET
 // and WHERE expressions are resolved (in place, on the statement AST).
 func AnalyzeUpdate(st *ast.UpdateStmt, cat *Catalog) (*UpdateAnalysis, error) {
-	target := cat.Lookup(st.Table.Name)
-	if target == nil {
-		return nil, fmt.Errorf("%w: %s", ErrTableNotFound, st.Table.Name)
-	}
 	// Synthesize the joined FROM tree: the target is the first source.
-	left := ast.FromItem(&ast.TableRef{Name: st.Table.Name, Alias: st.Table.Alias})
+	left := ast.FromItem(&ast.TableRef{Schema: st.Table.Schema, Name: st.Table.Name, Alias: st.Table.Alias})
 	cur := left
 	if st.From != nil {
 		cur = &ast.JoinExpr{Left: left, Type: ast.JoinInner, Right: st.From, On: &ast.Literal{Kind: ast.LitTrue}}
 	}
 	rc := &resolveContext{joinCols: make(map[string]resolvedJoinCol), joinColBySource: make(map[int]map[string]bool), aliasGroups: make(map[string][]int)}
 	if err := flattenFromItem(cur, cat, rc); err != nil {
+		return nil, err
+	}
+	if err := buildJoinColumns(cur, rc); err != nil {
+		return nil, err
+	}
+	if err := resolveJoinOn(cur, rc); err != nil {
 		return nil, err
 	}
 	// Resolve SET expressions and WHERE against the joined layout.
@@ -990,7 +1061,7 @@ func AnalyzeUpdate(st *ast.UpdateStmt, cat *Catalog) (*UpdateAnalysis, error) {
 		Sources:       rc.sources,
 		Aliases:       rc.aliases,
 		ColumnOffsets: rc.offsets,
-		TargetWidth:   len(target.Columns),
+		TargetWidth:   len(rc.sources[0].Columns),
 		JoinTree:      cur,
 	}
 	out.TargetOffset = 0 // the target is the first flattened source
@@ -1064,6 +1135,9 @@ func analyzeCompoundOuter(u *ast.UnionStmt, cat *Catalog, outer *OuterScope) (*A
 }
 
 func ordinalSuffix(n int) string {
+	if r := n % 100; r >= 11 && r <= 13 {
+		return "th"
+	}
 	switch n % 10 {
 	case 1:
 		return "st"
@@ -1080,6 +1154,13 @@ func ordinalSuffix(n int) string {
 // the first select's output, or an expression textually matching one of
 // the first select's result expressions. Returns -1 when unmatched.
 func resolveCompoundOrderTerm(e ast.Expr, first *Analyzed) (int, error) {
+	for {
+		ce, ok := e.(*ast.CollateExpr)
+		if !ok {
+			break
+		}
+		e = ce.Expr
+	}
 	if lit, ok := e.(*ast.Literal); ok && lit.Kind == ast.LitInt {
 		idx := int(lit.Int) - 1
 		if idx < 0 || idx >= len(first.OutputCols) {
@@ -1096,9 +1177,11 @@ func resolveCompoundOrderTerm(e ast.Expr, first *Analyzed) (int, error) {
 		return 0, fmt.Errorf("no matching column %q", cr.Column)
 	}
 	txt := exprSQLText(e)
-	for i, rc := range first.OutputCols {
-		if exprSQLText(rc.Expr) == txt {
-			return i, nil
+	if txt != "" {
+		for i, rc := range first.OutputCols {
+			if exprSQLText(rc.Expr) == txt {
+				return i, nil
+			}
 		}
 	}
 	return 0, fmt.Errorf("no matching expression")
@@ -1111,7 +1194,11 @@ func ExprsIdentical(a, b ast.Expr) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
-	return exprSQLText(a) == exprSQLText(b)
+	ta, tb := exprSQLText(a), exprSQLText(b)
+	if ta == "" || tb == "" {
+		return a == b
+	}
+	return ta == tb
 }
 
 // resolveWindowSpec fully resolves an OVER clause: it merges a named
@@ -1232,9 +1319,22 @@ func ProcessWithClause(w *ast.WithClause, cat *Catalog) (*Catalog, error) {
 // anchor must not reference the CTE itself (SQLite: "circular
 // reference").
 func processWithClause(w *ast.WithClause, cat *Catalog) (*Catalog, error) {
-	cteCat := &Catalog{tables: make(map[string]*Table)}
+	cteCat := &Catalog{
+		tables:      make(map[string]*Table, len(cat.tables)),
+		views:       cat.views,
+		triggers:    cat.triggers,
+		TempViews:   cat.TempViews,
+		AttachedDBs: cat.AttachedDBs,
+		activeViews: cat.activeViews,
+	}
 	for k, v := range cat.tables {
 		cteCat.tables[k] = v
+	}
+	if cat.TempTables != nil {
+		cteCat.TempTables = make(map[string]*Table, len(cat.TempTables))
+		for k, v := range cat.TempTables {
+			cteCat.TempTables[k] = v
+		}
 	}
 	seen := make(map[string]bool)
 	for _, cte := range w.CTEs {
@@ -1245,14 +1345,16 @@ func processWithClause(w *ast.WithClause, cat *Catalog) (*Catalog, error) {
 		seen[lower] = true
 		recursive := cte.RecursiveQuery != nil
 		if !recursive {
-			// SQLite accepts a self-referencing compound CTE even without
-			// the RECURSIVE keyword and treats it as recursive.
+			// SQLite accepts a self-referencing UNION / UNION ALL compound CTE
+			// even without the RECURSIVE keyword and treats it as recursive.
 			if u, ok := cte.Query.(*ast.UnionStmt); ok && queryReferencesTable(u, cte.Name) {
 				members, ops := u.Members()
-				cte.Query = members[0]
-				cte.RecursiveQuery = u.TrimFirstMember()
-				cte.RecursiveAll = len(ops) > 0 && ops[0] == "UNION ALL"
-				recursive = true
+				if len(ops) > 0 && (ops[0] == "UNION" || ops[0] == "UNION ALL") {
+					cte.Query = members[0]
+					cte.RecursiveQuery = u.TrimFirstMember()
+					cte.RecursiveAll = ops[0] == "UNION ALL"
+					recursive = true
+				}
 			}
 		}
 		if recursive && queryReferencesTable(cte.Query, cte.Name) {
@@ -1293,12 +1395,20 @@ func processWithClause(w *ast.WithClause, cat *Catalog) (*Catalog, error) {
 			CTERecursiveAll:   cte.RecursiveAll,
 			CTEAnalyzed:       subAnalyzed,
 		}
+		// A CTE shadows any TEMP or main table with the same name.
+		if cteCat.TempTables != nil {
+			delete(cteCat.TempTables, lower)
+		}
 		cteCat.AddTable(cteTable)
 		// Analyze the recursive half against the catalog including self.
 		if cte.RecursiveQuery != nil {
 			recAnalyzed, err := AnalyzeQuery(cte.RecursiveQuery, cteCat)
 			if err != nil {
 				return nil, fmt.Errorf("analyzing recursive CTE %q: %w", cte.Name, err)
+			}
+			if len(recAnalyzed.OutputNames) != len(cols) {
+				return nil, fmt.Errorf("%w: recursive CTE %q expects %d columns; recursive term outputs %d",
+					ErrAnalyze, cte.Name, len(cols), len(recAnalyzed.OutputNames))
 			}
 			cteTable.CTERecursiveAnalyzed = recAnalyzed
 		}
@@ -1342,37 +1452,6 @@ func queryReferencesTable(q ast.Query, name string) bool {
 	return false
 }
 
-// flattenFromItem walks the FROM tree left-to-right and populates rc with
-// (sources, aliases, offsets). Duplicate aliases are rejected here so
-// resolveColumn can't silently pick the wrong side.
-
-// rangeOf returns [lo, lo+1, ..., hi-1].
-func rangeOf(lo, hi int) []int {
-	out := make([]int, 0, hi-lo)
-	for i := lo; i < hi; i++ {
-		out = append(out, i)
-	}
-	return out
-}
-
-// fromItemAlias returns the alias (or table name) of a FROM operand.
-func fromItemAlias(fi ast.FromItem) string {
-	switch v := fi.(type) {
-	case *ast.TableRef:
-		if v.Alias != "" {
-			return v.Alias
-		}
-		return v.Name
-	case *ast.SubqueryRef:
-		return v.Alias
-	case *ast.ValuesRef:
-		return v.Alias
-	case *ast.ParenJoinRef:
-		return v.Alias
-	}
-	return ""
-}
-
 // lookupTableFunc finds a registered table-valued function by name,
 // case-insensitively (SQLite function names are case-insensitive).
 func lookupTableFunc(name string) (vtab.FuncTable, bool) {
@@ -1384,51 +1463,108 @@ func lookupTableFunc(name string) (vtab.FuncTable, bool) {
 	return nil, false
 }
 
-// collectFromLeaves walks a FROM subtree and returns its leaf operands
-// (table refs and subqueries) in left-to-right order.
-func collectFromLeaves(fi ast.FromItem) []ast.FromItem {
-	var out []ast.FromItem
-	var walk func(f ast.FromItem)
-	walk = func(f ast.FromItem) {
-		switch v := f.(type) {
-		case *ast.TableRef, *ast.SubqueryRef, *ast.ValuesRef:
-			out = append(out, v)
-		case *ast.ParenJoinRef:
-			walk(v.Inner)
-		case *ast.JoinExpr:
-			walk(v.Left)
-			walk(v.Right)
-		}
+// expandViewTable analyzes view against cat with circular-reference protection
+// and returns a synthetic Table representing the expanded view.
+func expandViewTable(view *View, name, schemaKey string, cat *Catalog) (*Table, error) {
+	viewKey := schemaKey + "." + strings.ToLower(view.Name)
+	if cat.activeViews[viewKey] {
+		return nil, fmt.Errorf("%w: view %s is circularly defined", ErrAnalyze, name)
 	}
-	walk(fi)
-	return out
+	nextActive := make(map[string]bool, len(cat.activeViews)+1)
+	for k, v := range cat.activeViews {
+		nextActive[k] = v
+	}
+	nextActive[viewKey] = true
+	viewCat := *cat
+	viewCat.activeViews = nextActive
+
+	viewAnalyzed, err := AnalyzeQuery(view.Stmt, &viewCat)
+	if err != nil {
+		return nil, fmt.Errorf("view %q: %w", name, err)
+	}
+	// A declared column list must match the SELECT's output width
+	// exactly (SQLite reports the mismatch lazily, at query time).
+	if len(view.Columns) > 0 && len(view.Columns) != len(viewAnalyzed.OutputNames) {
+		return nil, fmt.Errorf("expected %d columns for '%s' but got %d",
+			len(view.Columns), name, len(viewAnalyzed.OutputNames))
+	}
+	// Build a synthetic Table from the view's output columns; the
+	// declared column list overrides the inferred names.
+	cols := make([]Column, len(viewAnalyzed.OutputNames))
+	for i, colName := range viewAnalyzed.OutputNames {
+		if i < len(view.Columns) && view.Columns[i] != "" {
+			colName = view.Columns[i]
+		}
+		cols[i] = Column{Name: colName, Affinity: AffinityNone}
+	}
+	return &Table{
+		Name:        name,
+		Columns:     cols,
+		RootPage:    0,
+		CTEQuery:    view.Stmt, // planner uses this
+		CTEAnalyzed: viewAnalyzed,
+	}, nil
 }
 
+// flattenFromItem walks the FROM tree left-to-right and populates rc with
+// (sources, aliases, offsets). Duplicate aliases are rejected here so
+// resolveColumn can't silently pick the wrong side.
 func flattenFromItem(fi ast.FromItem, cat *Catalog, rc *resolveContext) error {
+	if rc.fromSources == nil {
+		rc.fromSources = make(map[ast.FromItem][]int)
+	}
 	switch v := fi.(type) {
 	case *ast.TableRef:
-		// Resolve schema-qualified table names against attached
-		// databases (e.g., ATTACH 'other.db' AS other; SELECT * FROM other.t).
 		var t *Table
-		if v.Schema != "" && !strings.EqualFold(v.Schema, "main") {
-			if cat.AttachedDBs != nil {
-				adbCat := cat.AttachedDBs[strings.ToLower(v.Schema)]
-				if adbCat != nil {
-					t = adbCat.Lookup(v.Name)
-					if t != nil {
-						t.SourceDB = strings.ToLower(v.Schema)
+		nameLower := strings.ToLower(v.Name)
+		if v.Schema != "" {
+			schemaLower := strings.ToLower(v.Schema)
+			switch schemaLower {
+			case "temp":
+				if cat.TempTables != nil {
+					t = cat.TempTables[nameLower]
+				}
+				if t == nil && cat.TempViews != nil {
+					if view := cat.TempViews[nameLower]; view != nil {
+						var err error
+						t, err = expandViewTable(view, v.Name, "temp", cat)
+						if err != nil {
+							return err
+						}
+					}
+				}
+			case "main":
+				t = cat.tables[nameLower]
+				if t == nil {
+					if view := cat.views[nameLower]; view != nil {
+						var err error
+						t, err = expandViewTable(view, v.Name, "main", cat)
+						if err != nil {
+							return err
+						}
+					}
+				}
+			default:
+				if cat.AttachedDBs != nil {
+					if adbCat := cat.AttachedDBs[schemaLower]; adbCat != nil {
+						if found := adbCat.Lookup(v.Name); found != nil {
+							// Clone *Table so we never mutate shared catalog entries.
+							tCopy := *found
+							tCopy.SourceDB = schemaLower
+							t = &tCopy
+						}
 					}
 				}
 			}
-		}
-		if t == nil {
+			if t == nil {
+				return fmt.Errorf("%w: %s.%s", ErrTableNotFound, v.Schema, v.Name)
+			}
+		} else {
 			t = cat.Lookup(v.Name)
-		}
-		if t == nil {
-			// Table-valued function: FROM json_each('...', '$'). The
-			// module supplies the schema; arguments are evaluated by the
-			// executor at plan time.
-			if v.Schema == "" && v.Args != nil {
+			if t == nil && v.Args != nil {
+				// Table-valued function: FROM json_each('...', '$'). The
+				// module supplies the schema; arguments are evaluated by the
+				// executor at plan time.
 				if mod, ok := lookupTableFunc(v.Name); ok {
 					schema := mod.Schema()
 					t = &Table{Name: v.Name, Virtual: true, VirtualTbl: mod, FuncArgs: v.Args, FuncCatalog: cat}
@@ -1443,39 +1579,26 @@ func flattenFromItem(fi ast.FromItem, cat *Catalog, rc *resolveContext) error {
 					}
 				}
 			}
-		}
-		if t == nil {
-			// try view lookup.
-			view := cat.LookupView(v.Name)
-			if view == nil {
-				return fmt.Errorf("%w: %s", ErrTableNotFound, v.Name)
-			}
-			// Analyze the view's SELECT against the real catalog.
-			viewAnalyzed, err := AnalyzeQuery(view.Stmt, cat)
-			if err != nil {
-				return fmt.Errorf("view %q: %w", v.Name, err)
-			}
-			// A declared column list must match the SELECT's output width
-			// exactly (SQLite reports the mismatch lazily, at query time).
-			if len(view.Columns) > 0 && len(view.Columns) != len(viewAnalyzed.OutputNames) {
-				return fmt.Errorf("expected %d columns for '%s' but got %d",
-					len(view.Columns), v.Name, len(viewAnalyzed.OutputNames))
-			}
-			// Build a synthetic Table from the view's output columns; the
-			// declared column list overrides the inferred names.
-			cols := make([]Column, len(viewAnalyzed.OutputNames))
-			for i, name := range viewAnalyzed.OutputNames {
-				if i < len(view.Columns) && view.Columns[i] != "" {
-					name = view.Columns[i]
+			if t == nil {
+				var view *View
+				schemaKey := "main"
+				if cat.TempViews != nil {
+					if tv, ok := cat.TempViews[nameLower]; ok {
+						view = tv
+						schemaKey = "temp"
+					}
 				}
-				cols[i] = Column{Name: name, Affinity: AffinityNone}
-			}
-			t = &Table{
-				Name:        v.Name,
-				Columns:     cols,
-				RootPage:    0,
-				CTEQuery:    view.Stmt, // planner uses this
-				CTEAnalyzed: viewAnalyzed,
+				if view == nil {
+					view = cat.views[nameLower]
+				}
+				if view == nil {
+					return fmt.Errorf("%w: %s", ErrTableNotFound, v.Name)
+				}
+				var err error
+				t, err = expandViewTable(view, v.Name, schemaKey, cat)
+				if err != nil {
+					return err
+				}
 			}
 		}
 		alias := v.Alias
@@ -1490,9 +1613,11 @@ func flattenFromItem(fi ast.FromItem, cat *Catalog, rc *resolveContext) error {
 			last := rc.offsets[len(rc.offsets)-1]
 			off = last + sourceWidth(rc.sources[len(rc.sources)-1])
 		}
+		idx := len(rc.sources)
 		rc.sources = append(rc.sources, t)
 		rc.aliases = append(rc.aliases, alias)
 		rc.offsets = append(rc.offsets, off)
+		rc.fromSources[v] = []int{idx}
 		return nil
 	case *ast.SubqueryRef:
 		// analyze subquery and build virtual table like a CTE.
@@ -1528,9 +1653,11 @@ func flattenFromItem(fi ast.FromItem, cat *Catalog, rc *resolveContext) error {
 			last := rc.offsets[len(rc.offsets)-1]
 			off = last + sourceWidth(rc.sources[len(rc.sources)-1])
 		}
+		idx := len(rc.sources)
 		rc.sources = append(rc.sources, t)
 		rc.aliases = append(rc.aliases, alias)
 		rc.offsets = append(rc.offsets, off)
+		rc.fromSources[v] = []int{idx}
 		return nil
 	case *ast.ValuesRef:
 		// VALUES rows are constant expressions evaluated without access to
@@ -1566,10 +1693,12 @@ func flattenFromItem(fi ast.FromItem, cat *Catalog, rc *resolveContext) error {
 			last := rc.offsets[len(rc.offsets)-1]
 			off = last + sourceWidth(rc.sources[len(rc.sources)-1])
 		}
+		idx := len(rc.sources)
 		t := &Table{Name: alias, Columns: cols, RootPage: 0, Values: v.Rows}
 		rc.sources = append(rc.sources, t)
 		rc.aliases = append(rc.aliases, alias)
 		rc.offsets = append(rc.offsets, off)
+		rc.fromSources[v] = []int{idx}
 		return nil
 
 	case *ast.JoinExpr:
@@ -1580,19 +1709,32 @@ func flattenFromItem(fi ast.FromItem, cat *Catalog, rc *resolveContext) error {
 			if err := flattenFromItem(v.Right, cat, rc); err != nil {
 				return err
 			}
-			return flattenFromItem(v.Left, cat, rc)
+			if err := flattenFromItem(v.Left, cat, rc); err != nil {
+				return err
+			}
+		} else {
+			if err := flattenFromItem(v.Left, cat, rc); err != nil {
+				return err
+			}
+			if err := flattenFromItem(v.Right, cat, rc); err != nil {
+				return err
+			}
 		}
-		if err := flattenFromItem(v.Left, cat, rc); err != nil {
-			return err
-		}
-		return flattenFromItem(v.Right, cat, rc)
+		leftSIs := rc.fromSources[v.Left]
+		rightSIs := rc.fromSources[v.Right]
+		combined := make([]int, 0, len(leftSIs)+len(rightSIs))
+		combined = append(combined, leftSIs...)
+		combined = append(combined, rightSIs...)
+		rc.fromSources[v] = combined
+		return nil
 	case *ast.ParenJoinRef:
-		before := len(rc.sources)
 		if err := flattenFromItem(v.Inner, cat, rc); err != nil {
 			return err
 		}
+		innerSIs := rc.fromSources[v.Inner]
+		rc.fromSources[v] = innerSIs
 		if v.Alias != "" {
-			rc.aliasGroups[strings.ToLower(v.Alias)] = append([]int(nil), rangeOf(before, len(rc.sources))...)
+			rc.aliasGroups[strings.ToLower(v.Alias)] = append([]int(nil), innerSIs...)
 		}
 		return nil
 	}
@@ -1697,16 +1839,16 @@ func resolveJoinOnExpr(je *ast.JoinExpr, rc *resolveContext, ranges map[*ast.Joi
 	return nil
 }
 
-// checkJoinOnScope verifies that every column reference in the expression
-// resolves to a source in [start, end). Subquery bodies (IN/EXISTS) are
-// separately analyzed and must not be descended into.
+// checkJoinOnScope verifies that every local column reference in the expression
+// resolves to a source in [start, end). Correlated outer references and
+// subquery bodies are separately scoped and exempt.
 func checkJoinOnScope(e ast.Expr, start, end int) error {
 	if e == nil {
 		return nil
 	}
 	switch v := e.(type) {
 	case *ast.ColumnRef:
-		if v.Resolved != nil && (v.Resolved.TableIndex < start || v.Resolved.TableIndex >= end) {
+		if v.Resolved != nil && !v.Resolved.Outer && (v.Resolved.TableIndex < start || v.Resolved.TableIndex >= end) {
 			if v.Table != "" {
 				return fmt.Errorf("%w: %s.%s", ErrColumnNotFound, v.Table, v.Column)
 			}
@@ -1737,6 +1879,8 @@ func checkJoinOnScope(e ast.Expr, start, end int) error {
 				return err
 			}
 		}
+	case *ast.InSubqueryExpr:
+		return checkJoinOnScope(v.Expr, start, end)
 	case *ast.BetweenExpr:
 		for _, x := range []ast.Expr{v.Expr, v.Lower, v.Upper} {
 			if err := checkJoinOnScope(x, start, end); err != nil {
@@ -1798,132 +1942,75 @@ func checkJoinOnScope(e ast.Expr, start, end int) error {
 			return err
 		}
 		return checkJoinOnScope(v.Pattern, start, end)
-	case *ast.Literal, *ast.Param, *ast.SubqueryExpr, *ast.ExistsExpr, *ast.InSubqueryExpr:
+	case *ast.Literal, *ast.Param, *ast.SubqueryExpr, *ast.ExistsExpr:
 		// Leaf, or a separately-scoped subquery body.
 	}
 	return nil
 }
 
-// expandNatural computes the intersection of column names between the
-// left-subtree sources and je.Right, then builds the equivalent USING list
-// and delegates to expandUsing.
-func expandNatural(je *ast.JoinExpr, rc *resolveContext) (ast.Expr, error) {
-	// Collect right-side column names.
-	rightSrc := fromItemAlias(je.Right)
-	rightIdx := rc.findAlias(rightSrc)
-	if rightIdx < 0 {
-		return nil, fmt.Errorf("%w: NATURAL JOIN right side %s not found", ErrTableNotFound, rightSrc)
-	}
+// naturalCommonColumns computes the sorted intersection of column names
+// across je.Left's sources and je.Right's sources.
+func naturalCommonColumns(je *ast.JoinExpr, rc *resolveContext) []string {
 	rightCols := make(map[string]bool)
-	for _, c := range rc.sources[rightIdx].Columns {
-		rightCols[strings.ToLower(c.Name)] = true
-	}
-
-	// Collect left-subtree column names (walking the tree).
-	var leftRefs []*ast.TableRef
-	var walk func(fi ast.FromItem)
-	walk = func(fi ast.FromItem) {
-		switch v := fi.(type) {
-		case *ast.TableRef:
-			leftRefs = append(leftRefs, v)
-		case *ast.JoinExpr:
-			walk(v.Left)
-			walk(v.Right)
+	for _, si := range rc.fromSources[je.Right] {
+		for _, c := range rc.sources[si].Columns {
+			rightCols[strings.ToLower(c.Name)] = true
 		}
 	}
-	walk(je.Left)
-
 	leftCols := make(map[string]bool)
-	for _, tr := range leftRefs {
-		q := tr.Alias
-		if q == "" {
-			q = tr.Name
-		}
-		si := rc.findAlias(q)
-		if si < 0 {
-			continue
-		}
+	for _, si := range rc.fromSources[je.Left] {
 		for _, c := range rc.sources[si].Columns {
 			leftCols[strings.ToLower(c.Name)] = true
 		}
 	}
-
-	// Intersection = common columns.
 	var common []string
 	for c := range leftCols {
 		if rightCols[c] {
 			common = append(common, c)
 		}
 	}
+	sort.Strings(common)
+	return common
+}
+
+// expandNatural computes the intersection of column names between the
+// left-subtree sources and right-subtree sources, then builds the equivalent
+// USING list and delegates to expandUsing.
+func expandNatural(je *ast.JoinExpr, rc *resolveContext) (ast.Expr, error) {
+	common := naturalCommonColumns(je, rc)
 	if len(common) == 0 {
 		// SQLite treats NATURAL JOIN with no shared column names as a
 		// CROSS JOIN: the ON clause degenerates to a constant true.
 		return &ast.Literal{Kind: ast.LitInt, Int: 1}, nil
 	}
-
-	// Sort for determinism.
-	sort.Strings(common)
 	je.Using = common
 	return expandUsing(je, rc)
 }
 
 // expandUsing turns je.Using into `preserved.c = optional.c AND ...`.
-// For INNER/LEFT joins the preserved (left-hand) qualifier comes from the
-// left subtree; for RIGHT joins it comes from je.Right. The optional
-// (right-hand) qualifier is the other side.
+// For INNER/LEFT/FULL joins the preserved side is je.Left and the optional
+// side is je.Right; for RIGHT joins they are swapped.
 func expandUsing(je *ast.JoinExpr, rc *resolveContext) (ast.Expr, error) {
-	// Collect the "preserved" and "optional" table-ref lists.
-	var presRefs, optRefs []ast.FromItem
-	var optQual string
-
-	if je.Type == ast.JoinRight || je.Type == ast.JoinFull {
-		if je.Type == ast.JoinRight {
-			presRefs = collectFromLeaves(je.Right)
-		} else {
-			// FULL: preserved = left subtree (same as INNER/LEFT for USING expansion).
-			presRefs = collectFromLeaves(je.Left)
-		}
-		// Optional side.
-		if je.Type == ast.JoinRight {
-			optRefs = collectFromLeaves(je.Left)
-		} else {
-			optRefs = collectFromLeaves(je.Right)
-		}
-		optQual = "" // determined per-column below (for RIGHT, the optional is the left subtree)
-		if je.Type == ast.JoinFull {
-			optQual = fromItemAlias(je.Right)
-		}
-	} else {
-		presRefs = collectFromLeaves(je.Left)
-		optRefs = collectFromLeaves(je.Right)
-		optQual = fromItemAlias(je.Right)
+	presSIs := rc.fromSources[je.Left]
+	optSIs := rc.fromSources[je.Right]
+	if je.Type == ast.JoinRight {
+		presSIs, optSIs = optSIs, presSIs
 	}
 
 	var conj ast.Expr
 	for _, col := range je.Using {
-		presQual, err := findLeftUsingQualifier(presRefs, col, rc)
+		presSI, _, err := findRightmostColumnSource(presSIs, col, rc)
 		if err != nil {
 			return nil, err
 		}
-		// Pick the rightmost optional-side source owning this column.
-		optionalQual := optQual
-		if optionalQual == "" {
-			optionalQual, err = findLeftUsingQualifier(optRefs, col, rc)
-			if err != nil {
-				return nil, err
-			}
-		} else {
-			optIdx := rc.findAlias(optionalQual)
-			if optIdx < 0 || !tableHasColumn(rc.sources[optIdx], col) {
-				return nil, fmt.Errorf("%w: USING column %s not found on %s",
-					ErrColumnNotFound, col, optionalQual)
-			}
+		optSI, _, err := findRightmostColumnSource(optSIs, col, rc)
+		if err != nil {
+			return nil, err
 		}
-
 		eq := &ast.BinaryOp{
 			Op:    "=",
-			Left:  &ast.ColumnRef{Table: presQual, Column: col},
-			Right: &ast.ColumnRef{Table: optionalQual, Column: col},
+			Left:  &ast.ColumnRef{Table: rc.aliases[presSI], Column: col},
+			Right: &ast.ColumnRef{Table: rc.aliases[optSI], Column: col},
 		}
 		if conj == nil {
 			conj = eq
@@ -1934,23 +2021,16 @@ func expandUsing(je *ast.JoinExpr, rc *resolveContext) (ast.Expr, error) {
 	return conj, nil
 }
 
-// findLeftUsingQualifier picks the rightmost left-subtree TableRef whose
-// underlying source has the named column. Returns the alias/name to use.
-func findLeftUsingQualifier(leftRefs []ast.FromItem, col string, rc *resolveContext) (string, error) {
-	// Iterate right-to-left to prefer the rightmost.
-	for i := len(leftRefs) - 1; i >= 0; i-- {
-		tr := leftRefs[i]
-		q := fromItemAlias(tr)
-		si := rc.findAlias(q)
-		if si < 0 {
-			continue
-		}
-		if tableHasColumn(rc.sources[si], col) {
-			return q, nil
+// findRightmostColumnSource picks the rightmost source index in sis whose
+// underlying table declares col, returning (sourceIdx, colIdx, nil).
+func findRightmostColumnSource(sis []int, col string, rc *resolveContext) (int, int, error) {
+	for i := len(sis) - 1; i >= 0; i-- {
+		si := sis[i]
+		if ci, err := columnIndex(rc.sources, si, col); err == nil {
+			return si, ci, nil
 		}
 	}
-	return "", fmt.Errorf("%w: USING column %s not found on any left-side table",
-		ErrColumnNotFound, col)
+	return 0, 0, fmt.Errorf("%w: USING column %s not found", ErrColumnNotFound, col)
 }
 
 // tableHasColumn reports whether t declares a column with the given name
@@ -2225,13 +2305,53 @@ func exprHasWindow(e ast.Expr) bool {
 				return true
 			}
 		}
+		if exprHasWindow(v.Filter) {
+			return true
+		}
+		for _, o := range v.OrderBy {
+			if exprHasWindow(o.Expr) {
+				return true
+			}
+		}
 		return false
 	case *ast.UnaryOp:
 		return exprHasWindow(v.Expr)
 	case *ast.BinaryOp:
 		return exprHasWindow(v.Left) || exprHasWindow(v.Right)
+	case *ast.IsNullExpr:
+		return exprHasWindow(v.Expr)
+	case *ast.IsDistinctFromExpr:
+		return exprHasWindow(v.Left) || exprHasWindow(v.Right)
+	case *ast.InListExpr:
+		if exprHasWindow(v.Expr) {
+			return true
+		}
+		for _, x := range v.Values {
+			if exprHasWindow(x) {
+				return true
+			}
+		}
+		return false
+	case *ast.InSubqueryExpr:
+		return exprHasWindow(v.Expr)
 	case *ast.BetweenExpr:
 		return exprHasWindow(v.Expr) || exprHasWindow(v.Lower) || exprHasWindow(v.Upper)
+	case *ast.LikeExpr:
+		return exprHasWindow(v.Expr) || exprHasWindow(v.Pattern) || exprHasWindow(v.Escape)
+	case *ast.MatchExpr:
+		return exprHasWindow(v.Expr) || exprHasWindow(v.Pattern)
+	case *ast.CaseExpr:
+		if exprHasWindow(v.CaseExpr) || exprHasWindow(v.Else) {
+			return true
+		}
+		for _, w := range v.Whens {
+			if exprHasWindow(w.When) || exprHasWindow(w.Then) {
+				return true
+			}
+		}
+		return false
+	case *ast.CollateExpr:
+		return exprHasWindow(v.Expr)
 	case *ast.ParenExpr:
 		return exprHasWindow(v.Expr)
 	case *ast.RowExpr:
@@ -2257,6 +2377,8 @@ func exprHasAggregate(e ast.Expr) bool {
 		return exprHasAggregate(v.Left) || exprHasAggregate(v.Right)
 	case *ast.IsNullExpr:
 		return exprHasAggregate(v.Expr)
+	case *ast.IsDistinctFromExpr:
+		return exprHasAggregate(v.Left) || exprHasAggregate(v.Right)
 	case *ast.InListExpr:
 		if exprHasAggregate(v.Expr) {
 			return true
@@ -2267,10 +2389,26 @@ func exprHasAggregate(e ast.Expr) bool {
 			}
 		}
 		return false
+	case *ast.InSubqueryExpr:
+		return exprHasAggregate(v.Expr)
 	case *ast.BetweenExpr:
 		return exprHasAggregate(v.Expr) || exprHasAggregate(v.Lower) || exprHasAggregate(v.Upper)
 	case *ast.LikeExpr:
+		return exprHasAggregate(v.Expr) || exprHasAggregate(v.Pattern) || exprHasAggregate(v.Escape)
+	case *ast.MatchExpr:
 		return exprHasAggregate(v.Expr) || exprHasAggregate(v.Pattern)
+	case *ast.CaseExpr:
+		if exprHasAggregate(v.CaseExpr) || exprHasAggregate(v.Else) {
+			return true
+		}
+		for _, w := range v.Whens {
+			if exprHasAggregate(w.When) || exprHasAggregate(w.Then) {
+				return true
+			}
+		}
+		return false
+	case *ast.CollateExpr:
+		return exprHasAggregate(v.Expr)
 	case *ast.ParenExpr:
 		return exprHasAggregate(v.Expr)
 	case *ast.RowExpr:
@@ -2291,6 +2429,14 @@ func exprHasAggregate(e ast.Expr) bool {
 		}
 		for _, a := range v.Args {
 			if exprHasAggregate(a) {
+				return true
+			}
+		}
+		if exprHasAggregate(v.Filter) {
+			return true
+		}
+		for _, o := range v.OrderBy {
+			if exprHasAggregate(o.Expr) {
 				return true
 			}
 		}
@@ -2477,6 +2623,7 @@ func resolveOuterColumn(c *ast.ColumnRef, rc *resolveContext) (bool, error) {
 	// Unqualified: the column must be unique across the outer sources.
 	var match *ast.ResolvedColumn
 	for si, src := range outer.Sources {
+		declared := false
 		for i, col := range src.Columns {
 			if strings.ToLower(col.Name) == colName {
 				if match != nil {
@@ -2489,6 +2636,37 @@ func resolveOuterColumn(c *ast.ColumnRef, rc *resolveContext) (bool, error) {
 					Affinity:  uint8(col.Affinity),
 					Collation: col.Collation,
 				}
+				declared = true
+			}
+		}
+		for h, col := range src.HiddenColumns {
+			if strings.ToLower(col.Name) == colName {
+				if match != nil {
+					return false, fmt.Errorf("%w: %s (ambiguous in outer query)", ErrAmbiguous, c.Column)
+				}
+				match = &ast.ResolvedColumn{
+					Outer: true, TableIndex: si, ColIndex: len(src.Columns) + h,
+					SlotIndex: outer.Offsets[si] + len(src.Columns) + h,
+					Name:      col.Name,
+					Affinity:  uint8(col.Affinity),
+					Collation: col.Collation,
+				}
+				declared = true
+			}
+		}
+		if !declared && isHiddenRowIDName(colName) && HasRowID(src) {
+			if match != nil {
+				return false, fmt.Errorf("%w: %s (ambiguous in outer query)", ErrAmbiguous, c.Column)
+			}
+			name := c.Column
+			if alias := RowIDAlias(src); alias >= 0 {
+				name = src.Columns[alias].Name
+			}
+			match = &ast.ResolvedColumn{
+				Outer: true, TableIndex: si, ColIndex: -1,
+				SlotIndex: outer.Offsets[si] + len(src.Columns) + len(src.HiddenColumns),
+				Name:      name,
+				Affinity:  uint8(AffinityInteger),
 			}
 		}
 	}
@@ -2505,6 +2683,9 @@ func resolveOuterColumn(c *ast.ColumnRef, rc *resolveContext) (bool, error) {
 // slot).
 func resolveColumn(c *ast.ColumnRef, rc *resolveContext) error {
 	if rc == nil || len(rc.sources) == 0 {
+		if ok, err := resolveOuterColumn(c, rc); ok || err != nil {
+			return err
+		}
 		return fmt.Errorf("%w: column reference without FROM", ErrColumnNotFound)
 	}
 	colName := strings.ToLower(c.Column)
@@ -2776,13 +2957,21 @@ func exprSQLText(expression ast.Expr) string {
 		case ast.LitString:
 			return "'" + strings.ReplaceAll(node.Str, "'", "''") + "'"
 		case ast.LitBlob:
-			return "X'" + node.Str + "'"
+			return "X'" + strings.ToUpper(hex.EncodeToString([]byte(node.Str))) + "'"
 		case ast.LitTrue:
 			return "1"
 		case ast.LitFalse:
 			return "0"
 		}
 		return ""
+	case *ast.Param:
+		if node.Name != "" {
+			return ":" + node.Name
+		}
+		if node.Index > 0 {
+			return "?" + strconv.Itoa(node.Index)
+		}
+		return "?"
 	case *ast.CollateExpr:
 		inner := exprSQLText(node.Expr)
 		if inner == "" {
@@ -2792,7 +2981,11 @@ func exprSQLText(expression ast.Expr) string {
 	case *ast.RowExpr:
 		parts := make([]string, len(node.Values))
 		for i, x := range node.Values {
-			parts[i] = exprSQLText(x)
+			p := exprSQLText(x)
+			if p == "" {
+				return ""
+			}
+			parts[i] = p
 		}
 		return "(" + strings.Join(parts, ", ") + ")"
 	case *ast.ColumnRef:
@@ -2812,19 +3005,155 @@ func exprSQLText(expression ast.Expr) string {
 			return ""
 		}
 		return left + node.Op + right
-	case *ast.FuncCall:
-		if node.Star {
-			return strings.ToLower(node.Name) + "(*)"
+	case *ast.InListExpr:
+		left := exprSQLText(node.Expr)
+		if left == "" {
+			return ""
 		}
-		args := make([]string, 0, len(node.Args))
-		for _, arg := range node.Args {
-			text := exprSQLText(arg)
-			if text == "" {
+		vals := make([]string, 0, len(node.Values))
+		for _, v := range node.Values {
+			t := exprSQLText(v)
+			if t == "" {
 				return ""
 			}
-			args = append(args, text)
+			vals = append(vals, t)
 		}
-		return strings.ToLower(node.Name) + "(" + strings.Join(args, ",") + ")"
+		op := " IN ("
+		if node.Not {
+			op = " NOT IN ("
+		}
+		return left + op + strings.Join(vals, ",") + ")"
+	case *ast.BetweenExpr:
+		e, lo, hi := exprSQLText(node.Expr), exprSQLText(node.Lower), exprSQLText(node.Upper)
+		if e == "" || lo == "" || hi == "" {
+			return ""
+		}
+		op := " BETWEEN "
+		if node.Not {
+			op = " NOT BETWEEN "
+		}
+		return e + op + lo + " AND " + hi
+	case *ast.LikeExpr:
+		e, pat := exprSQLText(node.Expr), exprSQLText(node.Pattern)
+		if e == "" || pat == "" {
+			return ""
+		}
+		kw := "LIKE"
+		if node.Glob {
+			kw = "GLOB"
+		}
+		if node.Not {
+			kw = "NOT " + kw
+		}
+		out := e + " " + kw + " " + pat
+		if node.Escape != nil {
+			esc := exprSQLText(node.Escape)
+			if esc == "" {
+				return ""
+			}
+			out += " ESCAPE " + esc
+		}
+		return out
+	case *ast.IsDistinctFromExpr:
+		left, right := exprSQLText(node.Left), exprSQLText(node.Right)
+		if left == "" || right == "" {
+			return ""
+		}
+		if node.Not {
+			return left + " IS NOT DISTINCT FROM " + right
+		}
+		return left + " IS DISTINCT FROM " + right
+	case *ast.MatchExpr:
+		e, pat := exprSQLText(node.Expr), exprSQLText(node.Pattern)
+		if e == "" || pat == "" {
+			return ""
+		}
+		return e + " MATCH " + pat
+	case *ast.FuncCall:
+		var b strings.Builder
+		b.WriteString(strings.ToLower(node.Name))
+		b.WriteByte('(')
+		if node.Star {
+			b.WriteByte('*')
+		} else {
+			if node.Distinct {
+				b.WriteString("DISTINCT ")
+			}
+			for i, arg := range node.Args {
+				if i > 0 {
+					b.WriteByte(',')
+				}
+				text := exprSQLText(arg)
+				if text == "" {
+					return ""
+				}
+				b.WriteString(text)
+			}
+			if len(node.OrderBy) > 0 {
+				b.WriteString(" ORDER BY ")
+				for i, ot := range node.OrderBy {
+					if i > 0 {
+						b.WriteByte(',')
+					}
+					text := exprSQLText(ot.Expr)
+					if text == "" {
+						return ""
+					}
+					b.WriteString(text)
+					if ot.Desc {
+						b.WriteString(" DESC")
+					}
+				}
+			}
+		}
+		b.WriteByte(')')
+		if node.Filter != nil {
+			ft := exprSQLText(node.Filter)
+			if ft == "" {
+				return ""
+			}
+			b.WriteString(" FILTER (WHERE " + ft + ")")
+		}
+		if node.Over != nil {
+			b.WriteString(" OVER (")
+			if node.Over.Base != "" {
+				b.WriteString(node.Over.Base)
+			}
+			if len(node.Over.PartitionBy) > 0 {
+				b.WriteString("PARTITION BY ")
+				for i, pe := range node.Over.PartitionBy {
+					if i > 0 {
+						b.WriteByte(',')
+					}
+					pt := exprSQLText(pe)
+					if pt == "" {
+						return ""
+					}
+					b.WriteString(pt)
+				}
+			}
+			if len(node.Over.OrderBy) > 0 {
+				if len(node.Over.PartitionBy) > 0 {
+					b.WriteByte(' ')
+				}
+				b.WriteString("ORDER BY ")
+				for i, ot := range node.Over.OrderBy {
+					if i > 0 {
+						b.WriteByte(',')
+					}
+					otText := exprSQLText(ot.Expr)
+					if otText == "" {
+						return ""
+					}
+					b.WriteString(otText)
+					if ot.Desc {
+						b.WriteString(" DESC")
+					}
+				}
+			}
+			b.WriteByte(')')
+		}
+		return b.String()
 	case *ast.CaseExpr:
 		var b strings.Builder
 		b.WriteString("CASE")
@@ -2873,124 +3202,58 @@ func exprSQLText(expression ast.Expr) string {
 // buildJoinColumns walks the FROM tree and records the coalesced slot of
 // every USING/NATURAL join column: SQLite exposes the common column of a
 // USING/NATURAL join under both original names, resolving to the preserved
-// side's value (left for INNER/LEFT, right for RIGHT).
+// side's value (left for INNER/LEFT/FULL, right for RIGHT).
 func buildJoinColumns(fi ast.FromItem, rc *resolveContext) error {
-	je, ok := fi.(*ast.JoinExpr)
-	if !ok {
-		return nil
-	}
-	if err := buildJoinColumns(je.Left, rc); err != nil {
-		return err
-	}
-	if err := buildJoinColumns(je.Right, rc); err != nil {
-		return err
-	}
-	var common []string
-	if je.Natural {
-		// Compute the intersection of column names (mirrors expandNatural).
-		rightIdx := rc.findAlias(fromItemAlias(je.Right))
-		if rightIdx < 0 {
-			return fmt.Errorf("%w: NATURAL JOIN right side %s not found", ErrTableNotFound, fromItemAlias(je.Right))
+	switch v := fi.(type) {
+	case *ast.ParenJoinRef:
+		return buildJoinColumns(v.Inner, rc)
+	case *ast.JoinExpr:
+		if err := buildJoinColumns(v.Left, rc); err != nil {
+			return err
 		}
-		rightCols := make(map[string]bool)
-		for _, c := range rc.sources[rightIdx].Columns {
-			rightCols[strings.ToLower(c.Name)] = true
+		if err := buildJoinColumns(v.Right, rc); err != nil {
+			return err
 		}
-		leftCols := make(map[string]bool)
-		var walk func(f ast.FromItem)
-		walk = func(f ast.FromItem) {
-			switch v := f.(type) {
-			case *ast.TableRef:
-				q := v.Alias
-				if q == "" {
-					q = v.Name
-				}
-				if si := rc.findAlias(q); si >= 0 {
-					for _, c := range rc.sources[si].Columns {
-						leftCols[strings.ToLower(c.Name)] = true
-					}
-				}
-			case *ast.JoinExpr:
-				walk(v.Left)
-				walk(v.Right)
-			}
+		var common []string
+		if v.Natural {
+			common = naturalCommonColumns(v, rc)
+		} else {
+			common = append(common, v.Using...)
 		}
-		walk(je.Left)
-		for c := range leftCols {
-			if rightCols[c] {
-				common = append(common, c)
-			}
+		presSIs := rc.fromSources[v.Left]
+		optSIs := rc.fromSources[v.Right]
+		if v.Type == ast.JoinRight {
+			presSIs, optSIs = optSIs, presSIs
 		}
-		sort.Strings(common)
-	} else {
-		common = append(common, je.Using...)
-	}
-	for _, col := range common {
-		colLower := strings.ToLower(col)
-		// Preserved side: left subtree for INNER/LEFT/FULL, right for RIGHT.
-		var presSI, presCI int
-		var err error
-		if je.Type == ast.JoinRight {
-			presSI = rc.findAlias(fromItemAlias(je.Right))
-			presCI, err = columnIndex(rc.sources, presSI, col)
+		for _, col := range common {
+			colLower := strings.ToLower(col)
+			presSI, presCI, err := findRightmostColumnSource(presSIs, col, rc)
 			if err != nil {
 				return err
 			}
-		} else {
-			presSI, presCI, err = findPreservedColumn(je.Left, rc, col)
-			if err != nil {
-				return err
+			rc.joinCols[colLower] = resolvedJoinCol{
+				TableIndex: presSI, ColIndex: presCI, SlotIndex: rc.offsets[presSI] + presCI,
 			}
-		}
-		rc.joinCols[colLower] = resolvedJoinCol{
-			TableIndex: presSI, ColIndex: presCI, SlotIndex: rc.offsets[presSI] + presCI,
-		}
-		if rc.joinColBySource[presSI] == nil {
-			rc.joinColBySource[presSI] = make(map[string]bool)
-		}
-		rc.joinColBySource[presSI][colLower] = true
-		// The optional side also exposes the coalesced value.
-		var optSIs []int
-		if je.Type == ast.JoinRight {
-			var walk func(f ast.FromItem)
-			walk = func(f ast.FromItem) {
-				switch v := f.(type) {
-				case *ast.TableRef:
-					if si := rc.findAlias(qualifierOf(v)); si >= 0 {
-						optSIs = append(optSIs, si)
-					}
-				case *ast.JoinExpr:
-					walk(v.Left)
-					walk(v.Right)
+			if rc.joinColBySource[presSI] == nil {
+				rc.joinColBySource[presSI] = make(map[string]bool)
+			}
+			rc.joinColBySource[presSI][colLower] = true
+			// The optional side also exposes the coalesced value.
+			for _, si := range optSIs {
+				if _, err := columnIndex(rc.sources, si, col); err != nil {
+					continue
 				}
+				if rc.joinColBySource[si] == nil {
+					rc.joinColBySource[si] = make(map[string]bool)
+				}
+				rc.joinColBySource[si][colLower] = true
 			}
-			walk(je.Left)
-		} else {
-			if si := rc.findAlias(fromItemAlias(je.Right)); si >= 0 {
-				optSIs = append(optSIs, si)
+			if !containsFold(rc.joinColOrder, colLower) {
+				rc.joinColOrder = append(rc.joinColOrder, colLower)
 			}
-		}
-		for _, si := range optSIs {
-			if _, err := columnIndex(rc.sources, si, col); err != nil {
-				continue
-			}
-			if rc.joinColBySource[si] == nil {
-				rc.joinColBySource[si] = make(map[string]bool)
-			}
-			rc.joinColBySource[si][colLower] = true
-		}
-		if !containsFold(rc.joinColOrder, colLower) {
-			rc.joinColOrder = append(rc.joinColOrder, colLower)
 		}
 	}
 	return nil
-}
-
-func qualifierOf(tr *ast.TableRef) string {
-	if tr.Alias != "" {
-		return tr.Alias
-	}
-	return tr.Name
 }
 
 func columnIndex(sources []*Table, si int, col string) (int, error) {
@@ -3003,33 +3266,6 @@ func columnIndex(sources []*Table, si int, col string) (int, error) {
 		}
 	}
 	return 0, fmt.Errorf("%w: %s", ErrColumnNotFound, col)
-}
-
-// findPreservedColumn locates the rightmost source in the left subtree of
-// a join that owns col.
-func findPreservedColumn(left ast.FromItem, rc *resolveContext, col string) (int, int, error) {
-	var refs []*ast.TableRef
-	var walk func(f ast.FromItem)
-	walk = func(f ast.FromItem) {
-		switch v := f.(type) {
-		case *ast.TableRef:
-			refs = append(refs, v)
-		case *ast.JoinExpr:
-			walk(v.Left)
-			walk(v.Right)
-		}
-	}
-	walk(left)
-	for i := len(refs) - 1; i >= 0; i-- {
-		si := rc.findAlias(qualifierOf(refs[i]))
-		if si < 0 {
-			continue
-		}
-		if ci, err := columnIndex(rc.sources, si, col); err == nil {
-			return si, ci, nil
-		}
-	}
-	return 0, 0, fmt.Errorf("%w: USING column %s not found on any left-side table", ErrColumnNotFound, col)
 }
 
 func containsFold(list []string, s string) bool {

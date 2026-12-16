@@ -36,7 +36,8 @@ type Parser struct {
 	src     string // original source, used for SQL-text reconstruction
 	autoPos int    // running counter for bare '?'
 
-	recursiveCtes bool // set while parsing WITH RECURSIVE CTE bodies
+	pushed        []lexer.Token // optional unconsumed lookahead tokens (LIFO)
+	recursiveCtes bool          // set while parsing WITH RECURSIVE CTE bodies
 }
 
 // Parse parses zero or more statements separated by ';'. Trailing ';' is
@@ -138,7 +139,11 @@ func (p *Parser) parseStmt() (ast.Stmt, error) {
 		if p.peek().Kind == lexer.TokIdent || p.peek().Kind == lexer.TokKeyword {
 			name = p.consume().Value
 			if p.match(lexer.TokDot) {
-				name = p.consume().Value
+				next := p.consume()
+				if next.Kind != lexer.TokIdent && next.Kind != lexer.TokKeyword {
+					return nil, p.wrap(next, "expected table or index name after '.'")
+				}
+				name = next.Value
 			}
 		}
 		return &ast.AnalyzeStmt{Name: name}, nil
@@ -148,7 +153,11 @@ func (p *Parser) parseStmt() (ast.Stmt, error) {
 		if p.peek().Kind == lexer.TokIdent || p.peek().Kind == lexer.TokKeyword {
 			name = p.consume().Value
 			if p.match(lexer.TokDot) {
-				name = p.consume().Value
+				next := p.consume()
+				if next.Kind != lexer.TokIdent && next.Kind != lexer.TokKeyword {
+					return nil, p.wrap(next, "expected table or index name after '.'")
+				}
+				name = next.Value
 			}
 		}
 		return &ast.ReindexStmt{Name: name}, nil
@@ -306,7 +315,6 @@ func (p *Parser) parseCompoundTail(first *ast.SelectStmt) (ast.Query, error) {
 }
 
 // parseWithSelect handles `WITH [RECURSIVE] cte AS (SELECT ...), ... SELECT ...`.
-// RECURSIVE is rejected (non-recursive CTE only).
 func (p *Parser) parseWithSelect() (ast.Stmt, error) {
 	if !p.matchKeyword("WITH") {
 		return nil, p.errorf("expected WITH")
@@ -314,8 +322,9 @@ func (p *Parser) parseWithSelect() (ast.Stmt, error) {
 	recursive := p.matchKeyword("RECURSIVE")
 
 	wc := &ast.WithClause{Recursive: recursive}
+	prevRecursive := p.recursiveCtes
 	p.recursiveCtes = recursive
-	defer func() { p.recursiveCtes = false }()
+	defer func() { p.recursiveCtes = prevRecursive }()
 	for {
 		cte, err := p.parseOneCTE()
 		if err != nil {
@@ -424,26 +433,23 @@ func (p *Parser) parseOneCTE() (*ast.CTE, error) {
 	if err != nil {
 		return nil, err
 	}
-	// The CTE body may be a compound. For WITH RECURSIVE the first member
-	// is the anchor and the rest is the recursive term (which may itself
-	// be a compound); compound-level ORDER BY / LIMIT / OFFSET on the body
-	// belong to the recursive term (SQLite recursion rules). Non-recursive
-	// CTEs keep the whole body intact so its ORDER BY / LIMIT semantics
-	// are preserved.
+	// The CTE body may be a compound. For WITH RECURSIVE, only UNION /
+	// UNION ALL introduces a recursive step; INTERSECT/EXCEPT stay ordinary
+	// compound queries.
 	switch body := q.(type) {
 	case *ast.SelectStmt:
 		cte.Query = body
 	case *ast.UnionStmt:
-		if !p.recursiveCtes {
+		members, ops := body.Members()
+		if !p.recursiveCtes || len(ops) == 0 || (ops[0] != "UNION" && ops[0] != "UNION ALL") {
 			cte.Query = body
 			break
 		}
-		members, ops := body.Members()
 		cte.Query = members[0]
 		cte.RecursiveQuery = body.TrimFirstMember()
 		// The operator between the anchor and the recursive term selects
 		// UNION ALL (queue) vs UNION (distinct) recursion.
-		cte.RecursiveAll = len(ops) > 0 && ops[0] == "UNION ALL"
+		cte.RecursiveAll = ops[0] == "UNION ALL"
 	}
 	if !p.match(lexer.TokRParen) {
 		return nil, p.errorf("expected ')' after CTE subquery")
@@ -635,7 +641,7 @@ func (p *Parser) parseTableRef(allowFuncArgs bool) (*ast.TableRef, error) {
 	if p.peek().Kind == lexer.TokDot {
 		p.consume()
 		nameTk := p.consume()
-		if nameTk.Kind != lexer.TokIdent {
+		if nameTk.Kind != lexer.TokIdent && nameTk.Kind != lexer.TokKeyword {
 			return nil, p.errorf("expected table name after '.'")
 		}
 		tr.Schema = tr.Name
@@ -666,12 +672,13 @@ func (p *Parser) parseTableRef(allowFuncArgs bool) (*ast.TableRef, error) {
 	// optional alias
 	if p.matchKeyword("AS") {
 		alias := p.consume()
-		if alias.Kind != lexer.TokIdent {
+		if alias.Kind != lexer.TokIdent && alias.Kind != lexer.TokKeyword {
 			return nil, p.errorf("expected alias after AS")
 		}
 		tr.Alias = alias.Value
-	} else if next := p.peek(); next.Kind == lexer.TokIdent && !isFromClauseKeyword(next.Value) {
-		// bare alias allowed when the next token isn't a JOIN keyword.
+	} else if next := p.peek(); next.Kind == lexer.TokIdent {
+		// Bare alias: TokIdent is never an unquoted SQL keyword (quoted keywords
+		// like `"join"` are intentionally TokIdent and valid aliases).
 		tr.Alias = p.consume().Value
 	}
 	// NOT INDEXED is a planner hint with no semantic effect. INDEXED
@@ -684,17 +691,6 @@ func (p *Parser) parseTableRef(allowFuncArgs bool) (*ast.TableRef, error) {
 	}
 
 	return tr, nil
-}
-
-// isFromClauseKeyword reports whether the value should NOT be consumed as a
-// bare table alias — i.e. it starts a JOIN clause or comparable follow-on.
-// Keeps parseTableRef from swallowing "JOIN" as an alias.
-func isFromClauseKeyword(v string) bool {
-	switch strings.ToUpper(v) {
-	case "JOIN", "INNER", "LEFT", "RIGHT", "FULL", "OUTER", "CROSS", "NATURAL", "ON", "USING", "WHERE", "GROUP", "ORDER", "LIMIT", "HAVING", "NOT":
-		return true
-	}
-	return false
 }
 
 // parseUsingList consumes `(c1, c2, ...)` (the USING keyword has already
@@ -885,9 +881,6 @@ func (p *Parser) parseFromItem() (ast.FromItem, error) {
 // parseFromClause parses one or more table references chained by JOIN.
 // The result is left-associative: `t1 JOIN t2 ON _ JOIN t3 ON _` becomes
 // Join(Join(t1,t2,A), t3, B).
-//
-// Rejected forms surfacing as clear errors: RIGHT / FULL / NATURAL / CROSS
-// JOIN, `USING`, comma-join, subquery source, and JOIN without an ON clause.
 func (p *Parser) parseFromClause() (ast.FromItem, error) {
 	left, err := p.parseSubqueryOrTableRef()
 	if err != nil {
@@ -899,46 +892,46 @@ func (p *Parser) parseFromClause() (ast.FromItem, error) {
 		if p.peek().Kind == lexer.TokComma {
 			// Comma-join: `a, b` → CROSS JOIN (INNER with ON TRUE).
 			p.consume() // ,
-			var right ast.FromItem
-			if p.peek().Kind == lexer.TokLParen {
-				right, err = p.parseFromItem()
-				if err != nil {
-					return nil, err
-				}
-			} else {
-				right, err = p.parseTableRef(true)
-				if err != nil {
-					return nil, err
-				}
+			right, err := p.parseFromItem()
+			if err != nil {
+				return nil, err
 			}
 			cur = &ast.JoinExpr{Left: cur, Type: ast.JoinInner, Right: right,
 				On: &ast.Literal{Kind: ast.LitTrue}}
 			continue
 		}
 
+		if p.peek().Kind != lexer.TokKeyword {
+			return cur, nil
+		}
 		var jt ast.JoinType
-		switch strings.ToUpper(p.peek().Value) {
+		switch p.peek().UpperValue() {
 		case "NATURAL":
 			p.consume()
-			// Optional INNER/LEFT/RIGHT/FULL before JOIN.
-			switch strings.ToUpper(p.peek().Value) {
-			case "LEFT":
-				p.consume()
-				jt = ast.JoinLeft
-			case "RIGHT":
-				p.consume()
-				jt = ast.JoinRight
-			case "FULL":
-				p.consume()
-				jt = ast.JoinFull
-			case "INNER":
-				p.consume()
-				jt = ast.JoinInner
+			// Optional INNER / LEFT [OUTER] / RIGHT [OUTER] / FULL [OUTER] before JOIN.
+			if p.peek().Kind == lexer.TokKeyword {
+				switch p.peek().UpperValue() {
+				case "LEFT":
+					p.consume()
+					p.matchKeyword("OUTER")
+					jt = ast.JoinLeft
+				case "RIGHT":
+					p.consume()
+					p.matchKeyword("OUTER")
+					jt = ast.JoinRight
+				case "FULL":
+					p.consume()
+					p.matchKeyword("OUTER")
+					jt = ast.JoinFull
+				case "INNER":
+					p.consume()
+					jt = ast.JoinInner
+				}
 			}
 			if !p.matchKeyword("JOIN") {
 				return nil, p.errorf("expected JOIN after NATURAL")
 			}
-			right, err := p.parseTableRef(true)
+			right, err := p.parseFromItem()
 			if err != nil {
 				return nil, err
 			}
@@ -950,16 +943,6 @@ func (p *Parser) parseFromClause() (ast.FromItem, error) {
 				return nil, p.errorf("expected JOIN after CROSS")
 			}
 			jt = ast.JoinInner
-			// CROSS JOIN has no ON clause; the planner treats it as
-			// a join with predicate=TRUE (cartesian product).
-			right, err := p.parseTableRef(true)
-			if err != nil {
-				return nil, err
-			}
-			// Synthesise ON TRUE.
-			on := &ast.Literal{Kind: ast.LitTrue}
-			cur = &ast.JoinExpr{Left: cur, Type: jt, Right: right, On: on}
-			continue // re-enter loop for next JOIN
 		case "LEFT":
 			p.consume()
 			p.matchKeyword("OUTER") // optional
@@ -997,17 +980,9 @@ func (p *Parser) parseFromClause() (ast.FromItem, error) {
 
 		// The right side may be a parenthesized join tree, a subquery,
 		// or a base table.
-		var right ast.FromItem
-		if p.peek().Kind == lexer.TokLParen {
-			right, err = p.parseFromItem()
-			if err != nil {
-				return nil, err
-			}
-		} else {
-			right, err = p.parseTableRef(true)
-			if err != nil {
-				return nil, err
-			}
+		right, err := p.parseFromItem()
+		if err != nil {
+			return nil, err
 		}
 		var (
 			on    ast.Expr
@@ -1073,11 +1048,12 @@ const (
 	bpOr      = 10
 	bpAnd     = 20
 	bpNot     = 30
-	bpCompare = 40
+	bpEqual   = 35 // =, ==, !=, <>, IS, IN, LIKE, GLOB, MATCH, BETWEEN
+	bpCompare = 40 // <, <=, >, >=
 	bpBit     = 50
 	bpAdd     = 60
 	bpMul     = 70
-	bpConcat  = 75
+	bpConcat  = 75 // ||, ->, ->>
 	bpUnary   = 80
 	bpPrimary = 100
 )
@@ -1310,6 +1286,14 @@ func (p *Parser) parseExpr(minBP int) (ast.Expr, error) {
 					}
 					left = &ast.LikeExpr{Expr: left, Pattern: right, Not: true, Glob: true}
 					continue
+				case "MATCH":
+					p.consume()
+					right, err := p.parseExpr(bp + 1)
+					if err != nil {
+						return nil, err
+					}
+					left = &ast.UnaryOp{Op: "NOT", Expr: &ast.MatchExpr{Expr: left, Pattern: right}}
+					continue
 				case "BETWEEN":
 					p.consume()
 					lo, err := p.parseExpr(bp + 1)
@@ -1331,7 +1315,7 @@ func (p *Parser) parseExpr(minBP int) (ast.Expr, error) {
 					left = &ast.IsNullExpr{Expr: left, Not: true}
 					continue
 				}
-				return nil, p.errorf("expected IN, LIKE, GLOB, BETWEEN or NULL after NOT")
+				return nil, p.errorf("expected IN, LIKE, GLOB, MATCH, BETWEEN or NULL after NOT")
 			}
 		}
 
@@ -1374,7 +1358,11 @@ func (p *Parser) parsePrefix() (ast.Expr, error) {
 		return &ast.UnaryOp{Op: "-", Expr: operand}, nil
 	case lexer.TokPlus:
 		p.consume()
-		return p.parseExpr(bpUnary)
+		operand, err := p.parseExpr(bpUnary)
+		if err != nil {
+			return nil, err
+		}
+		return &ast.UnaryOp{Op: "+", Expr: operand}, nil
 	case lexer.TokTilde:
 		p.consume()
 		operand, err := p.parseExpr(bpUnary)
@@ -1467,11 +1455,19 @@ func (p *Parser) parsePrimary() (ast.Expr, error) {
 			if !p.matchKeyword("AS") {
 				return nil, p.errorf("expected AS after CAST(expr")
 			}
-			typeTk := p.consume()
-			if typeTk.Kind != lexer.TokKeyword && typeTk.Kind != lexer.TokIdent {
+			var typeWords []string
+			for p.peek().Kind == lexer.TokKeyword || p.peek().Kind == lexer.TokIdent {
+				typeWords = append(typeWords, p.consume().Value)
+			}
+			if len(typeWords) == 0 {
 				return nil, p.errorf("expected type name after AS")
 			}
-			typeName := typeTk.Value
+			if p.match(lexer.TokLParen) {
+				if err := p.skipBalanced(); err != nil {
+					return nil, err
+				}
+			}
+			typeName := strings.Join(typeWords, " ")
 			if !p.match(lexer.TokRParen) {
 				return nil, p.errorf("expected ) after CAST")
 			}
@@ -1545,10 +1541,14 @@ func (p *Parser) parsePrimary() (ast.Expr, error) {
 		return &ast.ParenExpr{Expr: e}, nil
 	case lexer.TokQuestion:
 		if len(tk.Value) > 1 {
-			// Numbered parameter: ?1 binds to the first argument.
+			// Numbered parameter: ?N binds to the Nth argument and advances
+			// autoPos so subsequent bare '?' binds to max(autoPos, N)+1.
 			n, err := strconv.Atoi(tk.Value[1:])
 			if err != nil || n <= 0 {
 				return nil, p.wrap(tk, "invalid numbered parameter")
+			}
+			if n > p.autoPos {
+				p.autoPos = n
 			}
 			return &ast.Param{Index: n}, nil
 		}
@@ -1823,6 +1823,41 @@ func (p *Parser) parseSearchCase() (ast.Expr, error) {
 	return ce, nil
 }
 
+// parseFuncPostClauses parses optional FILTER (WHERE ...) and OVER (...)
+// suffixes on a function call without letting a missing second OVER overwrite
+// an already-parsed OVER clause.
+func (p *Parser) parseFuncPostClauses(fc *ast.FuncCall) error {
+	if over, err := p.parseOverIfNext(); err != nil {
+		return err
+	} else if over != nil {
+		fc.Over = over
+	}
+	if p.matchKeyword("FILTER") {
+		if !p.match(lexer.TokLParen) {
+			return p.errorf("expected '(' after FILTER")
+		}
+		if !p.matchKeyword("WHERE") {
+			return p.errorf("expected WHERE in FILTER clause")
+		}
+		filterExpr, err := p.parseExpr(0)
+		if err != nil {
+			return err
+		}
+		if !p.match(lexer.TokRParen) {
+			return p.errorf("expected ')' after FILTER clause")
+		}
+		fc.Filter = filterExpr
+		if fc.Over == nil {
+			if over, err := p.parseOverIfNext(); err != nil {
+				return err
+			} else if over != nil {
+				fc.Over = over
+			}
+		}
+	}
+	return nil
+}
+
 // parseFuncCallAfterIdent parses NAME( [DISTINCT] expr [, expr]* | * ).
 // Caller has already consumed the leading IDENT and the next token is
 // guaranteed to be '('.
@@ -1833,32 +1868,8 @@ func (p *Parser) parseFuncCallAfterIdent(name lexer.Token) (ast.Expr, error) {
 	fc := &ast.FuncCall{Name: strings.ToUpper(name.Value)}
 	// `f()` -- empty arglist.
 	if p.match(lexer.TokRParen) {
-		var err error
-		fc.Over, err = p.parseOverIfNext()
-		if err != nil {
+		if err := p.parseFuncPostClauses(fc); err != nil {
 			return nil, err
-		}
-		if p.matchKeyword("FILTER") {
-			if !p.match(lexer.TokLParen) {
-				return nil, p.errorf("expected '(' after FILTER")
-			}
-			if !p.matchKeyword("WHERE") {
-				return nil, p.errorf("expected WHERE in FILTER clause")
-			}
-			filterExpr, err := p.parseExpr(0)
-			if err != nil {
-				return nil, err
-			}
-			if !p.match(lexer.TokRParen) {
-				return nil, p.errorf("expected ')' after FILTER clause")
-			}
-			fc.Filter = filterExpr
-			// FILTER may be followed by OVER.
-			var err2 error
-			fc.Over, err2 = p.parseOverIfNext()
-			if err2 != nil {
-				return nil, err2
-			}
 		}
 		return fc, nil
 	}
@@ -1869,32 +1880,8 @@ func (p *Parser) parseFuncCallAfterIdent(name lexer.Token) (ast.Expr, error) {
 		if !p.match(lexer.TokRParen) {
 			return nil, p.errorf("expected ')' after '*'")
 		}
-		var err error
-		fc.Over, err = p.parseOverIfNext()
-		if err != nil {
+		if err := p.parseFuncPostClauses(fc); err != nil {
 			return nil, err
-		}
-		if p.matchKeyword("FILTER") {
-			if !p.match(lexer.TokLParen) {
-				return nil, p.errorf("expected '(' after FILTER")
-			}
-			if !p.matchKeyword("WHERE") {
-				return nil, p.errorf("expected WHERE in FILTER clause")
-			}
-			filterExpr, err := p.parseExpr(0)
-			if err != nil {
-				return nil, err
-			}
-			if !p.match(lexer.TokRParen) {
-				return nil, p.errorf("expected ')' after FILTER clause")
-			}
-			fc.Filter = filterExpr
-			// FILTER may be followed by OVER.
-			var err2 error
-			fc.Over, err2 = p.parseOverIfNext()
-			if err2 != nil {
-				return nil, err2
-			}
 		}
 		return fc, nil
 	}
@@ -1930,33 +1917,8 @@ func (p *Parser) parseFuncCallAfterIdent(name lexer.Token) (ast.Expr, error) {
 	if !p.match(lexer.TokRParen) {
 		return nil, p.errorf("expected ')'")
 	}
-	var err error
-	fc.Over, err = p.parseOverIfNext()
-	if err != nil {
+	if err := p.parseFuncPostClauses(fc); err != nil {
 		return nil, err
-	}
-	// FILTER (WHERE <expr>) clause.
-	if p.matchKeyword("FILTER") {
-		if !p.match(lexer.TokLParen) {
-			return nil, p.errorf("expected '(' after FILTER")
-		}
-		if !p.matchKeyword("WHERE") {
-			return nil, p.errorf("expected WHERE in FILTER clause")
-		}
-		filterExpr, err := p.parseExpr(0)
-		if err != nil {
-			return nil, err
-		}
-		if !p.match(lexer.TokRParen) {
-			return nil, p.errorf("expected ')' after FILTER clause")
-		}
-		fc.Filter = filterExpr
-		// FILTER may be followed by OVER.
-		var err2 error
-		fc.Over, err2 = p.parseOverIfNext()
-		if err2 != nil {
-			return nil, err2
-		}
 	}
 	return fc, nil
 }
@@ -2034,16 +1996,15 @@ func infixBP(tk lexer.Token) int {
 			return bpOr
 		case "AND":
 			return bpAnd
-		case "IS", "IN", "LIKE", "GLOB", "BETWEEN", "MATCH":
-			return bpCompare
-		case "NOT":
-			// Only as part of NOT IN / NOT LIKE; we still return compare BP.
-			return bpCompare
+		case "IS", "IN", "LIKE", "GLOB", "BETWEEN", "MATCH", "NOT":
+			return bpEqual
 		}
 		return bpNone
 	}
 	switch tk.Kind {
-	case lexer.TokEQ, lexer.TokNE, lexer.TokLT, lexer.TokLE, lexer.TokGT, lexer.TokGE:
+	case lexer.TokEQ, lexer.TokNE:
+		return bpEqual
+	case lexer.TokLT, lexer.TokLE, lexer.TokGT, lexer.TokGE:
 		return bpCompare
 	case lexer.TokAmpersand, lexer.TokPipe, lexer.TokLShift, lexer.TokRShift:
 		return bpBit
@@ -2051,9 +2012,7 @@ func infixBP(tk lexer.Token) int {
 		return bpAdd
 	case lexer.TokStar, lexer.TokSlash, lexer.TokPercent:
 		return bpMul
-	case lexer.TokArrow, lexer.TokArrowText:
-		return bpUnary // high precedence for JSON path
-	case lexer.TokPipePipe:
+	case lexer.TokArrow, lexer.TokArrowText, lexer.TokPipePipe:
 		return bpConcat
 	}
 	return bpNone
@@ -2136,9 +2095,22 @@ func (p *Parser) parseDetach() (ast.Stmt, error) {
 	return &ast.DetachStmt{Name: nameTk.Value}, nil
 }
 
-func (p *Parser) peek() lexer.Token { return p.l.Peek() }
+func (p *Parser) peek() lexer.Token {
+	if len(p.pushed) > 0 {
+		return p.pushed[len(p.pushed)-1]
+	}
+	return p.l.Peek()
+}
 func (p *Parser) consume() lexer.Token {
+	if len(p.pushed) > 0 {
+		tk := p.pushed[len(p.pushed)-1]
+		p.pushed = p.pushed[:len(p.pushed)-1]
+		return tk
+	}
 	return p.l.Next()
+}
+func (p *Parser) pushBack(tk lexer.Token) {
+	p.pushed = append(p.pushed, tk)
 }
 func (p *Parser) match(k lexer.Kind) bool {
 	if p.peek().Kind == k {

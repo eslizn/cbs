@@ -118,14 +118,14 @@ var _ vfs.File = (*File)(nil)
 // rather than from FileSize, so reporting block-aligned size here is fine
 // for the read path.
 func (f *File) FileSize(ctx context.Context) (int64, error) {
-	if f.closed {
-		return 0, vfs.ErrFileClosed
-	}
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.closed {
+		return 0, vfs.ErrFileClosed
+	}
 	if f.sizeKnown {
 		return f.logicalSize, nil
 	}
@@ -137,21 +137,27 @@ func (f *File) FileSize(ctx context.Context) (int64, error) {
 // blocks the range crosses. Dirty blocks (this transaction's writes that
 // have not yet been Sync'd) shadow the cached / cloud copy.
 func (f *File) ReadAt(ctx context.Context, p []byte, off int64) (int, error) {
-	if f.closed {
-		return 0, vfs.ErrFileClosed
-	}
 	if err := ctx.Err(); err != nil {
 		return 0, err
-	}
-	if len(p) == 0 {
-		return 0, nil
 	}
 	if off < 0 {
 		return 0, errors.New("cbs: negative offset")
 	}
 
-	bs := int64(f.snap.Manifest.BlockSize)
-	totalSize := f.totalSize()
+	f.mu.Lock()
+	if f.closed {
+		f.mu.Unlock()
+		return 0, vfs.ErrFileClosed
+	}
+	if len(p) == 0 {
+		f.mu.Unlock()
+		return 0, nil
+	}
+	snap := f.snap
+	bs := int64(snap.Manifest.BlockSize)
+	totalSize := f.totalSizeLocked(snap)
+	f.mu.Unlock()
+
 	if off >= totalSize {
 		return 0, nil
 	}
@@ -171,22 +177,27 @@ func (f *File) ReadAt(ctx context.Context, p []byte, off int64) (int, error) {
 			toCopy = end - cur
 		}
 
-		// Dirty wins.
+		// Dirty wins; copy under f.mu to avoid racing with concurrent WriteAt.
 		f.mu.Lock()
 		dbuf, isDirty := f.dirty[blockIdx]
-		f.mu.Unlock()
 		if isDirty {
 			copy(p[written:written+int(toCopy)], dbuf[blockOff:blockOff+toCopy])
+			f.mu.Unlock()
 			written += int(toCopy)
 			cur += toCopy
 			continue
 		}
+		f.mu.Unlock()
 
-		blocks := f.snap.DB.BlocksOrig
+		blocks := snap.DB.BlocksOrig
 		if int(blockIdx) >= len(blocks) {
-			break
+			// Sparse/grown block beyond manifest: zero-fill up to logical EOF.
+			clear(p[written : written+int(toCopy)])
+			written += int(toCopy)
+			cur += toCopy
+			continue
 		}
-		ref, err := f.snap.Cache.GetBlock(ctx, blocks[blockIdx], false)
+		ref, err := snap.Cache.GetBlock(ctx, blocks[blockIdx], false)
 		if err != nil {
 			return written, err
 		}
@@ -205,13 +216,11 @@ func (f *File) ReadAt(ctx context.Context, p []byte, off int64) (int, error) {
 	return written, nil
 }
 
-// totalSize returns the larger of the manifest-derived and the writer-
-// extended size.
-func (f *File) totalSize() int64 {
-	bs := int64(f.snap.Manifest.BlockSize)
-	manSize := bs * int64(len(f.snap.DB.BlocksOrig))
-	f.mu.Lock()
-	defer f.mu.Unlock()
+// totalSizeLocked returns the larger of the manifest-derived and the writer-
+// extended size. Caller must hold f.mu.
+func (f *File) totalSizeLocked(snap *Snapshot) int64 {
+	bs := int64(snap.Manifest.BlockSize)
+	manSize := bs * int64(len(snap.DB.BlocksOrig))
 	if f.sizeKnown {
 		return f.logicalSize
 	}
@@ -231,9 +240,6 @@ func (f *File) totalSize() int64 {
 // WriteAt records p at logical offset off into per-block dirty buffers.
 // The bytes are held in memory until Sync(SyncFull) uploads them.
 func (f *File) WriteAt(ctx context.Context, p []byte, off int64) (int, error) {
-	if f.closed {
-		return 0, vfs.ErrFileClosed
-	}
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
@@ -243,11 +249,20 @@ func (f *File) WriteAt(ctx context.Context, p []byte, off int64) (int, error) {
 	if off < 0 {
 		return 0, errors.New("cbs: negative offset")
 	}
+
+	f.mu.Lock()
+	if f.closed {
+		f.mu.Unlock()
+		return 0, vfs.ErrFileClosed
+	}
 	if len(p) == 0 {
+		f.mu.Unlock()
 		return 0, nil
 	}
+	snap := f.snap
+	f.mu.Unlock()
 
-	bs := int64(f.snap.Manifest.BlockSize)
+	bs := int64(snap.Manifest.BlockSize)
 	written := 0
 	cur := off
 	end := off + int64(len(p))
@@ -260,11 +275,13 @@ func (f *File) WriteAt(ctx context.Context, p []byte, off int64) (int, error) {
 			toCopy = end - cur
 		}
 
-		dbuf, err := f.acquireDirty(ctx, blockIdx)
+		dbuf, err := f.acquireDirty(ctx, snap, blockIdx)
 		if err != nil {
 			return written, err
 		}
+		f.mu.Lock()
 		copy(dbuf[blockOff:blockOff+toCopy], p[written:written+int(toCopy)])
+		f.mu.Unlock()
 
 		written += int(toCopy)
 		cur += toCopy
@@ -285,7 +302,7 @@ func (f *File) WriteAt(ctx context.Context, p []byte, off int64) (int, error) {
 
 // acquireDirty returns the dirty buffer for blockIdx, materialising it on
 // first touch. New blocks beyond the current EOF are zero-filled.
-func (f *File) acquireDirty(ctx context.Context, blockIdx int64) ([]byte, error) {
+func (f *File) acquireDirty(ctx context.Context, snap *Snapshot, blockIdx int64) ([]byte, error) {
 	f.mu.Lock()
 	if buf, ok := f.dirty[blockIdx]; ok {
 		f.mu.Unlock()
@@ -293,14 +310,14 @@ func (f *File) acquireDirty(ctx context.Context, blockIdx int64) ([]byte, error)
 	}
 	f.mu.Unlock()
 
-	bs := int(f.snap.Manifest.BlockSize)
+	bs := int(snap.Manifest.BlockSize)
 	buf := make([]byte, bs)
 
 	// Seed with the current cached / cloud bytes so partial-block writes
 	// preserve unchanged regions.
-	blocks := f.snap.DB.BlocksOrig
+	blocks := snap.DB.BlocksOrig
 	if int(blockIdx) < len(blocks) {
-		ref, err := f.snap.Cache.GetBlock(ctx, blocks[blockIdx], false)
+		ref, err := snap.Cache.GetBlock(ctx, blocks[blockIdx], false)
 		if err != nil {
 			return nil, err
 		}
@@ -324,9 +341,6 @@ func (f *File) acquireDirty(ctx context.Context, blockIdx int64) ([]byte, error)
 // blocks; growing leaves the new bytes zero (subsequent ReadAt fills with
 // zeros for blocks past existing manifest entries).
 func (f *File) Truncate(ctx context.Context, size int64) error {
-	if f.closed {
-		return vfs.ErrFileClosed
-	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -336,10 +350,13 @@ func (f *File) Truncate(ctx context.Context, size int64) error {
 	if size < 0 {
 		return errors.New("cbs: negative truncate size")
 	}
-	bs := int64(f.snap.Manifest.BlockSize)
 
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.closed {
+		return vfs.ErrFileClosed
+	}
+	bs := int64(f.snap.Manifest.BlockSize)
 	f.logicalSize = size
 	f.sizeKnown = true
 	// Discard dirty blocks past the new EOF (rounded up to next block).
@@ -349,6 +366,12 @@ func (f *File) Truncate(ctx context.Context, size int64) error {
 			delete(f.dirty, bidx)
 		}
 	}
+	// If shrinking into the middle of an existing dirty block, zero its tail.
+	if tailOff := size % bs; tailOff != 0 {
+		if dbuf, ok := f.dirty[size/bs]; ok {
+			clear(dbuf[tailOff:])
+		}
+	}
 	return nil
 }
 
@@ -356,11 +379,14 @@ func (f *File) Truncate(ctx context.Context, size int64) error {
 // (SyncNormal / SyncDataOnly) is a no-op: the upload protocol is "all or
 // nothing" at SyncFull boundaries.
 func (f *File) Sync(ctx context.Context, flags vfs.SyncFlags) error {
-	if f.closed {
-		return vfs.ErrFileClosed
-	}
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	f.mu.Lock()
+	closed := f.closed
+	f.mu.Unlock()
+	if closed {
+		return vfs.ErrFileClosed
 	}
 	if f.opts.ReadOnly {
 		return nil
@@ -378,11 +404,16 @@ func (f *File) Sync(ctx context.Context, flags vfs.SyncFlags) error {
 // re-issue the work.
 func (f *File) flush(ctx context.Context) error {
 	f.mu.Lock()
+	if f.closed {
+		f.mu.Unlock()
+		return vfs.ErrFileClosed
+	}
+	snap := f.snap
 	dirty := f.dirty
 	// Compute dirty ranges before clearing the dirty map.
 	dirtyRanges := make(map[int64][2]int64, len(dirty))
 	for bidx, buf := range dirty {
-		start, end, ok := dirtyRangeForBlock(buf, f.snap, bidx)
+		start, end, ok := dirtyRangeForBlock(buf, snap, bidx)
 		if ok {
 			dirtyRanges[bidx] = [2]int64{start, end}
 		}
@@ -390,8 +421,10 @@ func (f *File) flush(ctx context.Context) error {
 	f.dirty = make(map[int64][]byte)
 	logicalSize := f.logicalSize
 	sizeKnown := f.sizeKnown
-	bs := int64(f.snap.Manifest.BlockSize)
-	curBlocks := len(f.snap.DB.BlocksOrig)
+	f.sizeKnown = false
+	f.logicalSize = 0
+	bs := int64(snap.Manifest.BlockSize)
+	curBlocks := len(snap.DB.BlocksOrig)
 	f.mu.Unlock()
 
 	// Compute target block count: enough to cover the largest dirty block
@@ -413,8 +446,8 @@ func (f *File) flush(ctx context.Context) error {
 	}
 
 	out, err := f.opts.Uploader.Commit(ctx, &upload.CommitInput{
-		Manifest:          f.snap.Manifest,
-		DBID:              f.snap.DB.DbID,
+		Manifest:          snap.Manifest,
+		DBID:              snap.DB.DbID,
 		Dirty:             dirty,
 		DirtyRanges:       dirtyRanges,
 		LogicalBlockCount: logicalBlocks,
@@ -426,7 +459,7 @@ func (f *File) flush(ctx context.Context) error {
 
 	// Swap snapshot. The new DB pointer must reference the cloned manifest
 	// (FindDBByID returns a stable pointer into newM.DBs).
-	newDB := out.Manifest.FindDBByID(f.snap.DB.DbID)
+	newDB := out.Manifest.FindDBByID(snap.DB.DbID)
 	if newDB == nil {
 		return errors.New("cbs: post-commit manifest is missing our db")
 	}
@@ -436,8 +469,6 @@ func (f *File) flush(ctx context.Context) error {
 		DB:       newDB,
 		Cache:    f.snap.Cache,
 	}
-	f.sizeKnown = false
-	f.logicalSize = 0
 	f.mu.Unlock()
 
 	if f.opts.OnCommit != nil {
@@ -488,13 +519,14 @@ func (f *File) SwapSnapshot(snap *Snapshot) error {
 func (f *File) dirtyRange(blockIdx int64) (int64, int64, bool) {
 	f.mu.Lock()
 	buf, ok := f.dirty[blockIdx]
+	snap := f.snap
 	f.mu.Unlock()
 	if !ok {
 		return 0, 0, false
 	}
 
-	bs := int64(f.snap.Manifest.BlockSize)
-	blocks := f.snap.DB.BlocksOrig
+	bs := int64(snap.Manifest.BlockSize)
+	blocks := snap.DB.BlocksOrig
 
 	// If block is beyond original BlocksOrig, the whole block is new.
 	if int(blockIdx) >= len(blocks) {
@@ -574,21 +606,21 @@ func (f *File) DeviceCharacteristics() vfs.DeviceFlags {
 // cross-process / cross-writer coordination, so this is purely a
 // session-local state record.
 func (f *File) Lock(ctx context.Context, level vfs.LockLevel) error {
-	if f.closed {
-		return vfs.ErrFileClosed
-	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.closed {
+		return vfs.ErrFileClosed
+	}
 	if level <= f.lockLevel {
 		return nil
 	}
 	if level > f.lockLevel+1 && f.lockLevel != vfs.NoLock {
 		return vfs.ErrInvalidLockTrans
 	}
-	if level == vfs.SharedLock && f.lockLevel < vfs.SharedLock {
+	if level >= vfs.SharedLock && f.lockLevel < vfs.SharedLock {
 		if lifecycle, ok := f.snap.Cache.(cache.ReadLifecycle); ok {
 			if err := lifecycle.BeginRead(ctx); err != nil {
 				return err
@@ -601,11 +633,11 @@ func (f *File) Lock(ctx context.Context, level vfs.LockLevel) error {
 
 // Unlock downgrades the lock to level. level must be ≤ current level.
 func (f *File) Unlock(ctx context.Context, level vfs.LockLevel) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if f.closed {
 		return vfs.ErrFileClosed
 	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
 	if level > f.lockLevel {
 		return vfs.ErrInvalidLockTrans
 	}
@@ -628,14 +660,13 @@ func (f *File) Close() error {
 	if f.closed {
 		return nil
 	}
+	f.closed = true
+	var endErr error
 	if f.lockLevel >= vfs.SharedLock {
 		if lifecycle, ok := f.snap.Cache.(cache.ReadLifecycle); ok {
-			if err := lifecycle.EndRead(context.Background()); err != nil {
-				return err
-			}
+			endErr = lifecycle.EndRead(context.Background())
 		}
 		f.lockLevel = vfs.NoLock
 	}
-	f.closed = true
-	return nil
+	return endErr
 }

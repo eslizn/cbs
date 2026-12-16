@@ -205,6 +205,7 @@ func (l *Lexer) scanBlobLiteral(startPos, startLine, startCol int) Token {
 	hexStart := l.pos
 	for l.pos < len(l.src) && l.src[l.pos] != '\'' {
 		if !isHex(l.src[l.pos]) {
+			l.advance()
 			return l.errorTok("invalid hex digit in blob literal", startPos, startLine, startCol)
 		}
 		l.advance()
@@ -380,6 +381,7 @@ func (l *Lexer) scanPunctOrOp(startPos, startLine, startCol int) Token {
 		}
 		return l.errorTok("unexpected '!'", startPos, startLine, startCol)
 	}
+	l.advance()
 	return l.errorTok("unexpected character "+string(c), startPos, startLine, startCol)
 }
 

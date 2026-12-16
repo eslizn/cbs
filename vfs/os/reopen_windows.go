@@ -37,6 +37,7 @@ func (f *File) Reopen() error {
 	f.writeFd = fd
 	// Reader-pool fds point at the old file; drop them (re-opened lazily).
 	f.poolMu.Lock()
+	f.poolGen++
 	for _, old := range f.pool {
 		_ = old.Close()
 	}

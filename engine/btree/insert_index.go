@@ -139,7 +139,7 @@ func (in *IndexInserter) Insert(ctx context.Context, payload []byte) error {
 		}
 
 		dividerPayload, rightChild, err = in.splitInteriorIndex(ctx, parentPgno,
-			dividerPayload, rightChild)
+			leftChild, dividerPayload, rightChild)
 		if err != nil {
 			return fmt.Errorf("splitInteriorIndex parent=%d: %w", parentPgno, err)
 		}
@@ -238,6 +238,16 @@ func (in *IndexInserter) insertIntoLeafIndexNoSplit(ctx context.Context, leafPgn
 	totalPayload := uint32(len(payload))
 	cellSize, overflowBytes := format.IndexLeafCellSize(totalPayload, in.PageSize, in.Reserved)
 
+	pb := format.LoadPageBuilder(bt, dirty)
+	if pb.FreeSpace() < int(cellSize)+2 {
+		if err := pb.Defragment(in.PageSize, in.Reserved); err != nil {
+			return err
+		}
+		if pb.FreeSpace() < int(cellSize)+2 {
+			return ErrPageFull
+		}
+	}
+
 	var (
 		inlineBytes       []byte
 		firstOverflowPgno uint32
@@ -255,15 +265,6 @@ func (in *IndexInserter) insertIntoLeafIndexNoSplit(ctx context.Context, leafPgn
 		firstOverflowPgno = fp
 	}
 
-	pb := format.LoadPageBuilder(bt, dirty)
-	if pb.FreeSpace() < int(cellSize)+2 {
-		if err := pb.Defragment(in.PageSize, in.Reserved); err != nil {
-			return err
-		}
-		if pb.FreeSpace() < int(cellSize)+2 {
-			return ErrPageFull
-		}
-	}
 	cw := format.EncodeIndexLeafCell(uint64(totalPayload), inlineBytes, firstOverflowPgno)
 	if int(cellSize) != len(cw.Bytes) {
 		return errors.New("btree: index leaf cell size estimate mismatch")
@@ -408,13 +409,15 @@ func (in *IndexInserter) splitLeafIndex(ctx context.Context, oldPgno pager.PageN
 	copy(entries[idx+1:], entries[idx:])
 	entries[idx] = newEntry
 
-	mid := len(entries) / 2
-	if mid == 0 && len(entries) >= 2 {
-		mid = 1
-	}
-	if mid == 0 || mid >= len(entries) {
+	if len(entries) < 2 {
 		return nil, 0, errors.New("btree: cannot split single-cell index page")
 	}
+	sizes := make([]int, len(entries))
+	for i, e := range entries {
+		csz, _ := format.IndexLeafCellSize(e.payloadSize, in.PageSize, in.Reserved)
+		sizes[i] = int(csz)
+	}
+	mid := chooseByteSplit(sizes, true, int(in.PageSize-in.Reserved)-8)
 
 	// SQLite index B-Tree split: the median entry is LIFTED out of the
 	// leaves to become the parent's divider cell. Left leaf keeps
@@ -425,15 +428,21 @@ func (in *IndexInserter) splitLeafIndex(ctx context.Context, oldPgno pager.PageN
 	left := entries[:mid]
 	right := entries[mid+1:]
 
-	// Re-init old leaf.
-	for j := range dirty {
-		dirty[j] = 0
+	// If the lifted divider had a leaf overflow chain, free it now (the
+	// parent will allocate its own interior overflow chain if needed).
+	if dividerEntry.overflowFirst != 0 {
+		if err := freeOverflowPages(ctx, in.Tx, dividerEntry.overflowFirst); err != nil {
+			return nil, 0, err
+		}
 	}
+
+	// Re-init old leaf (preserving page-1 header if oldPgno == 1).
+	clear(dirty[hdrOff:])
 	pbOld, err := format.NewLeafPage(format.LeafIndex, dirty, uint32(oldPgno))
 	if err != nil {
 		return nil, 0, err
 	}
-	if err := in.rewriteLeafEntries(ctx, pbOld, left, oldPgno); err != nil {
+	if err := in.rewriteLeafEntries(ctx, pbOld, left, oldPgno, false); err != nil {
 		return nil, 0, err
 	}
 
@@ -441,7 +450,7 @@ func (in *IndexInserter) splitLeafIndex(ctx context.Context, oldPgno pager.PageN
 	if err != nil {
 		return nil, 0, err
 	}
-	if err := in.rewriteLeafEntries(ctx, pbNew, right, newLeafPgno); err != nil {
+	if err := in.rewriteLeafEntries(ctx, pbNew, right, newLeafPgno, true); err != nil {
 		return nil, 0, err
 	}
 
@@ -453,7 +462,7 @@ func (in *IndexInserter) splitLeafIndex(ctx context.Context, oldPgno pager.PageN
 
 // rewriteLeafEntries re-emits entries into pb, reusing existing overflow
 // chains where present and allocating fresh chains for new entries.
-func (in *IndexInserter) rewriteLeafEntries(ctx context.Context, pb *format.PageBuilder, entries []entry, parentPgno pager.PageNo) error {
+func (in *IndexInserter) rewriteLeafEntries(ctx context.Context, pb *format.PageBuilder, entries []entry, parentPgno pager.PageNo, moved bool) error {
 	for i, e := range entries {
 		var (
 			inlineBytes       []byte
@@ -463,10 +472,14 @@ func (in *IndexInserter) rewriteLeafEntries(ctx context.Context, pb *format.Page
 			// Existing cell: reuse its overflow chain and inline slice.
 			inlineBytes = e.inlineBytes
 			firstOverflowPgno = e.overflowFirst
+			if moved {
+				if err := in.Tx.PtrmapSet(ctx, pager.PageNo(firstOverflowPgno), pager.PtrmapOverflow1, uint32(parentPgno)); err != nil {
+					return err
+				}
+			}
 		} else {
 			// New (or previously fully-inline) cell: recompute the split.
-			cellSize, overflowBytes := format.IndexLeafCellSize(e.payloadSize, in.PageSize, in.Reserved)
-			_ = cellSize
+			_, overflowBytes := format.IndexLeafCellSize(e.payloadSize, in.PageSize, in.Reserved)
 			if overflowBytes == 0 {
 				inlineBytes = e.fullPayload
 			} else {
@@ -517,10 +530,11 @@ func (in *IndexInserter) growRootIndex(ctx context.Context, oldRootPgno pager.Pa
 		return err
 	}
 	copy(xRaw, oldRootDirty)
-
-	for j := range oldRootDirty {
-		oldRootDirty[j] = 0
+	if err := updateMovedPageChildPtrmaps(ctx, in.Tx, xPgno, xRaw, in.PageSize, in.Reserved); err != nil {
+		return err
 	}
+
+	clear(oldRootDirty)
 	pbRoot, err := newInteriorPage(format.InteriorIndex, oldRootDirty, uint32(oldRootPgno))
 	if err != nil {
 		return err
@@ -529,7 +543,7 @@ func (in *IndexInserter) growRootIndex(ctx context.Context, oldRootPgno pager.Pa
 		return err
 	}
 
-	cellSize, overflow := format.IndexInteriorCellSize(uint32(len(dividerPayload)), in.PageSize, in.Reserved)
+	_, overflow := format.IndexInteriorCellSize(uint32(len(dividerPayload)), in.PageSize, in.Reserved)
 	var (
 		inline    []byte
 		firstOvfl uint32
@@ -546,9 +560,6 @@ func (in *IndexInserter) growRootIndex(ctx context.Context, oldRootPgno pager.Pa
 		}
 		firstOvfl = fp
 	}
-	if pbRoot.FreeSpace() < int(cellSize)+2 {
-		return errors.New("btree: index root grow: divider does not fit fresh page")
-	}
 	cw := format.EncodeIndexInteriorCell(uint32(xPgno), uint64(len(dividerPayload)), inline, firstOvfl)
 	if err := pbRoot.InsertLeafCell(0, cw.Bytes); err != nil {
 		return err
@@ -564,10 +575,11 @@ func (in *IndexInserter) growRootIndex(ctx context.Context, oldRootPgno pager.Pa
 }
 
 // splitInteriorIndex splits a full InteriorIndex page at parentPgno that
-// needs to accommodate a new divider cell (≤dividerPayload> → newChild).
+// needs to accommodate a split of oldChildPgno into (oldChildPgno, newChild)
+// separated by dividerPayload.
 // Returns the middle entry's payload (which becomes the divider for the
 // next level up) and the new sibling's pgno.
-func (in *IndexInserter) splitInteriorIndex(ctx context.Context, parentPgno pager.PageNo,
+func (in *IndexInserter) splitInteriorIndex(ctx context.Context, parentPgno, oldChildPgno pager.PageNo,
 	dividerPayload []byte, newChild pager.PageNo) ([]byte, pager.PageNo, error) {
 
 	dirty, err := in.Tx.DirtyPage(ctx, parentPgno)
@@ -589,78 +601,82 @@ func (in *IndexInserter) splitInteriorIndex(ctx context.Context, parentPgno page
 	fetch := func(p uint32) ([]byte, error) {
 		return in.Tx.AsReader().ReadPage(ctx, pager.PageNo(p))
 	}
-	_ = usable
 
-	var entries []idxInteriorEntry
-	// Collect existing cells.
+	wasRightMost := bt.RightMost == uint32(oldChildPgno)
+	foundIdx := -1
+	entries := make([]idxInteriorEntry, 0, int(bt.CellCount)+1)
+	// Collect existing cells. Only the lifted divider needs its full payload
+	// assembled; left/right cells keep their existing inline bytes and overflow
+	// chains untouched.
 	for i := 0; i < int(bt.CellCount); i++ {
 		cb, err := bt.CellSlice(i)
 		if err != nil {
 			return nil, 0, fmt.Errorf("splitInteriorIndex cell %d/%d on page %d: %w (parentPgno=%d)", i, bt.CellCount, parentPgno, err, parentPgno)
 		}
-		cell, n, err := format.DecodeIndexInteriorCell(cb, pageSize, reserved)
+		cell, _, err := format.DecodeIndexInteriorCell(cb, pageSize, reserved)
 		if err != nil {
 			return nil, 0, fmt.Errorf("splitInteriorIndex decode cell %d/%d on page %d: %w", i, bt.CellCount, parentPgno, err)
 		}
-		_ = n
 		inlineCopy := make([]byte, len(cell.InlinePayload))
 		copy(inlineCopy, cell.InlinePayload)
-		full, err := format.AssemblePayload(fetch, inlineCopy,
-			cell.OverflowFirstPage, int(cell.PayloadSize), usable)
-		if err != nil {
-			return nil, 0, err
+		lc := cell.LeftChild
+		if !wasRightMost && lc == uint32(oldChildPgno) {
+			foundIdx = i
+			// The existing cell's LeftChild now points to the right half of
+			// the split child; the new divider cell inserted before it owns
+			// oldChildPgno.
+			lc = uint32(newChild)
 		}
 		entries = append(entries, idxInteriorEntry{
 			payloadSize:       cell.PayloadSize,
-			fullPayload:       full,
 			inlineBytes:       inlineCopy,
 			overflowFirstPgno: cell.OverflowFirstPage,
-			leftChild:         cell.LeftChild,
+			leftChild:         lc,
 		})
 	}
 
-	// Add the new divider cell (leftChild = dividerChild from below, payload = dividerPayload).
+	// Build the new divider entry pointing left at oldChildPgno. Its overflow
+	// chain (if any) is allocated after picking the split point so we know its
+	// owning page (parentPgno vs newPgno) and avoid allocating if lifted.
 	newEntry := idxInteriorEntry{
 		fullPayload: append([]byte(nil), dividerPayload...),
 		payloadSize: uint64(len(dividerPayload)),
-		leftChild:   uint32(newChild),
+		leftChild:   uint32(oldChildPgno),
+		isNew:       true,
 	}
-	// The divider may itself overflow the interior inline capacity;
-	// allocate its overflow chain up front so writeInteriorIndexPage can
-	// encode the cell with a real overflow pointer (matching
-	// placeDividerOnParentIndex).
-	_, overflow := format.IndexInteriorCellSize(uint32(len(dividerPayload)), in.PageSize, in.Reserved)
-	if overflow == 0 {
-		newEntry.inlineBytes = append([]byte(nil), dividerPayload...)
-	} else {
-		inlineLen, _ := format.PayloadSplit(format.InteriorIndex, in.PageSize, in.Reserved, uint32(len(dividerPayload)))
-		newEntry.inlineBytes = append([]byte(nil), dividerPayload[:inlineLen]...)
-		fp, err := writeOverflowChain(ctx, in.Tx, dividerPayload[inlineLen:], in.PageSize, in.Reserved, uint32(parentPgno))
-		if err != nil {
-			return nil, 0, err
-		}
-		newEntry.overflowFirstPgno = fp
-	}
-	// Insert in record order using CompareRecords.
-	rec, _, _ := format.DecodeRecord(dividerPayload)
-	insertPos := 0
-	for ; insertPos < len(entries); insertPos++ {
-		er, _, _ := format.DecodeRecord(entries[insertPos].fullPayload)
-		if CompareRecords(rec, er, in.KeySpecs) < 0 {
-			break
-		}
-	}
-	entries = append(entries, idxInteriorEntry{})
-	copy(entries[insertPos+1:], entries[insertPos:])
-	entries[insertPos] = newEntry
 
-	mid := len(entries) / 2
-	if mid == 0 && len(entries) >= 2 {
-		mid = 1
+	newRightMost := bt.RightMost
+	if wasRightMost {
+		entries = append(entries, newEntry)
+		newRightMost = uint32(newChild)
+	} else {
+		insertPos := foundIdx
+		if insertPos < 0 {
+			return nil, 0, errors.New("btree: parent does not reference split index child")
+		}
+		entries = append(entries, idxInteriorEntry{})
+		copy(entries[insertPos+1:], entries[insertPos:])
+		entries[insertPos] = newEntry
 	}
+
+	sizes := make([]int, len(entries))
+	for i, e := range entries {
+		csz, _ := format.IndexInteriorCellSize(uint32(e.payloadSize), pageSize, reserved)
+		sizes[i] = int(csz)
+	}
+	mid := chooseByteSplit(sizes, true, usable-12)
 	divider := entries[mid]
 	left := entries[:mid]
 	right := entries[mid+1:]
+
+	if !divider.isNew {
+		full, err := format.AssemblePayload(fetch, divider.inlineBytes,
+			divider.overflowFirstPgno, int(divider.payloadSize), usable)
+		if err != nil {
+			return nil, 0, err
+		}
+		divider.fullPayload = full
+	}
 
 	// Allocate new sibling page.
 	newPgno, newRaw, err := in.Tx.Allocate(ctx)
@@ -668,10 +684,62 @@ func (in *IndexInserter) splitInteriorIndex(ctx context.Context, parentPgno page
 		return nil, 0, err
 	}
 
+	// Materialize inline/overflow for the newly inserted entry on whichever
+	// page it landed on (or skip if it was lifted as divider).
+	materialize := func(list []idxInteriorEntry, ownerPgno pager.PageNo, moved bool) error {
+		for i := range list {
+			e := &list[i]
+			if e.isNew {
+				_, ov := format.IndexInteriorCellSize(uint32(e.payloadSize), pageSize, reserved)
+				if ov == 0 {
+					e.inlineBytes = e.fullPayload
+				} else {
+					inlineLen, _ := format.PayloadSplit(format.InteriorIndex, pageSize, reserved, uint32(e.payloadSize))
+					e.inlineBytes = e.fullPayload[:inlineLen]
+					fp, err := writeOverflowChain(ctx, in.Tx, e.fullPayload[inlineLen:], pageSize, reserved, uint32(ownerPgno))
+					if err != nil {
+						return err
+					}
+					e.overflowFirstPgno = fp
+				}
+			} else if moved && e.overflowFirstPgno != 0 {
+				if err := in.Tx.PtrmapSet(ctx, pager.PageNo(e.overflowFirstPgno), pager.PtrmapOverflow1, uint32(ownerPgno)); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	if err := materialize(left, parentPgno, false); err != nil {
+		return nil, 0, err
+	}
+	if err := materialize(right, newPgno, true); err != nil {
+		return nil, 0, err
+	}
+	if !divider.isNew && divider.overflowFirstPgno != 0 {
+		if err := freeOverflowPages(ctx, in.Tx, divider.overflowFirstPgno); err != nil {
+			return nil, 0, err
+		}
+	}
+
 	// Rewrite old page with left half; rightMost = divider.leftChild.
-	writeInteriorIndexPage(dirty, uint32(parentPgno), divider.leftChild, left, in.PageSize, in.Reserved)
-	// New page with right half; rightMost = old rightMost.
-	writeInteriorIndexPage(newRaw, uint32(newPgno), bt.RightMost, right, in.PageSize, in.Reserved)
+	writeInteriorIndexPage(dirty, uint32(parentPgno), divider.leftChild, left, pageSize, reserved)
+	// New page with right half; rightMost = newRightMost.
+	writeInteriorIndexPage(newRaw, uint32(newPgno), newRightMost, right, pageSize, reserved)
+
+	// Update ptrmap for children now owned by parentPgno (newChild if it landed on left)
+	// and all children moved to newPgno.
+	if err := in.Tx.PtrmapSet(ctx, newChild, pager.PtrmapBTree, uint32(parentPgno)); err != nil {
+		return nil, 0, err
+	}
+	for _, c := range right {
+		if err := in.Tx.PtrmapSet(ctx, pager.PageNo(c.leftChild), pager.PtrmapBTree, uint32(newPgno)); err != nil {
+			return nil, 0, err
+		}
+	}
+	if err := in.Tx.PtrmapSet(ctx, pager.PageNo(newRightMost), pager.PtrmapBTree, uint32(newPgno)); err != nil {
+		return nil, 0, err
+	}
 
 	// The right half lives on the new page; the next level up must
 	// reference it (the divider's left child remains the boundary child).
@@ -685,6 +753,7 @@ type idxInteriorEntry struct {
 	inlineBytes       []byte
 	overflowFirstPgno uint32
 	leftChild         uint32
+	isNew             bool
 }
 
 // writeInteriorIndexPage fills a raw page buffer with an InteriorIndex
@@ -696,11 +765,9 @@ func writeInteriorIndexPage(raw []byte, pgno uint32, rightMost uint32,
 	if pgno == 1 {
 		hdrOff = int(format.HeaderSize)
 	}
-	for i := range raw {
-		raw[i] = 0
-	}
-	ps := uint32(len(raw))
-	csb := ps
+	clear(raw[hdrOff:])
+	usable := uint32(len(raw)) - reserved
+	csb := usable
 	if csb == 65536 {
 		csb = 0
 	}
@@ -715,7 +782,7 @@ func writeInteriorIndexPage(raw []byte, pgno uint32, rightMost uint32,
 	raw[hdrOff+10] = byte(rightMost >> 8)
 	raw[hdrOff+11] = byte(rightMost)
 
-	contentStart := int(ps)
+	contentStart := int(usable)
 	ptrStart := hdrOff + 12
 	ptrs := make([]uint16, cellCount)
 	for i := len(cells) - 1; i >= 0; i-- {
@@ -744,7 +811,7 @@ func writeInteriorIndexPage(raw []byte, pgno uint32, rightMost uint32,
 // parent that already exists. Case A: oldLeaf is parent's rightMost — the
 // divider becomes a new tail cell and rightMost moves to newSibling. Case
 // B: oldLeaf is referenced by an interior cell — that cell is replaced by
-// two cells (divider + old-cell rowered onto newSibling).
+// two cells (divider + old-cell lowered onto newSibling).
 func (in *IndexInserter) placeDividerOnParentIndex(ctx context.Context, parentPgno, oldLeafPgno pager.PageNo, dividerPayload []byte, newSiblingPgno pager.PageNo) error {
 	dirty, err := in.Tx.DirtyPage(ctx, parentPgno)
 	if err != nil {
@@ -764,15 +831,15 @@ func (in *IndexInserter) placeDividerOnParentIndex(ctx context.Context, parentPg
 
 	pageSize := in.PageSize
 	reserved := in.Reserved
+	dividerCellSize, dividerOverflow := format.IndexInteriorCellSize(uint32(len(dividerPayload)), pageSize, reserved)
 
-	// Encode helper for a divider cell.
-	encodeDivider := func(leftChild uint32) (format.CellWriter, uint32, error) {
-		cellSize, overflow := format.IndexInteriorCellSize(uint32(len(dividerPayload)), pageSize, reserved)
+	// Encode helper for a divider cell (only called once room is guaranteed).
+	encodeDivider := func(leftChild uint32) (format.CellWriter, error) {
 		var (
 			inline    []byte
 			firstOvfl uint32
 		)
-		if overflow == 0 {
+		if dividerOverflow == 0 {
 			inline = dividerPayload
 		} else {
 			inlineLen, _ := format.PayloadSplit(format.InteriorIndex, pageSize, reserved, uint32(len(dividerPayload)))
@@ -780,27 +847,27 @@ func (in *IndexInserter) placeDividerOnParentIndex(ctx context.Context, parentPg
 			tail := dividerPayload[inlineLen:]
 			fp, err := writeOverflowChain(ctx, in.Tx, tail, pageSize, reserved, uint32(parentPgno))
 			if err != nil {
-				return format.CellWriter{}, 0, err
+				return format.CellWriter{}, err
 			}
 			firstOvfl = fp
 		}
-		return format.EncodeIndexInteriorCell(leftChild, uint64(len(dividerPayload)), inline, firstOvfl), cellSize, nil
+		return format.EncodeIndexInteriorCell(leftChild, uint64(len(dividerPayload)), inline, firstOvfl), nil
 	}
 
 	pb := format.LoadPageBuilder(bt, dirty)
 
 	if bt.RightMost == uint32(oldLeafPgno) {
-		cw, cellSize, err := encodeDivider(uint32(oldLeafPgno))
-		if err != nil {
-			return err
-		}
-		if pb.FreeSpace() < int(cellSize)+2 {
+		if pb.FreeSpace() < int(dividerCellSize)+2 {
 			if err := pb.Defragment(pageSize, reserved); err != nil {
 				return err
 			}
-			if pb.FreeSpace() < int(cellSize)+2 {
+			if pb.FreeSpace() < int(dividerCellSize)+2 {
 				return ErrParentFull
 			}
+		}
+		cw, err := encodeDivider(uint32(oldLeafPgno))
+		if err != nil {
+			return err
 		}
 		if err := pb.InsertLeafCell(int(pb.CellCount()), cw.Bytes); err != nil {
 			return err
@@ -829,29 +896,32 @@ func (in *IndexInserter) placeDividerOnParentIndex(ctx context.Context, parentPg
 		oldOverflow := cell.OverflowFirstPage
 		oldCellSize, _ := format.IndexInteriorCellSize(uint32(oldPayloadSize), pageSize, reserved)
 
+		// Verify room BEFORE mutating parentPgno or allocating overflow chains:
+		// deleting cell i reclaims oldCellSize + 2 bytes once defragmented.
+		needBoth := int(dividerCellSize) + int(oldCellSize) + 4
+		if pb.FreeSpace()+int(oldCellSize)+2 < needBoth {
+			if err := pb.Defragment(pageSize, reserved); err != nil {
+				return err
+			}
+			if pb.FreeSpace()+int(oldCellSize)+2 < needBoth {
+				return ErrParentFull
+			}
+		}
+
 		// New divider cell for oldLeaf.
-		cwDivider, dividerCellSize, err := encodeDivider(uint32(oldLeafPgno))
+		cwDivider, err := encodeDivider(uint32(oldLeafPgno))
 		if err != nil {
 			return err
 		}
 		// Rewrite the old cell to point at newSibling; overflow is reused.
 		cwOld := format.EncodeIndexInteriorCell(uint32(newSiblingPgno), oldPayloadSize, oldInline, oldOverflow)
 
-		// DeleteCell leaves the old cell's bytes as a dead gap in the
-		// middle of the content area, and InsertLeafCell only appends at
-		// the tail, so the freed bytes are unusable until defragmented.
-		// Delete first, then defragment, then check the contiguous free
-		// space against both new cells.
 		if err := pb.DeleteCell(i); err != nil {
 			return err
 		}
-		needBoth := int(dividerCellSize) + int(oldCellSize) + 4
 		if pb.FreeSpace() < needBoth {
 			if err := pb.Defragment(pageSize, reserved); err != nil {
 				return err
-			}
-			if pb.FreeSpace() < needBoth {
-				return ErrParentFull
 			}
 		}
 		if err := pb.InsertLeafCell(i, cwDivider.Bytes); err != nil {

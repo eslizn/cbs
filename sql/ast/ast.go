@@ -192,6 +192,7 @@ type InsertStmt struct {
 	Table          *TableRef
 	Cols           []string
 	Rows           [][]Expr      // each inner slice is one row's expressions, len == len(Cols)
+	DefaultValues  bool          // INSERT INTO t DEFAULT VALUES
 	Select         *SelectStmt   // INSERT ... SELECT form; non-nil means Rows is nil
 	Upsert         *UpsertClause // ON CONFLICT ... DO UPDATE
 	Returning      []ResultCol   // RETURNING clause

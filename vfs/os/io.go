@@ -22,7 +22,7 @@ func (f *File) ReadAt(ctx context.Context, p []byte, off int64) (int, error) {
 		return 0, err
 	}
 
-	fd, err := f.borrowReader(ctx)
+	fd, gen, err := f.borrowReader(ctx)
 	if err != nil {
 		return 0, err
 	}
@@ -65,10 +65,10 @@ func (f *File) ReadAt(ctx context.Context, p []byte, off int64) (int, error) {
 	if err != nil {
 		// Read error short of cancellation: the fd itself is fine
 		// (e.g. read past EOF). Return it to the pool.
-		f.returnReader(fd)
+		f.returnReader(fd, gen)
 		return n, err
 	}
-	f.returnReader(fd)
+	f.returnReader(fd, gen)
 	return n, nil
 }
 
@@ -209,8 +209,8 @@ func (f *File) FileSize(ctx context.Context) (int64, error) {
 		return 0, err
 	}
 	f.writeMu.Lock()
+	defer f.writeMu.Unlock()
 	fd := f.writeFd
-	f.writeMu.Unlock()
 	if fd == nil {
 		return 0, vfs.ErrFileClosed
 	}

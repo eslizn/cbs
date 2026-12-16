@@ -103,14 +103,28 @@ func (b *Backend) Capabilities() backend.Capabilities {
 	}
 }
 
+// escapeBlobPath URL-escapes each segment of a slash-delimited blob path.
+func escapeBlobPath(p string) string {
+	parts := strings.Split(p, "/")
+	for i, part := range parts {
+		parts[i] = url.PathEscape(part)
+	}
+	return strings.Join(parts, "/")
+}
+
 // buildRequest creates an HTTP request with the SharedKey authorization header.
-func (b *Backend) buildRequest(ctx context.Context, method, blobPath string, body io.Reader, headers map[string]string, subresources ...string) (*http.Request, error) {
-	u, err := url.Parse(b.baseURL + "/" + b.config.Container + "/" + blobPath)
+func (b *Backend) buildRequest(ctx context.Context, method, blobPath string, body io.Reader, headers map[string]string, queryParams url.Values) (*http.Request, error) {
+	escapedContainer := url.PathEscape(b.config.Container)
+	pathSuffix := "/" + escapedContainer
+	if blobPath != "" {
+		pathSuffix += "/" + escapeBlobPath(blobPath)
+	}
+	u, err := url.Parse(b.baseURL + pathSuffix)
 	if err != nil {
 		return nil, err
 	}
-	if len(subresources) > 0 {
-		u.RawQuery = strings.Join(subresources, "&")
+	if len(queryParams) > 0 {
+		u.RawQuery = queryParams.Encode()
 	}
 
 	req, err := http.NewRequestWithContext(ctx, method, u.String(), body)
@@ -118,7 +132,7 @@ func (b *Backend) buildRequest(ctx context.Context, method, blobPath string, bod
 		return nil, err
 	}
 
-	date := time.Now().UTC().Format(time.RFC1123)
+	date := time.Now().UTC().Format(http.TimeFormat)
 	req.Header.Set("x-ms-date", date)
 	req.Header.Set("x-ms-version", "2020-04-08")
 
@@ -134,7 +148,7 @@ func (b *Backend) buildRequest(ctx context.Context, method, blobPath string, bod
 	}
 
 	// Build the SharedKey authorization signature.
-	sig, err := b.signature(method, req.Header, blobPath, subresources)
+	sig, err := b.signature(method, req.Header, pathSuffix, queryParams)
 	if err != nil {
 		return nil, err
 	}
@@ -144,7 +158,7 @@ func (b *Backend) buildRequest(ctx context.Context, method, blobPath string, bod
 }
 
 // signature computes the HMAC-SHA256 SharedKey authorization string.
-func (b *Backend) signature(method string, headers http.Header, blobPath string, subresources []string) (string, error) {
+func (b *Backend) signature(method string, headers http.Header, resourcePath string, queryParams url.Values) (string, error) {
 	// CanonicalizedHeaders: all x-ms-* headers, sorted, formatted as "key:value\n".
 	msKeys := make([]string, 0)
 	for k := range headers {
@@ -153,24 +167,38 @@ func (b *Backend) signature(method string, headers http.Header, blobPath string,
 		}
 	}
 	sort.Strings(msKeys)
-	canonHeaders := ""
+	var canonHeaders strings.Builder
 	for _, k := range msKeys {
-		canonHeaders += k + ":" + strings.TrimSpace(headers.Get(k)) + "\n"
+		canonHeaders.WriteString(k)
+		canonHeaders.WriteByte(':')
+		canonHeaders.WriteString(strings.TrimSpace(headers.Get(k)))
+		canonHeaders.WriteByte('\n')
 	}
 
-	// CanonicalizedResource: /{account}/{container}/{blob}\n{subresources}
-	canonResource := "/" + b.config.AccountName + "/" + b.config.Container + "/" + blobPath
-	if len(subresources) > 0 {
-		canonResource += "\n" + strings.Join(subresources, "\n")
+	// CanonicalizedResource: /{account}{resourcePath} followed by sorted \nname:value query params.
+	var canonResource strings.Builder
+	canonResource.WriteByte('/')
+	canonResource.WriteString(b.config.AccountName)
+	canonResource.WriteString(resourcePath)
+	if len(queryParams) > 0 {
+		qKeys := make([]string, 0, len(queryParams))
+		for k := range queryParams {
+			qKeys = append(qKeys, k)
+		}
+		sort.Strings(qKeys)
+		for _, k := range qKeys {
+			vals := append([]string(nil), queryParams[k]...)
+			sort.Strings(vals)
+			canonResource.WriteByte('\n')
+			canonResource.WriteString(strings.ToLower(k))
+			canonResource.WriteByte(':')
+			canonResource.WriteString(strings.Join(vals, ","))
+		}
 	}
 
-	// content-length is derived from the body when available; for signature
-	// purposes we read it from the header (set by http.NewRequestWithContext
-	// for sized bodies like bytes.Reader). If the header is absent, derive
-	// from the known ContentLength field on the request.
 	contentLength := headers.Get("Content-Length")
 
-	stringToSign := strings.Join([]string{
+	prefix := strings.Join([]string{
 		method,
 		headers.Get("Content-Encoding"),
 		headers.Get("Content-Language"),
@@ -183,9 +211,10 @@ func (b *Backend) signature(method string, headers http.Header, blobPath string,
 		headers.Get("If-None-Match"),
 		headers.Get("If-Unmodified-Since"),
 		headers.Get("Range"),
-		canonHeaders,
-		canonResource,
 	}, "\n")
+	// Azure SharedKey spec concatenates CanonicalizedHeaders (already newline-terminated)
+	// directly before CanonicalizedResource with no blank line between them.
+	stringToSign := prefix + "\n" + canonHeaders.String() + canonResource.String()
 
 	key, err := base64.StdEncoding.DecodeString(b.config.AccountKey)
 	if err != nil {
@@ -201,7 +230,7 @@ func (b *Backend) Get(ctx context.Context, key string) (*backend.Object, error) 
 	if err := validateKey(key); err != nil {
 		return nil, err
 	}
-	req, err := b.buildRequest(ctx, http.MethodGet, b.keyOf(key), nil, nil)
+	req, err := b.buildRequest(ctx, http.MethodGet, b.keyOf(key), nil, nil, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -212,9 +241,11 @@ func (b *Backend) Get(ctx context.Context, key string) (*backend.Object, error) 
 	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusNotFound {
+		_, _ = io.Copy(io.Discard, resp.Body)
 		return nil, backend.ErrNotFound
 	}
 	if resp.StatusCode >= 300 {
+		_, _ = io.Copy(io.Discard, resp.Body)
 		return nil, fmt.Errorf("azure backend: GET returned %d", resp.StatusCode)
 	}
 
@@ -224,7 +255,10 @@ func (b *Backend) Get(ctx context.Context, key string) (*backend.Object, error) 
 	}
 
 	etag := strings.Trim(resp.Header.Get("ETag"), `"`)
-	contentLen, _ := strconv.ParseInt(resp.Header.Get("Content-Length"), 10, 64)
+	contentLen, parseErr := strconv.ParseInt(resp.Header.Get("Content-Length"), 10, 64)
+	if parseErr != nil {
+		contentLen = int64(len(body))
+	}
 	dateHeader := resp.Header.Get("Date")
 	lastModifiedHeader := resp.Header.Get("Last-Modified")
 	date, _ := http.ParseTime(dateHeader)
@@ -252,7 +286,7 @@ func (b *Backend) GetIfNoneMatch(ctx context.Context, key string, ifNoneMatch ba
 	headers := map[string]string{
 		"If-None-Match": quoteETag(string(ifNoneMatch)),
 	}
-	req, err := b.buildRequest(ctx, http.MethodGet, b.keyOf(key), nil, headers)
+	req, err := b.buildRequest(ctx, http.MethodGet, b.keyOf(key), nil, headers, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -263,12 +297,15 @@ func (b *Backend) GetIfNoneMatch(ctx context.Context, key string, ifNoneMatch ba
 	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusNotModified {
+		_, _ = io.Copy(io.Discard, resp.Body)
 		return nil, backend.ErrNotModified
 	}
 	if resp.StatusCode == http.StatusNotFound {
+		_, _ = io.Copy(io.Discard, resp.Body)
 		return nil, backend.ErrNotFound
 	}
 	if resp.StatusCode >= 300 {
+		_, _ = io.Copy(io.Discard, resp.Body)
 		return nil, fmt.Errorf("azure backend: GET (If-None-Match) returned %d", resp.StatusCode)
 	}
 
@@ -278,7 +315,10 @@ func (b *Backend) GetIfNoneMatch(ctx context.Context, key string, ifNoneMatch ba
 	}
 
 	etag := strings.Trim(resp.Header.Get("ETag"), `"`)
-	contentLen, _ := strconv.ParseInt(resp.Header.Get("Content-Length"), 10, 64)
+	contentLen, parseErr := strconv.ParseInt(resp.Header.Get("Content-Length"), 10, 64)
+	if parseErr != nil {
+		contentLen = int64(len(body))
+	}
 	dateHeader := resp.Header.Get("Date")
 	lastModifiedHeader := resp.Header.Get("Last-Modified")
 	date, _ := http.ParseTime(dateHeader)
@@ -313,7 +353,7 @@ func (b *Backend) Put(ctx context.Context, key string, body io.Reader, opts back
 	if opts.ContentType != "" {
 		headers["Content-Type"] = opts.ContentType
 	}
-	req, err := b.buildRequest(ctx, http.MethodPut, b.keyOf(key), bytes.NewReader(data), headers)
+	req, err := b.buildRequest(ctx, http.MethodPut, b.keyOf(key), bytes.NewReader(data), headers, nil)
 	if err != nil {
 		return "", err
 	}
@@ -322,6 +362,7 @@ func (b *Backend) Put(ctx context.Context, key string, body io.Reader, opts back
 		return "", err
 	}
 	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, resp.Body)
 
 	if resp.StatusCode >= 300 {
 		return "", fmt.Errorf("azure backend: PUT returned %d", resp.StatusCode)
@@ -349,7 +390,7 @@ func (b *Backend) PutIfMatch(ctx context.Context, key string, body io.Reader, op
 	} else {
 		headers["If-Match"] = quoteETag(string(ifMatch))
 	}
-	req, err := b.buildRequest(ctx, http.MethodPut, b.keyOf(key), bytes.NewReader(data), headers)
+	req, err := b.buildRequest(ctx, http.MethodPut, b.keyOf(key), bytes.NewReader(data), headers, nil)
 	if err != nil {
 		return "", err
 	}
@@ -358,6 +399,7 @@ func (b *Backend) PutIfMatch(ctx context.Context, key string, body io.Reader, op
 		return "", err
 	}
 	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, resp.Body)
 
 	if resp.StatusCode == http.StatusPreconditionFailed || resp.StatusCode == http.StatusConflict {
 		return "", backend.ErrPreconditionFailed
@@ -373,7 +415,7 @@ func (b *Backend) Delete(ctx context.Context, key string) error {
 	if err := validateKey(key); err != nil {
 		return err
 	}
-	req, err := b.buildRequest(ctx, http.MethodDelete, b.keyOf(key), nil, nil)
+	req, err := b.buildRequest(ctx, http.MethodDelete, b.keyOf(key), nil, nil, nil)
 	if err != nil {
 		return err
 	}
@@ -381,7 +423,8 @@ func (b *Backend) Delete(ctx context.Context, key string) error {
 	if err != nil {
 		return err
 	}
-	resp.Body.Close()
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, resp.Body)
 
 	if resp.StatusCode == http.StatusNotFound {
 		return nil // idempotent
@@ -400,7 +443,7 @@ func (b *Backend) DeleteIfMatch(ctx context.Context, key string, ifMatch backend
 	headers := map[string]string{
 		"If-Match": quoteETag(string(ifMatch)),
 	}
-	req, err := b.buildRequest(ctx, http.MethodDelete, b.keyOf(key), nil, headers)
+	req, err := b.buildRequest(ctx, http.MethodDelete, b.keyOf(key), nil, headers, nil)
 	if err != nil {
 		return err
 	}
@@ -408,7 +451,8 @@ func (b *Backend) DeleteIfMatch(ctx context.Context, key string, ifMatch backend
 	if err != nil {
 		return err
 	}
-	resp.Body.Close()
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, resp.Body)
 
 	if resp.StatusCode == http.StatusPreconditionFailed || resp.StatusCode == http.StatusNotFound {
 		return backend.ErrPreconditionFailed
@@ -430,16 +474,18 @@ func (b *Backend) List(ctx context.Context, prefix string) iter.Seq2[backend.Obj
 				return
 			}
 
-			// Build query params for List Blobs.
-			params := []string{"restype=container", "comp=list"}
+			params := url.Values{
+				"restype": {"container"},
+				"comp":    {"list"},
+			}
 			if fullPrefix != "" {
-				params = append(params, "prefix="+url.QueryEscape(fullPrefix))
+				params.Set("prefix", fullPrefix)
 			}
 			if nextMarker != "" {
-				params = append(params, "marker="+url.QueryEscape(nextMarker))
+				params.Set("marker", nextMarker)
 			}
 
-			req, err := b.buildRequest(ctx, http.MethodGet, "", nil, nil, params...)
+			req, err := b.buildRequest(ctx, http.MethodGet, "", nil, nil, params)
 			if err != nil {
 				yield(backend.ObjectInfo{}, err)
 				return
@@ -449,8 +495,12 @@ func (b *Backend) List(ctx context.Context, prefix string) iter.Seq2[backend.Obj
 				yield(backend.ObjectInfo{}, err)
 				return
 			}
-			body, _ := io.ReadAll(resp.Body)
+			body, readErr := io.ReadAll(resp.Body)
 			resp.Body.Close()
+			if readErr != nil {
+				yield(backend.ObjectInfo{}, readErr)
+				return
+			}
 
 			if resp.StatusCode >= 300 {
 				yield(backend.ObjectInfo{}, fmt.Errorf("azure backend: LIST returned %d: %s", resp.StatusCode, string(body)))
@@ -469,7 +519,7 @@ func (b *Backend) List(ctx context.Context, prefix string) iter.Seq2[backend.Obj
 					key = strings.TrimPrefix(key, b.prefix)
 				}
 				size, _ := strconv.ParseInt(blob.Properties.ContentLength, 10, 64)
-				lastMod, _ := time.Parse(time.RFC1123, blob.Properties.LastModified)
+				lastMod, _ := http.ParseTime(blob.Properties.LastModified)
 				info := backend.ObjectInfo{
 					Key:          key,
 					Size:         size,

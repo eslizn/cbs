@@ -171,6 +171,11 @@ func (c *Cache) Get(ctx context.Context, id manifest.BlockID, pin bool) (*PageRe
 			return nil, ctx.Err()
 		}
 		if fl.err != nil {
+			// If the leader failed because its own context was canceled/expired
+			// while our context is still active, retry as a fresh Get.
+			if ctx.Err() == nil && (errors.Is(fl.err, context.Canceled) || errors.Is(fl.err, context.DeadlineExceeded)) {
+				return c.Get(ctx, id, pin)
+			}
 			return nil, fl.err
 		}
 		// Look the entry up again -- the leader inserted it.
@@ -191,12 +196,24 @@ func (c *Cache) Get(ctx context.Context, id manifest.BlockID, pin bool) (*PageRe
 		return &PageRef{cache: c, entry: e, pinned: pin, Bytes: e.bytes}, nil
 	}
 
-	// Leader: do the actual fetch.
+	// Leader: do the actual fetch. Always remove inflight entry and close fl.done
+	// even if c.fetch panics so waiters never deadlock.
+	completed := false
+	defer func() {
+		if !completed {
+			c.mu.Lock()
+			delete(c.inflight, key)
+			fl.err = errors.New("cache: fetch aborted")
+			c.mu.Unlock()
+			close(fl.done)
+		}
+	}()
 	data, err := c.fetch(ctx, id)
 	c.mu.Lock()
 	delete(c.inflight, key)
 	if err != nil {
 		fl.err = err
+		completed = true
 		c.mu.Unlock()
 		close(fl.done)
 		return nil, err
@@ -206,6 +223,7 @@ func (c *Cache) Get(ctx context.Context, id manifest.BlockID, pin bool) (*PageRe
 	e, evictErr := c.insertLocked(id, key, data)
 	if evictErr != nil {
 		fl.err = evictErr
+		completed = true
 		c.mu.Unlock()
 		close(fl.done)
 		return nil, evictErr
@@ -213,6 +231,7 @@ func (c *Cache) Get(ctx context.Context, id manifest.BlockID, pin bool) (*PageRe
 	if pin {
 		e.pinCount++
 	}
+	completed = true
 	c.mu.Unlock()
 	close(fl.done)
 	return &PageRef{cache: c, entry: e, pinned: pin, Bytes: e.bytes}, nil

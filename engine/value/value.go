@@ -102,9 +102,20 @@ func ApplyAffinity(v format.Value, affinity Affinity) format.Value {
 	return v
 }
 
+func isSQLiteNumericText(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.' || c == 'e' || c == 'E' {
+			continue
+		}
+		return false
+	}
+	return len(s) > 0
+}
+
 func numericText(raw []byte) (format.Value, bool) {
 	s := strings.TrimSpace(string(raw))
-	if s == "" {
+	if !isSQLiteNumericText(s) {
 		return format.Value{}, false
 	}
 	if n, err := strconv.ParseInt(s, 10, 64); err == nil {
@@ -278,13 +289,55 @@ func Truth(v format.Value) (truth, null bool) {
 	case format.ValueInt:
 		return v.Int != 0, false
 	case format.ValueFloat:
-		return v.Float != 0, false
+		return !math.IsNaN(v.Float) && v.Float != 0, false
 	case format.ValueText, format.ValueBlob:
-		f, _ := strconv.ParseFloat(strings.TrimSpace(string(v.Bytes)), 64)
-		return f != 0, false
+		f := parseLeadingReal(string(v.Bytes))
+		return !math.IsNaN(f) && f != 0, false
 	default:
 		return false, false
 	}
+}
+
+func parseLeadingReal(s string) float64 {
+	i := 0
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r' || s[i] == '\f' || s[i] == '\v') {
+		i++
+	}
+	start := i
+	if i < len(s) && (s[i] == '+' || s[i] == '-') {
+		i++
+	}
+	hasDigit := false
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		hasDigit = true
+		i++
+	}
+	if i < len(s) && s[i] == '.' {
+		i++
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			hasDigit = true
+			i++
+		}
+	}
+	if !hasDigit {
+		return 0
+	}
+	end := i
+	if i < len(s) && (s[i] == 'e' || s[i] == 'E') {
+		j := i + 1
+		if j < len(s) && (s[j] == '+' || s[j] == '-') {
+			j++
+		}
+		expStart := j
+		for j < len(s) && s[j] >= '0' && s[j] <= '9' {
+			j++
+		}
+		if j > expStart {
+			end = j
+		}
+	}
+	f, _ := strconv.ParseFloat(s[start:end], 64)
+	return f
 }
 
 // Key encodes a tuple for DISTINCT/GROUP BY/set membership. Numeric values

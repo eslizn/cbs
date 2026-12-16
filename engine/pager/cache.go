@@ -167,6 +167,18 @@ func (pc *pageCache) del(pgno PageNo) {
 	}
 }
 
+func (pc *pageCache) evictAbove(maxPgno PageNo) {
+	pc.mu.Lock()
+	defer pc.mu.Unlock()
+	for pgno, e := range pc.pages {
+		if pgno > maxPgno {
+			delete(pc.pages, pgno)
+			pc.lru.Remove(e.elem)
+			pc.bytes -= int64(len(e.buf))
+		}
+	}
+}
+
 func (pc *pageCache) clear() {
 	pc.mu.Lock()
 	defer pc.mu.Unlock()

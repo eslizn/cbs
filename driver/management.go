@@ -187,7 +187,7 @@ func decodeManagementRow(r *daemonVtabReader, name string) ([]format.Value, erro
 		if err != nil {
 			return format.Value{}, err
 		}
-		const julianUnixEpochMs = int64(24405875) * 8640000 / 10
+		const julianUnixEpochMs = int64(24405875) * 86400000 / 10
 		return format.Value{Kind: format.ValueText, Bytes: []byte(time.UnixMilli(int64(v) - julianUnixEpochMs).UTC().Format("2006-01-02 15:04:05.000"))}, nil
 	}
 	blobValue := func() (format.Value, error) {

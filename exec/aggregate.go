@@ -135,6 +135,7 @@ type aggState struct {
 	firstGC     bool            // true once at least one non-NULL value has been appended
 	gcItems     []gcItem        // (value, order keys) collected when OrderBy is set
 	gcSeparator string          // separator seen so far (OrderBy path)
+	gcHasSep    bool            // separator has been initialized (OrderBy path)
 	gcOrderDesc []bool          // per-key DESC flags (OrderBy path)
 
 	// JSON group aggregates: json_group_array values and
@@ -152,9 +153,6 @@ type gcItem struct {
 	keys []format.Value
 }
 
-// updateNumeric folds v into a SUM/AVG accumulator. NULL is ignored.
-// An int64 overflow in the running integer sum raises "integer overflow"
-// (SQLite 3.53+ errors instead of promoting to REAL).
 // updateNumeric folds v into a SUM/AVG accumulator. NULL is ignored.
 // An int64 overflow in the running integer sum raises "integer overflow"
 // for SUM (SQLite 3.53+ errors instead of promoting to REAL); AVG
@@ -187,13 +185,22 @@ func (s *aggState) updateNumeric(v format.Value, kind AggKind) error {
 		s.sumF += v.Float
 		s.hasNum = true
 	default:
-		// SQLite treats text/blob as 0 in numeric context AND promotes
-		// the running sum to REAL (sum('a') is 0.0, not 0).
+		// SQLite coerces TEXT/BLOB to numeric: an exact integer string folds as
+		// INTEGER; floating-point or prefix-numeric text (including non-numeric
+		// text -> 0.0) promotes the running sum to REAL.
+		text := strings.TrimSpace(string(v.Bytes))
+		if v.Kind == format.ValueText {
+			if n, ok := parseInt(text); ok {
+				return s.updateNumeric(format.Value{Kind: format.ValueInt, Int: n}, kind)
+			}
+		}
+		f, _ := parseFloatPrefix(string(v.Bytes))
 		s.count++
 		if !s.useF {
 			s.sumF = float64(s.sumI)
 			s.useF = true
 		}
+		s.sumF += f
 		s.hasNum = true
 	}
 	return nil
@@ -217,31 +224,31 @@ func (s *aggState) updateMinMax(v format.Value, isMin bool) {
 }
 
 // finalize converts the accumulator into the SQL output value for kind.
-func (s *aggState) finalize(kind AggKind) format.Value {
+func (s *aggState) finalize(kind AggKind) (format.Value, error) {
 	switch kind {
 	case AggCount, AggCountStar:
-		return format.Value{Kind: format.ValueInt, Int: s.count}
+		return format.Value{Kind: format.ValueInt, Int: s.count}, nil
 	case AggSum:
 		if !s.hasNum {
-			return format.Value{Kind: format.ValueNull}
+			return format.Value{Kind: format.ValueNull}, nil
 		}
 		if s.useF {
-			return format.Value{Kind: format.ValueFloat, Float: s.sumF}
+			return format.Value{Kind: format.ValueFloat, Float: s.sumF}, nil
 		}
-		return format.Value{Kind: format.ValueInt, Int: s.sumI}
+		return format.Value{Kind: format.ValueInt, Int: s.sumI}, nil
 	case AggTotal:
 		// TOTAL always returns a REAL, even for integral sums.
 		if !s.hasNum {
-			return format.Value{Kind: format.ValueFloat, Float: 0.0}
+			return format.Value{Kind: format.ValueFloat, Float: 0.0}, nil
 		}
 		if s.useF {
-			return format.Value{Kind: format.ValueFloat, Float: s.sumF}
+			return format.Value{Kind: format.ValueFloat, Float: s.sumF}, nil
 		}
-		return format.Value{Kind: format.ValueFloat, Float: float64(s.sumI)}
+		return format.Value{Kind: format.ValueFloat, Float: float64(s.sumI)}, nil
 	case AggJsonGroupArray:
 		if !s.jsonStarted {
 			// Empty input (no-GROUP-BY mode): SQLite returns [].
-			return jsonGroupResult("[]", s.jsonBlob)
+			return jsonGroupResultErr("[]", s.jsonBlob)
 		}
 		var sb strings.Builder
 		sb.WriteByte('[')
@@ -250,24 +257,21 @@ func (s *aggState) finalize(kind AggKind) format.Value {
 				sb.WriteByte(',')
 			}
 			if err := jsonAppendSQLValue(&sb, item); err != nil {
-				return format.Value{Kind: format.ValueNull}
+				return format.Value{}, err
 			}
 		}
 		sb.WriteByte(']')
-		return jsonGroupResult(sb.String(), s.jsonBlob)
+		return jsonGroupResultErr(sb.String(), s.jsonBlob)
 	case AggJsonGroupObject:
 		if !s.jsonStarted {
 			// Empty input (no-GROUP-BY mode): SQLite returns {}.
-			return jsonGroupResult("{}", s.jsonBlob)
+			return jsonGroupResultErr("{}", s.jsonBlob)
 		}
 		var sb strings.Builder
 		sb.WriteByte('{')
 		first := true
 		for i, label := range s.jsonLabels {
-			lt, err := sqliteValueToText(label)
-			if err != nil {
-				return format.Value{Kind: format.ValueNull}
-			}
+			lt, _ := sqliteValueToText(label)
 			if !first {
 				sb.WriteByte(',')
 			}
@@ -275,14 +279,14 @@ func (s *aggState) finalize(kind AggKind) format.Value {
 			sb.WriteString(quoteJSONString([]byte(lt)))
 			sb.WriteByte(':')
 			if err := jsonAppendSQLValue(&sb, s.jsonVals[i]); err != nil {
-				return format.Value{Kind: format.ValueNull}
+				return format.Value{}, err
 			}
 		}
 		sb.WriteByte('}')
-		return jsonGroupResult(sb.String(), s.jsonBlob)
+		return jsonGroupResultErr(sb.String(), s.jsonBlob)
 	case AggGroupConcat:
 		if !s.firstGC {
-			return format.Value{Kind: format.ValueNull}
+			return format.Value{Kind: format.ValueNull}, nil
 		}
 		if s.gcItems != nil {
 			// Sort the collected items by their ORDER BY keys before
@@ -307,15 +311,15 @@ func (s *aggState) finalize(kind AggKind) format.Value {
 				if !first {
 					sb.WriteString(s.gcSeparator)
 				}
-				sb.Write(item.val.Bytes)
+				sb.WriteString(valueToText(item.val))
 				first = false
 			}
-			return format.Value{Kind: format.ValueText, Bytes: []byte(sb.String())}
+			return format.Value{Kind: format.ValueText, Bytes: []byte(sb.String())}, nil
 		}
-		return format.Value{Kind: format.ValueText, Bytes: []byte(s.sb.String())}
+		return format.Value{Kind: format.ValueText, Bytes: []byte(s.sb.String())}, nil
 	case AggAvg:
 		if !s.hasNum || s.count == 0 {
-			return format.Value{Kind: format.ValueNull}
+			return format.Value{Kind: format.ValueNull}, nil
 		}
 		var f float64
 		if s.useF {
@@ -323,14 +327,14 @@ func (s *aggState) finalize(kind AggKind) format.Value {
 		} else {
 			f = float64(s.sumI)
 		}
-		return format.Value{Kind: format.ValueFloat, Float: f / float64(s.count)}
+		return format.Value{Kind: format.ValueFloat, Float: f / float64(s.count)}, nil
 	case AggMin, AggMax:
 		if !s.hasItem {
-			return format.Value{Kind: format.ValueNull}
+			return format.Value{Kind: format.ValueNull}, nil
 		}
-		return s.minMax
+		return s.minMax, nil
 	}
-	return format.Value{Kind: format.ValueNull}
+	return format.Value{Kind: format.ValueNull}, nil
 }
 
 // groupBuffer is the per-group accumulator.
@@ -356,6 +360,7 @@ func (h *HashAggregate) Open(ctx context.Context) error {
 	}
 	h.open = true
 	h.idx = 0
+	h.rows = nil
 
 	groups := make(map[string]*groupBuffer)
 	keyOrder := []string{}
@@ -378,7 +383,7 @@ func (h *HashAggregate) Open(ctx context.Context) error {
 				keys:   keyVals,
 				states: make([]aggState, len(h.Aggs)),
 				seen:   make([]map[string]struct{}, len(h.Aggs)),
-				first:  append([]format.Value(nil), row.Values...),
+				first:  CloneValues(row.Values),
 			}
 			for i, spec := range h.Aggs {
 				if spec.Distinct {
@@ -462,7 +467,7 @@ func (h *HashAggregate) Open(ctx context.Context) error {
 				// NULL values are included as "null".
 				st.jsonBlob = spec.JsonBlob
 				st.jsonStarted = true
-				st.jsonItems = append(st.jsonItems, v)
+				st.jsonItems = append(st.jsonItems, CloneValue(v))
 			case AggJsonGroupObject:
 				label, err := spec.ArgEval(row, h.Params)
 				if err != nil {
@@ -475,8 +480,8 @@ func (h *HashAggregate) Open(ctx context.Context) error {
 				st.jsonBlob = spec.JsonBlob
 				st.jsonStarted = true
 				if label.Kind != format.ValueNull {
-					st.jsonLabels = append(st.jsonLabels, label)
-					st.jsonVals = append(st.jsonVals, val)
+					st.jsonLabels = append(st.jsonLabels, CloneValue(label))
+					st.jsonVals = append(st.jsonVals, CloneValue(val))
 				}
 			case AggGroupConcat:
 				v, err := spec.ArgEval(row, h.Params)
@@ -494,26 +499,29 @@ func (h *HashAggregate) Open(ctx context.Context) error {
 					if len(spec.OrderBy) > 0 {
 						// Defer concatenation to finalize: the input must
 						// be ordered by the ORDER BY keys first.
-						if st.gcSeparator == "" {
+						if !st.gcHasSep {
+							st.gcHasSep = true
 							st.gcSeparator = ","
 							if spec.SeparatorEval != nil {
 								sep, err := spec.SeparatorEval(row, h.Params)
 								if err != nil {
 									return err
 								}
-								if sep.Kind == format.ValueText || sep.Kind == format.ValueBlob {
-									st.gcSeparator = string(sep.Bytes)
+								if sep.Kind != format.ValueNull {
+									st.gcSeparator = valueToText(sep)
+								} else {
+									st.gcSeparator = ""
 								}
 							}
 							st.gcOrderDesc = append(st.gcOrderDesc, spec.OrderDesc...)
 						}
-						item := gcItem{val: v}
+						item := gcItem{val: CloneValue(v)}
 						for _, ke := range spec.OrderBy {
 							kv, err := ke(row, h.Params)
 							if err != nil {
 								return err
 							}
-							item.keys = append(item.keys, kv)
+							item.keys = append(item.keys, CloneValue(kv))
 						}
 						st.gcItems = append(st.gcItems, item)
 						st.firstGC = true
@@ -549,7 +557,11 @@ func (h *HashAggregate) Open(ctx context.Context) error {
 		out := &Row{Values: make([]format.Value, 0, len(buf.keys)+len(h.Aggs)+len(buf.first))}
 		out.Values = append(out.Values, buf.keys...)
 		for i, spec := range h.Aggs {
-			out.Values = append(out.Values, buf.states[i].finalize(spec.Kind))
+			v, err := buf.states[i].finalize(spec.Kind)
+			if err != nil {
+				return err
+			}
+			out.Values = append(out.Values, v)
 		}
 		// Hidden trailing slots: the first row of the group (bare-column
 		// values for SQLite 3.47+ aggregate semantics).
@@ -563,7 +575,8 @@ func (h *HashAggregate) Open(ctx context.Context) error {
 		var st aggState
 		for i, spec := range h.Aggs {
 			st.jsonBlob = spec.JsonBlob
-			out.Values[i] = st.finalize(spec.Kind)
+			v, _ := st.finalize(spec.Kind)
+			out.Values[i] = v
 		}
 		h.rows = append(h.rows, out)
 	}
@@ -595,24 +608,26 @@ func (h *HashAggregate) Close(ctx context.Context) error {
 
 // computeKey produces a stable (string, values) tuple for a row's
 // GROUP BY values. The string key is sufficient for map indexing; the
-// value slice is what we put on the output row.
+// value slice preserves the original (unfolded) values for the output row.
 func (h *HashAggregate) computeKey(row *Row) (string, []format.Value, error) {
 	if len(h.GroupKeys) == 0 {
 		return "", nil, nil
 	}
-	vals := make([]format.Value, len(h.GroupKeys))
+	origVals := make([]format.Value, len(h.GroupKeys))
+	keyVals := make([]format.Value, len(h.GroupKeys))
 	for i, k := range h.GroupKeys {
 		v, err := k(row, h.Params)
 		if err != nil {
 			return "", nil, err
 		}
+		origVals[i] = CloneValue(v)
+		kv := v
 		if i < len(h.KeyCollations) {
-			v = normalizeForCollation(v, h.KeyCollations[i])
+			kv = normalizeForCollation(v, h.KeyCollations[i])
 		}
-		vals[i] = v
-		vals[i] = CloneValue(vals[i])
+		keyVals[i] = kv
 	}
-	return encodeKey(vals), vals, nil
+	return encodeKey(keyVals), origVals, nil
 }
 
 // normalizeForCollation folds a text value the way the collation compares
@@ -639,16 +654,16 @@ func encodeKey(vals []format.Value) string {
 
 // compareValues / bytesCompare are defined in expr.go and reused here.
 
-// jsonGroupResult converts a JSON text aggregate result into the output
+// jsonGroupResultErr converts a JSON text aggregate result into the output
 // value: text with the JSON subtype for json_group_*, blob for
 // jsonb_group_*.
-func jsonGroupResult(text string, blob bool) format.Value {
+func jsonGroupResultErr(text string, blob bool) (format.Value, error) {
 	if blob {
 		b, err := jsonbFromText(text)
 		if err != nil {
-			return format.Value{Kind: format.ValueNull}
+			return format.Value{}, err
 		}
-		return format.Value{Kind: format.ValueBlob, Bytes: b}
+		return format.Value{Kind: format.ValueBlob, Bytes: b}, nil
 	}
-	return format.Value{Kind: format.ValueText, Bytes: []byte(text), Subtype: format.JSONSubtype}
+	return format.Value{Kind: format.ValueText, Bytes: []byte(text), Subtype: format.JSONSubtype}, nil
 }

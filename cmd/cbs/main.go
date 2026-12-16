@@ -31,6 +31,7 @@ import (
 
 	_ "github.com/eslizn/cbs"
 	"github.com/eslizn/cbs/internal/logging"
+	"github.com/eslizn/cbs/sql/lexer"
 )
 
 func main() {
@@ -56,10 +57,11 @@ func (r *repl) runScanner() {
 	for scanner.Scan() {
 		line := scanner.Text()
 
-		// Meta-commands start with dot.
-		if strings.HasPrefix(line, ".") {
-			r.handleDot(ctx, line)
-			buf.Reset()
+		// Meta-commands start with dot only at the beginning of a new command.
+		if strings.HasPrefix(line, ".") && buf.Len() == 0 {
+			if r.handleDot(ctx, line) {
+				return
+			}
 			fmt.Fprint(os.Stdout, prompt)
 			continue
 		}
@@ -70,17 +72,16 @@ func (r *repl) runScanner() {
 		}
 
 		buf.WriteString(line)
-		buf.WriteByte(' ')
+		buf.WriteByte('\n')
 
-		// Execute when statement ends with semicolon.
+		// Execute when buffer ends with a complete statement.
 		s := strings.TrimSpace(buf.String())
-		if strings.HasSuffix(s, ";") {
-			// Split on semicolons to handle multiple statements per line.
+		if stmtComplete(s) {
 			stmts := splitStmts(s)
-			for _, sql := range stmts {
-				sql = strings.TrimSpace(sql)
-				if sql != "" {
-					r.execute(ctx, sql)
+			for _, sqlText := range stmts {
+				sqlText = strings.TrimSpace(sqlText)
+				if sqlText != "" {
+					r.execute(ctx, sqlText)
 				}
 			}
 			buf.Reset()
@@ -91,12 +92,12 @@ func (r *repl) runScanner() {
 	// Execute any remaining un-terminated SQL (for piped input without
 	// trailing semicolon).
 	if buf.Len() > 0 {
-		s := strings.TrimSpace(strings.TrimSuffix(buf.String(), ";"))
+		s := strings.TrimSpace(buf.String())
 		stmts := splitStmts(s)
-		for _, sql := range stmts {
-			sql = strings.TrimSpace(sql)
-			if sql != "" {
-				r.execute(ctx, sql)
+		for _, sqlText := range stmts {
+			sqlText = strings.TrimSpace(sqlText)
+			if sqlText != "" {
+				r.execute(ctx, sqlText)
 			}
 		}
 	}
@@ -108,16 +109,17 @@ func (r *repl) runScanner() {
 	fmt.Fprintln(os.Stdout)
 }
 
-func (r *repl) handleDot(ctx context.Context, line string) {
+// handleDot executes a dot meta-command and returns true if the REPL should exit.
+func (r *repl) handleDot(ctx context.Context, line string) bool {
 	parts := strings.Fields(line)
 	if len(parts) == 0 {
-		return
+		return false
 	}
 	cmd := strings.ToLower(parts[0])
 	switch cmd {
 	case ".quit", ".exit":
 		fmt.Fprintln(os.Stdout, "Bye.")
-		os.Exit(0)
+		return true
 	case ".tables":
 		r.queryRows(ctx, "SELECT name FROM sqlite_schema WHERE type='table' ORDER BY name")
 	case ".schema":
@@ -126,7 +128,7 @@ func (r *repl) handleDot(ctx context.Context, line string) {
 			// Only allow valid identifier characters to prevent SQL injection.
 			if !isValidIdent(name) {
 				fmt.Fprintf(os.Stdout, "Error: invalid table name %q\n", name)
-				return
+				return false
 			}
 			r.queryRows(ctx, fmt.Sprintf("SELECT sql FROM sqlite_schema WHERE name='%s'", name))
 		} else {
@@ -137,14 +139,14 @@ func (r *repl) handleDot(ctx context.Context, line string) {
 			name := parts[1]
 			if !isValidIdent(name) {
 				fmt.Fprintf(os.Stdout, "Error: invalid table name %q\n", name)
-				return
+				return false
 			}
 			r.queryRows(ctx, fmt.Sprintf("SELECT name FROM sqlite_schema WHERE type='index' AND tbl_name='%s' ORDER BY name", name))
 		} else {
 			r.queryRows(ctx, "SELECT name, tbl_name FROM sqlite_schema WHERE type='index' ORDER BY tbl_name, name")
 		}
 	case ".databases":
-		r.queryRows(ctx, "SELECT 'main' AS name")
+		r.queryRows(ctx, "PRAGMA database_list")
 
 	case ".help":
 		fmt.Fprintln(os.Stdout, "CBS CLI — interactive CBS database access.")
@@ -161,17 +163,16 @@ func (r *repl) handleDot(ctx context.Context, line string) {
 	default:
 		fmt.Fprintf(os.Stdout, "Unknown command: %s  (use .help for help)\n", cmd)
 	}
+	return false
 }
 
-func (r *repl) execute(ctx context.Context, sql string) {
-	// Prefer Query for SELECT-like statements; fall back to Exec for DML.
-	upper := strings.ToUpper(strings.TrimSpace(sql))
-	if isSelect(upper) || isPragma(upper) || isExplain(upper) {
-		r.queryRows(ctx, sql)
+func (r *repl) execute(ctx context.Context, sqlText string) {
+	if isQueryStmt(sqlText) {
+		r.queryRows(ctx, sqlText)
 		return
 	}
 
-	res, err := r.db.ExecContext(ctx, sql)
+	res, err := r.db.ExecContext(ctx, sqlText)
 	if err != nil {
 		fmt.Fprintf(os.Stdout, "Error: %v\n", err)
 		return
@@ -184,54 +185,229 @@ func (r *repl) execute(ctx context.Context, sql string) {
 	}
 }
 
-// splitStmts splits s into individual SQL statements on semicolons,
-// respecting single-quoted string literals (semicolons inside quotes
-// are not statement terminators).
-func splitStmts(s string) []string {
+// isQueryStmt reports whether sqlText returns result rows (handling leading
+// comments, WITH ... DML, and DML ... RETURNING).
+func isQueryStmt(sqlText string) bool {
+	l := lexer.New(sqlText)
+	first := l.Next()
+	if first.Kind == lexer.TokEOF {
+		return false
+	}
+	if first.Kind == lexer.TokLParen {
+		return true
+	}
+	if first.Kind != lexer.TokKeyword {
+		return false
+	}
+	switch first.UpperValue() {
+	case "SELECT", "VALUES", "PRAGMA", "EXPLAIN":
+		return true
+	case "INSERT", "UPDATE", "DELETE", "REPLACE":
+		return hasTopLevelReturning(l)
+	case "WITH":
+		// Skip CTE definitions (at paren depth 0) until the main statement verb.
+		depth := 0
+		for {
+			tk := l.Next()
+			if tk.Kind == lexer.TokEOF {
+				return false
+			}
+			switch tk.Kind {
+			case lexer.TokLParen:
+				depth++
+			case lexer.TokRParen:
+				if depth > 0 {
+					depth--
+				}
+			case lexer.TokKeyword:
+				if depth != 0 {
+					continue
+				}
+				switch tk.UpperValue() {
+				case "SELECT", "VALUES":
+					return true
+				case "INSERT", "UPDATE", "DELETE", "REPLACE":
+					return hasTopLevelReturning(l)
+				}
+			}
+		}
+	}
+	return false
+}
+
+func hasTopLevelReturning(l *lexer.Lexer) bool {
+	depth := 0
+	for {
+		tk := l.Next()
+		if tk.Kind == lexer.TokEOF {
+			return false
+		}
+		switch tk.Kind {
+		case lexer.TokLParen:
+			depth++
+		case lexer.TokRParen:
+			if depth > 0 {
+				depth--
+			}
+		case lexer.TokKeyword:
+			if depth == 0 && tk.UpperValue() == "RETURNING" {
+				return true
+			}
+		}
+	}
+}
+
+// scanStmts scans s into individual statements respecting quotes, comments,
+// and CREATE TRIGGER ... BEGIN ... END blocks, and reports whether s ends
+// cleanly at a top-level statement terminator.
+func scanStmts(s string) ([]string, bool) {
 	var stmts []string
 	var current strings.Builder
-	inQuote := false
+
+	// Track per-statement trigger state so semicolons inside
+	// CREATE [TEMP|TEMPORARY] TRIGGER ... BEGIN ... END; do not split.
+	var stmtHead []string
+	isTrigger := false
+	inTriggerBody := false
+	caseDepth := 0
+	inQuote := byte(0) // '\'', '"', '`', or '['
+	inLineComment := false
+	inBlockComment := false
+	endedWithSemi := false
+
+	resetStmt := func() {
+		current.Reset()
+		stmtHead = stmtHead[:0]
+		isTrigger = false
+		inTriggerBody = false
+		caseDepth = 0
+	}
+
 	for i := 0; i < len(s); i++ {
 		ch := s[i]
-		if ch == '\'' {
-			// SQL escapes quotes by doubling them (''). If the next char is
-			// also a quote, consume both without toggling the quote state.
-			if i+1 < len(s) && s[i+1] == '\'' {
-				current.WriteString("''")
-				i++ // skip the second quote
-				continue
+		if inLineComment {
+			current.WriteByte(ch)
+			if ch == '\n' {
+				inLineComment = false
 			}
-			inQuote = !inQuote
+			continue
+		}
+		if inBlockComment {
+			current.WriteByte(ch)
+			if ch == '*' && i+1 < len(s) && s[i+1] == '/' {
+				current.WriteByte('/')
+				i++
+				inBlockComment = false
+			}
+			continue
+		}
+		if inQuote != 0 {
+			current.WriteByte(ch)
+			if inQuote == '[' {
+				if ch == ']' {
+					inQuote = 0
+				}
+			} else if ch == inQuote {
+				if i+1 < len(s) && s[i+1] == inQuote {
+					current.WriteByte(s[i+1])
+					i++
+				} else {
+					inQuote = 0
+				}
+			}
+			continue
+		}
+		if ch == '-' && i+1 < len(s) && s[i+1] == '-' {
+			inLineComment = true
+			current.WriteString("--")
+			i++
+			continue
+		}
+		if ch == '/' && i+1 < len(s) && s[i+1] == '*' {
+			inBlockComment = true
+			current.WriteString("/*")
+			i++
+			continue
+		}
+		if ch == '\'' || ch == '"' || ch == '`' || ch == '[' {
+			inQuote = ch
+			endedWithSemi = false
 			current.WriteByte(ch)
 			continue
 		}
-		if ch == ';' && !inQuote {
-			stmts = append(stmts, current.String())
-			current.Reset()
+		if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_' {
+			start := i
+			for i+1 < len(s) {
+				n := s[i+1]
+				if (n >= 'a' && n <= 'z') || (n >= 'A' && n <= 'Z') || (n >= '0' && n <= '9') || n == '_' {
+					i++
+				} else {
+					break
+				}
+			}
+			word := s[start : i+1]
+			upper := strings.ToUpper(word)
+			current.WriteString(word)
+			endedWithSemi = false
+			if len(stmtHead) < 3 {
+				stmtHead = append(stmtHead, upper)
+				if stmtHead[0] == "CREATE" &&
+					((len(stmtHead) >= 2 && stmtHead[1] == "TRIGGER") ||
+						(len(stmtHead) >= 3 && (stmtHead[1] == "TEMP" || stmtHead[1] == "TEMPORARY") && stmtHead[2] == "TRIGGER")) {
+					isTrigger = true
+				}
+			}
+			if isTrigger {
+				switch upper {
+				case "BEGIN":
+					if !inTriggerBody {
+						inTriggerBody = true
+					}
+				case "CASE":
+					if inTriggerBody {
+						caseDepth++
+					}
+				case "END":
+					if inTriggerBody {
+						if caseDepth > 0 {
+							caseDepth--
+						} else {
+							inTriggerBody = false
+						}
+					}
+				}
+			}
 			continue
+		}
+		if ch == ';' && !inTriggerBody {
+			stmts = append(stmts, current.String())
+			resetStmt()
+			endedWithSemi = true
+			continue
+		}
+		if ch != ' ' && ch != '\t' && ch != '\n' && ch != '\r' {
+			endedWithSemi = false
 		}
 		current.WriteByte(ch)
 	}
-	// Include trailing content (e.g. empty-string after final ;).
-	if current.Len() > 0 || (len(s) > 0 && s[len(s)-1] == ';') {
+	if current.Len() > 0 {
 		stmts = append(stmts, current.String())
 	}
+	complete := endedWithSemi && inQuote == 0 && !inBlockComment && !inTriggerBody
+	return stmts, complete
+}
+
+// splitStmts splits s into individual SQL statements on top-level semicolons,
+// respecting string literals, quoted identifiers, comments, and triggers.
+func splitStmts(s string) []string {
+	stmts, _ := scanStmts(s)
 	return stmts
 }
 
-func isSelect(upper string) bool {
-	return strings.HasPrefix(upper, "SELECT") ||
-		strings.HasPrefix(upper, "WITH") ||
-		strings.HasPrefix(upper, "VALUES") ||
-		strings.HasPrefix(upper, "(")
-}
-
-func isPragma(upper string) bool {
-	return strings.HasPrefix(upper, "PRAGMA")
-}
-
-func isExplain(upper string) bool {
-	return strings.HasPrefix(upper, "EXPLAIN")
+// stmtComplete reports whether s ends with a complete top-level statement.
+func stmtComplete(s string) bool {
+	_, complete := scanStmts(s)
+	return complete
 }
 
 func (r *repl) queryRows(ctx context.Context, query string) {

@@ -172,7 +172,11 @@ func (b *Backend) authToken(ctx context.Context) (string, error) {
 	if ttl > time.Hour {
 		ttl = time.Hour
 	}
-	b.tokenExp = time.Now().Add(ttl - time.Minute)
+	margin := time.Minute
+	if ttl <= margin {
+		margin = ttl / 2
+	}
+	b.tokenExp = time.Now().Add(ttl - margin)
 	return b.token, nil
 }
 
@@ -228,7 +232,10 @@ func (b *Backend) PutIfMatch(ctx context.Context, key string, body io.Reader, op
 	}
 	current, err := b.head(ctx, key)
 	if err != nil {
-		return "", mapError(err)
+		if errors.Is(err, backend.ErrNotFound) {
+			return "", backend.ErrPreconditionFailed
+		}
+		return "", err
 	}
 	if current != expected {
 		return "", backend.ErrPreconditionFailed
@@ -236,12 +243,14 @@ func (b *Backend) PutIfMatch(ctx context.Context, key string, body io.Reader, op
 	return b.upload(ctx, key, body, opts, true)
 }
 
+const maxUploadBytes = 100 * 1024 * 1024
+
 func (b *Backend) upload(ctx context.Context, key string, body io.Reader, opts backend.PutOptions, upsert bool) (backend.ETag, error) {
-	data, err := io.ReadAll(body)
+	data, err := io.ReadAll(io.LimitReader(body, maxUploadBytes+1))
 	if err != nil {
 		return "", err
 	}
-	if len(data) > 100*1024*1024 {
+	if len(data) > maxUploadBytes {
 		return "", errors.New("cloudbase backend: object exceeds 100 MiB limit")
 	}
 	headers := http.Header{}
@@ -256,6 +265,7 @@ func (b *Backend) upload(ctx context.Context, key string, body io.Reader, opts b
 	if err := checkResponse(resp); err != nil {
 		return "", err
 	}
+	_, _ = io.Copy(io.Discard, resp.Body)
 	_ = resp.Body.Close()
 	if etag := headerETag(resp.Header); etag != "" {
 		return etag, nil
@@ -272,10 +282,16 @@ func (b *Backend) Delete(ctx context.Context, key string) error {
 		return err
 	}
 	if resp.StatusCode == http.StatusNotFound {
+		_, _ = io.Copy(io.Discard, resp.Body)
 		_ = resp.Body.Close()
 		return nil // Delete is idempotent for the Backend contract.
 	}
-	return checkResponse(resp)
+	if err := checkResponse(resp); err != nil {
+		return err
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	return nil
 }
 
 func (b *Backend) DeleteIfMatch(ctx context.Context, key string, expected backend.ETag) error {
@@ -284,7 +300,7 @@ func (b *Backend) DeleteIfMatch(ctx context.Context, key string, expected backen
 	}
 	current, err := b.head(ctx, key)
 	if err != nil {
-		if errors.Is(mapError(err), backend.ErrNotFound) {
+		if errors.Is(err, backend.ErrNotFound) {
 			return backend.ErrPreconditionFailed
 		}
 		return err
@@ -403,24 +419,26 @@ func checkResponse(resp *http.Response) error {
 		Message string `json:"message"`
 	}
 	_ = json.NewDecoder(resp.Body).Decode(&payload)
-	return mapError(fmt.Errorf("cloudbase http %d: %s: %s", resp.StatusCode, payload.Code, payload.Message))
+	return mapStatusError(resp.StatusCode, payload.Code, payload.Message)
 }
 
-func mapError(err error) error {
-	if err == nil {
-		return nil
-	}
-	message := strings.ToLower(err.Error())
-	if strings.Contains(message, "404") || strings.Contains(message, "object_not_exist") || strings.Contains(message, "not found") {
+func mapStatusError(status int, code, message string) error {
+	codeLower := strings.ToLower(code)
+	switch status {
+	case http.StatusNotFound:
 		return backend.ErrNotFound
-	}
-	if strings.Contains(message, "304") {
+	case http.StatusNotModified:
 		return backend.ErrNotModified
-	}
-	if strings.Contains(message, "409") || strings.Contains(message, "already_exist") || strings.Contains(message, "precondition") {
+	case http.StatusConflict, http.StatusPreconditionFailed:
 		return backend.ErrPreconditionFailed
 	}
-	return err
+	if codeLower == "object_not_exist" {
+		return backend.ErrNotFound
+	}
+	if codeLower == "object_already_exist" {
+		return backend.ErrPreconditionFailed
+	}
+	return fmt.Errorf("cloudbase http %d: %s: %s", status, code, message)
 }
 
 func escapeSegment(value string) string { return url.PathEscape(value) }

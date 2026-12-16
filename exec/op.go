@@ -2,8 +2,6 @@ package exec
 
 import (
 	"context"
-	"fmt"
-	"os"
 	"sort"
 
 	"github.com/eslizn/cbs/engine/btree"
@@ -11,10 +9,7 @@ import (
 	"github.com/eslizn/cbs/engine/pager"
 	"github.com/eslizn/cbs/engine/sorter"
 	valuecmp "github.com/eslizn/cbs/engine/value"
-	"github.com/eslizn/cbs/engine/wal"
 	"github.com/eslizn/cbs/sql/analyzer"
-	"github.com/eslizn/cbs/vfs"
-	osvfs "github.com/eslizn/cbs/vfs/os"
 )
 
 // TableScan reads every row of a table B-Tree, decoding each cell's record
@@ -350,12 +345,10 @@ func (l *IndexLookup) Next(ctx context.Context) (*Row, error) {
 			}
 			values = decoded
 		} else {
-			rowID := key.Values[len(key.Values)-1].Int
-			if len(key.Values) > 0 && key.Values[len(key.Values)-1].Kind == format.ValueInt {
-				rowID = key.Values[len(key.Values)-1].Int
-			} else {
-				rowID = 0
+			if len(key.Values) == 0 || key.Values[len(key.Values)-1].Kind != format.ValueInt {
+				continue
 			}
+			rowID := key.Values[len(key.Values)-1].Int
 			if err := l.tabCur.SeekRowID(ctx, rowID); err != nil {
 				return nil, err
 			}
@@ -542,25 +535,19 @@ type SortKey struct {
 
 // Sort buffers child rows and emits them in sorted order. For datasets
 // that fit in memory (default: ~2 MiB), an in-memory stable sort is used.
-// Larger datasets automatically spill to a temporary B-Tree backed by a
-// temp file, using an N-way external merge sort — matching SQLite's
-// vdbeSorter (SorterOpen / SorterInsert / SorterSort / SorterNext).
+// Larger datasets automatically spill sorted runs directly to a temporary OS
+// file on disk using an N-way external merge sort.
 type Sort struct {
 	Child  Iterator
 	Keys   []SortKey
 	Params *EvalContext
 
 	// Internal state.
-	rows        []*Row
-	idx         int
-	loaded      bool
-	spilled     bool
-	sorter      *sorter.Sorter
-	tempPgr     *pager.WriteablePager // non-nil only when spilled
-	tempFile    *os.File              // temp file backing tempPgr
-	tempWALFile *os.File              // temp WAL file
-	tempWal     *wal.File             // WAL instance
-	tempTx      *pager.Tx             // temp transaction
+	rows    []*Row
+	idx     int
+	loaded  bool
+	spilled bool
+	sorter  *sorter.Sorter
 }
 
 func (s *Sort) Schema() *Schema { return s.Child.Schema() }
@@ -568,14 +555,11 @@ func (s *Sort) Schema() *Schema { return s.Child.Schema() }
 const sortMemLimit = sorter.DefaultMemLimit
 
 func (s *Sort) Open(ctx context.Context) error {
+	s.cleanupTemp(ctx)
 	s.rows = nil
 	s.idx = 0
 	s.loaded = false
 	s.spilled = false
-	s.sorter = nil
-	s.tempTx = nil
-	s.tempPgr = nil
-	s.tempFile = nil
 	return s.Child.Open(ctx)
 }
 
@@ -597,9 +581,15 @@ func (s *Sort) Next(ctx context.Context) (*Row, error) {
 	return r, nil
 }
 
-// collect reads all child rows, evaluating sort keys and either buffering
-// in memory or feeding the external sorter.
+// collect reads all child rows, evaluating sort keys once and either buffering
+// in memory or feeding the external disk-spilling sorter.
 func (s *Sort) collect(ctx context.Context) error {
+	type sortEntry struct {
+		row  *Row
+		vals []format.Value
+	}
+	var entries []sortEntry
+	memUsed := 0
 	for {
 		r, err := s.Child.Next(ctx)
 		if err != nil {
@@ -617,7 +607,7 @@ func (s *Sort) collect(ctx context.Context) error {
 			if err != nil {
 				return err
 			}
-			keys[ki] = v
+			keys[ki] = CloneValue(v)
 		}
 		if s.spilled {
 			// Feed into external sorter.
@@ -630,29 +620,22 @@ func (s *Sort) collect(ctx context.Context) error {
 			}
 			continue
 		}
-		// In-memory path: check threshold before appending.
-		est := len(s.rows)*256 + keySizeEst(keys)
-		if est > sortMemLimit && len(s.rows) >= 2 {
-			// Threshold exceeded — spill to external sorter.
-			if err := s.initSorter(ctx); err != nil {
-				return err
-			}
-			// Re-insert already buffered rows.
-			for _, row := range s.rows {
-				rk := make([]format.Value, len(s.Keys))
-				for ki, k := range s.Keys {
-					v, _ := k.Eval(row, s.Params)
-					rk[ki] = v
-				}
-				payload := encodeRowForSort(row)
+		// In-memory path: check cumulative row+key byte threshold before appending.
+		memUsed += 256 + keySizeEst(keys) + keySizeEst(r.Values)
+		if memUsed > sortMemLimit && len(entries) >= 2 {
+			// Threshold exceeded — spill to external disk sorter.
+			s.initSorter()
+			// Re-insert already buffered rows using their already-evaluated keys.
+			for _, e := range entries {
+				payload := encodeRowForSort(e.row)
 				if err := s.sorter.Insert(ctx, sorter.Entry{
-					Key:     s.adjustKeysForSort(rk),
+					Key:     s.adjustKeysForSort(e.vals),
 					Payload: payload,
 				}); err != nil {
 					return err
 				}
 			}
-			s.rows = nil
+			entries = nil
 			s.spilled = true
 			// Insert the current row too.
 			payload := encodeRowForSort(r)
@@ -664,34 +647,18 @@ func (s *Sort) collect(ctx context.Context) error {
 			}
 			continue
 		}
-		s.rows = append(s.rows, r)
+		entries = append(entries, sortEntry{row: r, vals: keys})
 	}
 	// Sort and finalise.
 	if s.spilled {
 		return s.sorter.Sort(ctx)
 	}
-	// In-memory sort.
-	// Pre-evaluate sort key values so eval errors are caught before sorting.
-	type sortEntry struct {
-		row  *Row
-		vals []format.Value
-	}
-	entries := make([]sortEntry, len(s.rows))
-	for ri, row := range s.rows {
-		entries[ri].row = row
-		entries[ri].vals = make([]format.Value, len(s.Keys))
-		for ki, k := range s.Keys {
-			v, err := k.Eval(row, s.Params)
-			if err != nil {
-				return err
-			}
-			entries[ri].vals[ki] = v
-		}
-	}
+	// In-memory sort using the single-pass pre-evaluated keys.
 	orders := s.sortOrders()
 	sort.SliceStable(entries, func(i, j int) bool {
 		return sorter.CompareKeysOrdered(entries[i].vals, entries[j].vals, orders) < 0
 	})
+	s.rows = make([]*Row, len(entries))
 	for i, e := range entries {
 		s.rows[i] = e.row
 	}
@@ -719,112 +686,10 @@ func (s *Sort) sortOrders() []sorter.KeyOrder {
 	return orders
 }
 
-// writeEmptySortDB initialises the sorter's temp file as an empty SQLite
-// database (valid page-1 header) so the write path (Allocate and the
-// freelist read) can boot instead of hitting EOF on a zero-length file.
-func writeEmptySortDB(f *os.File) error {
-	const pageSize = format.DefaultPageSize
-	hdr := &format.DBHeader{
-		PageSize:     pageSize,
-		WriteVersion: format.FileFormatWAL,
-		ReadVersion:  format.FileFormatWAL,
-		SchemaFormat: 4,
-		TextEncoding: format.UTF8,
-	}
-	page := make([]byte, pageSize)
-	if err := hdr.Encode(page[:format.HeaderSize]); err != nil {
-		return err
-	}
-	page[format.HeaderSize] = byte(format.LeafTable)
-	ps := uint16(pageSize)
-	page[format.HeaderSize+5] = byte(ps >> 8)
-	page[format.HeaderSize+6] = byte(ps)
-	_, err := f.WriteAt(page, 0)
-	return err
-}
-
-// initSorter creates a temp file + WAL + pager + transaction + sorter.
-func (s *Sort) initSorter(ctx context.Context) error {
-	f, err := os.CreateTemp("", "cbs-sort-*.tmp")
-	if err != nil {
-		return fmt.Errorf("sort: temp file: %w", err)
-	}
-	s.tempFile = f
-
-	if err := writeEmptySortDB(f); err != nil {
-		_ = f.Close()
-		_ = os.Remove(f.Name())
-		return fmt.Errorf("sort: init temp db: %w", err)
-	}
-
-	// Create a companion WAL file for write transactions.
-	wf, err := os.CreateTemp("", "cbs-sort-wal-*.tmp")
-	if err != nil {
-		_ = f.Close()
-		_ = os.Remove(f.Name())
-		return fmt.Errorf("sort: temp wal file: %w", err)
-	}
-	s.tempWALFile = wf
-
-	v := osvfs.New("")
-	flags := vfs.OpenReadWrite | vfs.OpenCreate
-	vf, err := v.Open(ctx, f.Name(), flags)
-	if err != nil {
-		_ = wf.Close()
-		_ = f.Close()
-		_ = os.Remove(wf.Name())
-		_ = os.Remove(f.Name())
-		return fmt.Errorf("sort: open temp file: %w", err)
-	}
-	wvf, err := v.Open(ctx, wf.Name(), flags)
-	if err != nil {
-		_ = vf.Close()
-		_ = wf.Close()
-		_ = f.Close()
-		_ = os.Remove(wf.Name())
-		_ = os.Remove(f.Name())
-		return fmt.Errorf("sort: open temp wal: %w", err)
-	}
-	const pageSize = 4096
-	walInst, err := wal.Open(ctx, wvf, pageSize)
-	if err != nil {
-		_ = wvf.Close()
-		_ = vf.Close()
-		_ = wf.Close()
-		_ = f.Close()
-		_ = os.Remove(wf.Name())
-		_ = os.Remove(f.Name())
-		return fmt.Errorf("sort: wal open: %w", err)
-	}
-	s.tempWal = walInst
-	pgr, err := pager.NewWithWAL(vf, pageSize, 0, pager.WriteOpts{WAL: walInst})
-	if err != nil {
-		_ = walInst.Close()
-		_ = wvf.Close()
-		_ = vf.Close()
-		_ = wf.Close()
-		_ = f.Close()
-		_ = os.Remove(wf.Name())
-		_ = os.Remove(f.Name())
-		return fmt.Errorf("sort: pager init: %w", err)
-	}
-	s.tempPgr = pgr
-	tx, err := pgr.Begin(ctx, pager.TxWrite)
-	if err != nil {
-		_ = pgr.Close(ctx)
-		_ = walInst.Close()
-		_ = wvf.Close()
-		_ = vf.Close()
-		_ = wf.Close()
-		_ = f.Close()
-		_ = os.Remove(wf.Name())
-		_ = os.Remove(f.Name())
-		return fmt.Errorf("sort: begin tx: %w", err)
-	}
-	s.tempTx = tx
-	s.sorter = sorter.New(tx, pageSize, 0, sortMemLimit)
+// initSorter creates a disk-spilling external sorter.
+func (s *Sort) initSorter() {
+	s.sorter = sorter.NewDisk(sortMemLimit)
 	s.sorter.SetKeyOrders(s.sortOrders())
-	return nil
 }
 
 // nextFromSorter reads the next row from the external sorter.
@@ -836,37 +701,19 @@ func (s *Sort) nextFromSorter(ctx context.Context) (*Row, error) {
 	if entry == nil {
 		return nil, nil
 	}
-	return decodeRowFromSort(entry.Payload), nil
+	return decodeRowFromSort(entry.Payload)
 }
 
-func (s *Sort) Close(ctx context.Context) error {
-	s.rows = nil
+func (s *Sort) cleanupTemp(ctx context.Context) {
 	if s.sorter != nil {
 		_ = s.sorter.Close(ctx)
 		s.sorter = nil
 	}
-	if s.tempTx != nil {
-		_ = s.tempTx.Rollback()
-		s.tempTx = nil
-	}
-	if s.tempPgr != nil {
-		_ = s.tempPgr.Close(ctx)
-		s.tempPgr = nil
-	}
-	if s.tempWal != nil {
-		_ = s.tempWal.Close()
-		s.tempWal = nil
-	}
-	if s.tempWALFile != nil {
-		_ = s.tempWALFile.Close()
-		_ = os.Remove(s.tempWALFile.Name())
-		s.tempWALFile = nil
-	}
-	if s.tempFile != nil {
-		_ = s.tempFile.Close()
-		_ = os.Remove(s.tempFile.Name())
-		s.tempFile = nil
-	}
+}
+
+func (s *Sort) Close(ctx context.Context) error {
+	s.rows = nil
+	s.cleanupTemp(ctx)
 	return s.Child.Close(ctx)
 }
 
@@ -878,17 +725,17 @@ func encodeRowForSort(r *Row) []byte {
 }
 
 // decodeRowFromSort deserialises a Row previously stored by encodeRowForSort.
-func decodeRowFromSort(data []byte) *Row {
+func decodeRowFromSort(data []byte) (*Row, error) {
 	rec, _, err := format.DecodeRecord(data)
 	if err != nil {
-		return &Row{Values: nil}
+		return nil, err
 	}
 	row := &Row{Values: rec.Values}
 	if n := len(rec.Values); n > 0 {
 		row.RowID = rec.Values[n-1].Int
 		row.Values = rec.Values[:n-1]
 	}
-	return row
+	return row, nil
 }
 
 func keySizeEst(keys []format.Value) int {

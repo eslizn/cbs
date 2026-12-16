@@ -178,7 +178,10 @@ func (c *FTS5Cursor) HiddenValues(ctx context.Context) ([]format.Value, error) {
 // table-name column (cursor id) and the rank column after the declared
 // columns.
 func (t *FTS5Table) HiddenColumns() []string {
-	return []string{t.name, "rank"}
+	t.mu.Lock()
+	name := t.name
+	t.mu.Unlock()
+	return []string{name, "rank"}
 }
 
 var (

@@ -178,18 +178,20 @@ func openCBSS3(ctx context.Context, dsn *DSN) (*Conn, error) {
 		return nil, err
 	}
 
+	stateDir, walDir := cbsS3CacheDirs(dsn)
+	return openCBSContainer(ctx, dsn, bk, stateDir, walDir)
+}
+
+func cbsS3CacheDirs(dsn *DSN) (stateDir, walDir string) {
 	cacheRoot := dsn.CacheDir
 	if cacheRoot == "" {
 		cacheRoot = filepath.Join(os.TempDir(), cbsCacheDir)
 	}
-	containerKey := dsn.Bucket
+	containerKey := sanitiseDirComponent(dsn.Bucket)
 	if dsn.KeyPrefix != "" {
 		containerKey += "_" + sanitiseDirComponent(dsn.KeyPrefix)
 	}
-	stateDir := filepath.Join(cacheRoot, containerKey, cbsStateDir)
-	walDir := filepath.Join(cacheRoot, containerKey, cbsWALDir)
-
-	return openCBSContainer(ctx, dsn, bk, stateDir, walDir)
+	return filepath.Join(cacheRoot, containerKey, cbsStateDir), filepath.Join(cacheRoot, containerKey, cbsWALDir)
 }
 
 // sanitiseDirComponent maps a free-form string into something safe to use
@@ -219,11 +221,12 @@ func sanitiseDirComponent(s string) string {
 // constructs cache + uploader + cbs.File, sets up WAL (rw mode), and
 // returns a fully wired Conn.
 func openCBSContainer(ctx context.Context, dsn *DSN, bk backend.Backend, stateDir, walDir string) (*Conn, error) {
+	safeDB := sanitiseDirComponent(dsn.DB)
 	// Reconcile any commit-state.json left over from a prior crash BEFORE
 	// we open the manifest -- the reconcile may pick up an etag the
 	// open path would otherwise treat as stale.
 	if dsn.Mode == "rw" {
-		if err := reconcileOnOpen(ctx, bk, stateDir, dsn.DB); err != nil {
+		if err := reconcileOnOpen(ctx, bk, stateDir, safeDB); err != nil {
 			return nil, fmt.Errorf("cbs: reconcile: %w", err)
 		}
 	}
@@ -267,7 +270,7 @@ func openCBSContainer(ctx context.Context, dsn *DSN, bk backend.Backend, stateDi
 	}
 
 	if dsn.Mode == "rw" {
-		tr, err := state.NewTracker(stateDir, dsn.DB)
+		tr, err := state.NewTracker(stateDir, safeDB)
 		if err != nil {
 			return nil, err
 		}
@@ -298,19 +301,11 @@ func openCBSContainer(ctx context.Context, dsn *DSN, bk backend.Backend, stateDi
 	}
 	st.cbsFile = cf
 
-	// Read the db header from the cbs.File. Empty manifests yield an empty
-	// db that we lazily initialise below for rw mode.
-	first := make([]byte, format.HeaderSize)
-	n, _ := cf.ReadAt(ctx, first, 0)
+	// Read the db header from the cbs.File. Only manifests with zero blocks
+	// represent an uninitialised database; read or decode errors on a
+	// non-empty database must fail instead of wiping existing cloud blocks.
 	var hdr *format.DBHeader
-	emptyDB := n < format.HeaderSize
-	if !emptyDB {
-		hdr, err = format.DecodeDBHeader(first)
-		if err != nil {
-			emptyDB = true
-		}
-	}
-	if emptyDB {
+	if len(db.BlocksOrig) == 0 {
 		if dsn.Mode != "rw" {
 			cleanupOpen()
 			return nil, fmt.Errorf("cbs: db %q is empty (open with mode=rw to initialise)", dsn.DB)
@@ -320,17 +315,28 @@ func openCBSContainer(ctx context.Context, dsn *DSN, bk backend.Backend, stateDi
 			cleanupOpen()
 			return nil, err
 		}
+	} else {
+		first := make([]byte, format.HeaderSize)
+		if n, readErr := cf.ReadAt(ctx, first, 0); (readErr != nil && !errors.Is(readErr, io.EOF)) || n < format.HeaderSize {
+			cleanupOpen()
+			return nil, fmt.Errorf("cbs: read db %q header (%d bytes): %w", dsn.DB, n, readErr)
+		}
+		hdr, err = format.DecodeDBHeader(first)
+		if err != nil {
+			cleanupOpen()
+			return nil, fmt.Errorf("cbs: decode db %q header: %w", dsn.DB, err)
+		}
 	}
 
 	conn := &Conn{hdr: hdr, cbs: st, management: &localManagementSource{state: st}, runtime: exec.NewRuntime()}
 
 	if dsn.Mode == "rw" {
 		// WAL is local-only: we never upload it to cloud.
-		if err := os.MkdirAll(walDir, 0o755); err != nil {
+		if err := os.MkdirAll(walDir, 0o700); err != nil {
 			cleanupOpen()
 			return nil, err
 		}
-		walPath := filepath.Join(walDir, dsn.DB+"-wal")
+		walPath := filepath.Join(walDir, sanitiseDirComponent(dsn.DB)+"-wal")
 		v := osvfs.New("")
 		wf, err := v.Open(ctx, walPath, vfs.OpenReadWrite|vfs.OpenCreate)
 		if err != nil {
@@ -565,7 +571,11 @@ func (c *Conn) drainWALToCBS(ctx context.Context) error {
 		return nil
 	}
 	pageSize := int(c.hdr.PageSize)
+	dbPages := c.wal.CommittedSize()
 	for _, pn := range pages {
+		if dbPages > 0 && uint32(pn) > dbPages {
+			continue
+		}
 		buf, ok, err := c.wal.Read(ctx, pn)
 		if err != nil {
 			return err
@@ -578,11 +588,22 @@ func (c *Conn) drainWALToCBS(ctx context.Context) error {
 			return err
 		}
 	}
+	if dbPages > 0 {
+		wantSize := int64(dbPages) * int64(pageSize)
+		if curSize, err := c.cbs.cbsFile.FileSize(ctx); err == nil && curSize > wantSize {
+			if err := c.cbs.cbsFile.Truncate(ctx, wantSize); err != nil {
+				return err
+			}
+		}
+	}
 	if err := c.cbs.cbsFile.Sync(ctx, vfs.SyncFull); err != nil {
 		return err
 	}
 	if err := c.wal.Reset(ctx); err != nil {
 		return err
+	}
+	if c.wpager != nil {
+		c.wpager.InvalidateCache()
 	}
 	return nil
 }
@@ -681,11 +702,6 @@ func (c *Conn) reloadIfStale(ctx context.Context) error {
 	}
 	c.cbs.cache.Retain(keep)
 
-	if newCat, err := loadCatalog(ctx, c.pager, c.hdr, c.vtabShadowStore()); err == nil {
-		c.catalog = newCat
-		installManagementTables(c.catalog, c.management)
-		installKVTable(c.catalog, c.cbs.kvStore)
-		c.schemaVersion++
-	}
+	_ = c.reloadCatalog(ctx, c.pager, false)
 	return nil
 }

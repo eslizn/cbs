@@ -61,6 +61,7 @@ func (e *jsonPathError) Error() string { return "bad JSON path: '" + e.path + "'
 type jsonParser struct {
 	s      string
 	pos    int
+	depth  int
 	strict bool // strict JSON mode: reject JSON5 constructs
 }
 
@@ -159,6 +160,11 @@ func (p *jsonParser) parseValue() (*jNode, error) {
 // parseObject parses { ... } with optional unquoted keys and trailing
 // commas (JSON5).
 func (p *jsonParser) parseObject() (*jNode, error) {
+	p.depth++
+	if p.depth > jsonbMaxDepth {
+		return nil, errors.New("JSON nested too deep")
+	}
+	defer func() { p.depth-- }()
 	p.pos++ // '{'
 	node := &jNode{kind: jObject}
 	for {
@@ -229,6 +235,11 @@ func (p *jsonParser) parseObject() (*jNode, error) {
 
 // parseArray parses [ ... ] with trailing commas (JSON5).
 func (p *jsonParser) parseArray() (*jNode, error) {
+	p.depth++
+	if p.depth > jsonbMaxDepth {
+		return nil, errors.New("JSON nested too deep")
+	}
+	defer func() { p.depth-- }()
 	p.pos++ // '['
 	node := &jNode{kind: jArray}
 	for {
@@ -774,7 +785,7 @@ func jsonGetPath(n *jNode, elems []jPathElement) *jNode {
 				return nil
 			}
 			i := int64(len(cur.vals)) - e.idx
-			if i < 0 {
+			if i < 0 || i >= int64(len(cur.vals)) {
 				return nil
 			}
 			cur = cur.vals[i]
@@ -816,11 +827,24 @@ func jsonSetRec(cur *jNode, elems []jPathElement, val *jNode, depth int) (*jNode
 				cur.vals = append(cur.vals, val)
 				return cur, true
 			}
-			// Create an intermediate object.
-			child := &jNode{kind: jObject}
+			// Create an intermediate container (array if the next step appends at 0/#,
+			// object otherwise) and attach it only if the remaining path succeeds.
+			next := elems[depth+1]
+			var child *jNode
+			if (next.kind == jPathIndex && next.idx == 0) ||
+				next.kind == jPathAppend ||
+				(next.kind == jPathFromEnd && next.idx == 0) {
+				child = &jNode{kind: jArray}
+			} else {
+				child = &jNode{kind: jObject}
+			}
+			newChild, ok := jsonSetRec(child, elems, val, depth+1)
+			if !ok {
+				return cur, false
+			}
 			cur.keys = append(cur.keys, jKey{raw: quoteKey(e.key), decoded: e.key})
-			cur.vals = append(cur.vals, child)
-			idx = len(cur.vals) - 1
+			cur.vals = append(cur.vals, newChild)
+			return cur, true
 		}
 		child := cur.vals[idx]
 		if last {
@@ -868,6 +892,13 @@ func jsonSetRec(cur *jNode, elems []jPathElement, val *jNode, depth int) (*jNode
 			return cur, false
 		}
 		i := int64(len(cur.vals)) - e.idx
+		if i == int64(len(cur.vals)) {
+			if last {
+				cur.vals = append(cur.vals, val)
+				return cur, true
+			}
+			return cur, false
+		}
 		if i < 0 || i >= int64(len(cur.vals)) {
 			return cur, false
 		}
@@ -971,9 +1002,9 @@ func jsonRemoveRec(cur *jNode, elems []jPathElement, depth int) (*jNode, bool) {
 	return cur, false
 }
 
-// quoteKey renders a key with double quotes.
+// quoteKey renders a key or string literal with JSON escaping (RFC 8259).
 func quoteKey(k string) string {
-	return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(k) + `"`
+	return quoteJSONString([]byte(k))
 }
 
 // ---- SQL-value conversion ---------------------------------------------
@@ -1439,6 +1470,9 @@ func jsonPatchNode(target, patch *jNode) *jNode {
 				continue
 			}
 			if idx < 0 {
+				if patchVal.kind == jObject {
+					patchVal = jsonPatchNode(&jNode{kind: jObject}, patchVal)
+				}
 				target.keys = append(target.keys, jKey{raw: quoteKey(key), decoded: key})
 				target.vals = append(target.vals, patchVal)
 			} else {

@@ -1,6 +1,9 @@
 package format
 
-import "encoding/binary"
+import (
+	"encoding/binary"
+	"math"
+)
 
 // PayloadSplit returns (inlineBytes, overflowBytes) for a cell payload of
 // size totalPayload on a page with usable size = pageSize - reservedPerPage.
@@ -103,7 +106,7 @@ func DecodeTableLeafCell(buf []byte, pageSize, reservedPerPage uint32) (TableLea
 	if err != nil {
 		return TableLeafCell{}, 0, err
 	}
-	if pSize < 0 {
+	if pSize < 0 || uint64(pSize) > math.MaxUint32 {
 		return TableLeafCell{}, 0, ErrInvalidSerialType
 	}
 	off += n
@@ -159,7 +162,7 @@ func DecodeIndexLeafCell(buf []byte, pageSize, reservedPerPage uint32) (IndexLea
 	if err != nil {
 		return IndexLeafCell{}, 0, err
 	}
-	if pSize < 0 {
+	if pSize < 0 || uint64(pSize) > math.MaxUint32 {
 		return IndexLeafCell{}, 0, ErrInvalidSerialType
 	}
 	off := n
@@ -192,7 +195,7 @@ func DecodeIndexInteriorCell(buf []byte, pageSize, reservedPerPage uint32) (Inde
 	if err != nil {
 		return IndexInteriorCell{}, 0, err
 	}
-	if pSize < 0 {
+	if pSize < 0 || uint64(pSize) > math.MaxUint32 {
 		return IndexInteriorCell{}, 0, ErrInvalidSerialType
 	}
 	off += n

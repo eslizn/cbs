@@ -15,7 +15,11 @@ import (
 // store remains connection-local; transaction hooks decide when dirty values
 // are committed through backend OCC.
 func NewKVTable(store *kv.Store) Table {
-	return &kvTable{store: store, rows: make(map[int64]string)}
+	return &kvTable{
+		store:      store,
+		rows:       make(map[int64]string),
+		keyToRowID: make(map[string]int64),
+	}
 }
 
 // NewKVMetaTable exposes the metadata companion required by the official
@@ -61,9 +65,11 @@ func (*kvMetaTable) Update(context.Context, int64, []format.Value) error {
 }
 
 type kvTable struct {
-	mu    sync.Mutex
-	store *kv.Store
-	rows  map[int64]string
+	mu         sync.Mutex
+	store      *kv.Store
+	rows       map[int64]string
+	keyToRowID map[string]int64
+	nextRowID  int64
 }
 
 func (*kvTable) Schema() *Schema {
@@ -71,26 +77,36 @@ func (*kvTable) Schema() *Schema {
 }
 
 func (t *kvTable) Open(ctx context.Context) (Cursor, error) {
-	var rows []Row
-	var rowID int64
-	var keys []string
+	type kvEntry struct {
+		key   []byte
+		value []byte
+	}
+	var entries []kvEntry
 	err := t.store.Range(ctx, "", func(key, value []byte) error {
-		rowID++
-		keyCopy := string(key)
-		keys = append(keys, keyCopy)
-		rows = append(rows, Row{RowID: rowID, Values: []format.Value{
-			{Kind: format.ValueText, Bytes: append([]byte(nil), key...)},
-			{Kind: format.ValueText, Bytes: append([]byte(nil), value...)},
-		}})
+		entries = append(entries, kvEntry{
+			key:   append([]byte(nil), key...),
+			value: append([]byte(nil), value...),
+		})
 		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
 	t.mu.Lock()
-	t.rows = make(map[int64]string, len(keys))
-	for i, key := range keys {
-		t.rows[int64(i+1)] = key
+	rows := make([]Row, 0, len(entries))
+	for _, e := range entries {
+		k := string(e.key)
+		rowID, ok := t.keyToRowID[k]
+		if !ok {
+			t.nextRowID++
+			rowID = t.nextRowID
+			t.keyToRowID[k] = rowID
+			t.rows[rowID] = k
+		}
+		rows = append(rows, Row{RowID: rowID, Values: []format.Value{
+			{Kind: format.ValueText, Bytes: e.key},
+			{Kind: format.ValueText, Bytes: e.value},
+		}})
 	}
 	t.mu.Unlock()
 	return &kvCursor{rows: rows}, nil
@@ -111,7 +127,16 @@ func (t *kvTable) Delete(ctx context.Context, rowid int64) error {
 	if key == "" {
 		return errors.New("vtab: bcv_kv row is no longer present")
 	}
-	return t.store.Delete(ctx, key)
+	err := t.store.Delete(ctx, key)
+	if err == nil {
+		t.mu.Lock()
+		if t.rows[rowid] == key {
+			delete(t.rows, rowid)
+			delete(t.keyToRowID, key)
+		}
+		t.mu.Unlock()
+	}
+	return err
 }
 
 func (t *kvTable) Update(ctx context.Context, rowid int64, row []format.Value) error {
@@ -121,14 +146,29 @@ func (t *kvTable) Update(ctx context.Context, rowid int64, row []format.Value) e
 	}
 	t.mu.Lock()
 	oldKey := t.rows[rowid]
-	t.rows[rowid] = newKey
 	t.mu.Unlock()
 	if oldKey != "" && oldKey != newKey {
 		if err := t.store.Delete(ctx, oldKey); err != nil {
 			return err
 		}
 	}
-	return t.store.Put(ctx, newKey, value)
+	err = t.store.Put(ctx, newKey, value)
+	if err == nil {
+		t.mu.Lock()
+		if t.rows == nil {
+			t.rows = make(map[int64]string)
+		}
+		if t.keyToRowID == nil {
+			t.keyToRowID = make(map[string]int64)
+		}
+		if oldKey != "" && oldKey != newKey {
+			delete(t.keyToRowID, oldKey)
+		}
+		t.rows[rowid] = newKey
+		t.keyToRowID[newKey] = rowid
+		t.mu.Unlock()
+	}
+	return err
 }
 
 func (t *kvTable) Begin() error { return nil }

@@ -48,14 +48,14 @@ func (w *fts5SegmentWriter) writeTerm(term string, doclist []byte) {
 	// Term bytes are prefixed with '0' (FTS5_MAIN_PREFIX) before the
 	// dictionary ordering, matching the reference index.
 	stored := append([]byte{FTS5MainPrefix}, term...)
-	if len(w.buf)+len(w.pgidx)+len(stored)+2 >= w.pgsz && len(w.buf) > 4 {
+	if len(w.buf)+len(w.pgidx)+len(stored)+len(doclist)+12 >= w.pgsz && len(w.buf) > 4 {
 		w.flushLeaf()
 	}
 	if w.first && len(w.firstTermCur) == 0 {
 		w.firstTermCur = append([]byte{}, stored...)
 	}
 	// pgidx entry: offset delta (header-inclusive), first entry is 4.
-	var tmp [9]byte
+	var tmp [10]byte
 	n := fts5PutVarint(tmp[:], uint64(len(w.buf)-w.iPrevOff))
 	w.pgidx = append(w.pgidx, tmp[:n]...)
 	w.iPrevOff = len(w.buf)
@@ -88,7 +88,7 @@ func (w *fts5SegmentWriter) writeTerm(term string, doclist []byte) {
 // (called by the caller before appending a doclist that begins a page).
 func (w *fts5SegmentWriter) writeFirstRowid(rowid int64) {
 	if !w.firstRowidSet {
-		var tmp [9]byte
+		var tmp [10]byte
 		n := fts5PutVarint(tmp[:], uint64(rowid))
 		off := len(w.buf)
 		w.buf = append(w.buf, tmp[:n]...)
@@ -130,6 +130,64 @@ func (w *fts5SegmentWriter) finish() ([][]byte, int64) {
 // FTS5MainPrefix is the first byte of every stored term ('0').
 const FTS5MainPrefix = '0'
 
+func (t *FTS5Table) effectivePgsz() int {
+	if t.pgsz > 0 {
+		return t.pgsz
+	}
+	return 4096
+}
+
+// writeSegmentLocked serializes sorted (terms, doclists) into _data leaf
+// pages and _idx separator rows under segid, returning the last page
+// number written.
+func (t *FTS5Table) writeSegmentLocked(
+	ctx context.Context,
+	tx *pager.Tx,
+	dataRoot, idxRoot int64,
+	segid int64,
+	terms []string,
+	doclists [][]byte,
+	pageSize, reserved uint32,
+) (int64, error) {
+	w := newFTS5SegmentWriter(segid, t.effectivePgsz())
+	for i, term := range terms {
+		w.writeTerm(term, doclists[i])
+	}
+	leaves, pgnoLast := w.finish()
+
+	for i, leaf := range leaves {
+		pgno := int64(i + 1)
+		if err := writeFTS5ShadowRow(ctx, tx, dataRoot, pageSize, reserved, fts5SegmentRowid(segid, pgno), leaf); err != nil {
+			return 0, err
+		}
+	}
+	// _idx rows: page 1 carries an empty term (the writer's initial btterm);
+	// pages 2..n carry their first stored term. pgno = page*2.
+	in := &btree.IndexInserter{
+		Tx: tx, RootPage: pager.PageNo(idxRoot),
+		PageSize: pageSize, Reserved: reserved,
+	}
+	last := int64(len(leaves))
+	if last == 0 {
+		last = 1
+	}
+	for pg := int64(1); pg <= last; pg++ {
+		var term []byte
+		if pg > 1 && int(pg)-1 < len(w.firstTerm) {
+			term = w.firstTerm[pg-1]
+		}
+		payload := format.EncodeRecord([]format.Value{
+			{Kind: format.ValueInt, Int: segid},
+			{Kind: format.ValueBlob, Bytes: term},
+			{Kind: format.ValueInt, Int: pg * 2},
+		})
+		if err := in.Insert(ctx, payload); err != nil {
+			return 0, err
+		}
+	}
+	return pgnoLast, nil
+}
+
 // flushLocked writes the accumulated pending doclists as one new
 // segment and updates the structure record, docsize/averages records
 // and the _idx table inside tx.
@@ -145,67 +203,21 @@ func (t *FTS5Table) flushLocked(ctx context.Context, tx *pager.Tx, pageSize uint
 	if !ok {
 		return fmt.Errorf("vtab: fts5 %q: %s_idx shadow table not found", t.name, t.name)
 	}
-	// Sort terms (stored form includes the '0' prefix).
+	// Sort terms (stored form prefixes every term with '0', preserving order).
 	terms := make([]string, 0, len(t.pending))
 	for term := range t.pending {
 		terms = append(terms, term)
 	}
-	sort.Slice(terms, func(i, j int) bool {
-		si := append([]byte{FTS5MainPrefix}, terms[i]...)
-		sj := append([]byte{FTS5MainPrefix}, terms[j]...)
-		return string(si) < string(sj)
-	})
+	sort.Strings(terms)
+	doclists := make([][]byte, len(terms))
+	for i, term := range terms {
+		doclists[i] = fts5EncodeDoclist(t.pending[term].entries, t.detail)
+	}
 	segid := t.nextSegid
-	w := newFTS5SegmentWriter(segid, 4096)
-	for _, term := range terms {
-		dl := t.pending[term]
-		doclist := fts5EncodeDoclist(dl.entries, t.detail)
-		w.writeTerm(term, doclist)
+	pgnoLast, err := t.writeSegmentLocked(ctx, tx, dataRoot, idxRoot, segid, terms, doclists, pageSize, reserved)
+	if err != nil {
+		return err
 	}
-	leaves, pgnoLast := w.finish()
-
-	put := func(rowID int64, blob []byte) error {
-		return writeFTS5ShadowRow(ctx, tx, dataRoot, pageSize, reserved, rowID, blob)
-	}
-	for i, leaf := range leaves {
-		pgno := int64(i + 1)
-		if err := put(fts5SegmentRowid(segid, pgno), leaf); err != nil {
-			return err
-		}
-	}
-	// _idx rows: one per leaf page after the first (term = first term of
-	// that page, pgno = page*2), plus a trailing entry for the last page
-	// (segid, '', last*2). A single-page segment yields (segid, '', 2),
-	// matching the reference layout.
-	{
-		in := &btree.IndexInserter{
-			Tx: tx, RootPage: pager.PageNo(idxRoot),
-			PageSize: pageSize, Reserved: reserved,
-		}
-		idxPayload := func(term []byte, pgno int64) []byte {
-			return format.EncodeRecord([]format.Value{
-				{Kind: format.ValueInt, Int: segid},
-				{Kind: format.ValueBlob, Bytes: term},
-				{Kind: format.ValueInt, Int: pgno},
-			})
-		}
-		// Page 1 carries an empty term (the writer's initial btterm);
-		// pages 2..n carry their first term. pgno = page*2.
-		last := int64(len(leaves))
-		if last == 0 {
-			last = 1
-		}
-		for pg := int64(1); pg <= last; pg++ {
-			var term []byte
-			if pg > 1 && int(pg)-1 < len(w.firstTerm) {
-				term = w.firstTerm[pg-1]
-			}
-			if err := in.Insert(ctx, idxPayload(term, pg*2)); err != nil {
-				return err
-			}
-		}
-	}
-	_ = idxRoot
 
 	// Update the structure record.
 	if t.structure == nil {
@@ -219,8 +231,8 @@ func (t *FTS5Table) flushLocked(ctx context.Context, tx *pager.Tx, pageSize uint
 	}
 	lvl := &t.structure.levels[0]
 	lvl.segs = append(lvl.segs, seg)
-	t.structure.nWriteCnt++
-	if err := put(fts5StructureRowid, fts5EncodeStructure(t.cookie, t.structure.levels, t.structure.nWriteCnt)); err != nil {
+	t.structure.nWriteCnt += pgnoLast
+	if err := writeFTS5ShadowRow(ctx, tx, dataRoot, pageSize, reserved, fts5StructureRowid, fts5EncodeStructure(t.cookie, t.structure.levels, t.structure.nWriteCnt)); err != nil {
 		return err
 	}
 	t.nextSegid = segid + 1

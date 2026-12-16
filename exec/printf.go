@@ -2,11 +2,13 @@ package exec
 
 import (
 	"bytes"
+	"errors"
 	"math"
 	"strconv"
 	"strings"
 
 	"github.com/eslizn/cbs/engine/format"
+	"github.com/eslizn/cbs/errs"
 )
 
 // sqlitePrintf renders a format string with SQLite's printf() semantics,
@@ -14,6 +16,11 @@ import (
 // isNull is true when the accumulated output is empty — SQLite reports
 // NULL for printf(”) and for formats whose first conversion is invalid.
 func sqlitePrintf(formatString string, args []format.Value) (string, bool) {
+	s, isNull, _ := sqlitePrintfErr(formatString, args)
+	return s, isNull
+}
+
+func sqlitePrintfErr(formatString string, args []format.Value) (string, bool, error) {
 	a := &printfArgs{args: args}
 	var out strings.Builder
 	null := true // nothing appended yet → result is NULL
@@ -87,14 +94,21 @@ func sqlitePrintf(formatString string, args []format.Value) (string, bool) {
 			w := a.getInt()
 			if w < 0 {
 				flagLeftJustify = true
-				if w != math.MinInt64 {
-					width = int(-w)
+				if w < -maxSQLStringOrBlobLen {
+					return "", false, errs.New(errs.TooBig, "string or blob too big")
 				}
+				width = int(-w)
 			} else {
+				if w > maxSQLStringOrBlobLen {
+					return "", false, errs.New(errs.TooBig, "string or blob too big")
+				}
 				width = int(w)
 			}
 		} else if c >= '1' && c <= '9' {
 			for c >= '0' && c <= '9' {
+				if width > maxSQLStringOrBlobLen {
+					return "", false, errs.New(errs.TooBig, "string or blob too big")
+				}
 				width = width*10 + int(c-'0')
 				i++
 				if i >= len(f) {
@@ -122,9 +136,20 @@ func sqlitePrintf(formatString string, args []format.Value) (string, bool) {
 				} else {
 					c = f[i]
 				}
-				precision = int(a.getInt())
+				p := a.getInt()
+				if p > maxSQLStringOrBlobLen {
+					return "", false, errs.New(errs.TooBig, "string or blob too big")
+				}
+				if p < 0 {
+					precision = -1
+				} else {
+					precision = int(p)
+				}
 			} else {
 				for c >= '0' && c <= '9' {
+					if precision > maxSQLStringOrBlobLen {
+						return "", false, errs.New(errs.TooBig, "string or blob too big")
+					}
 					precision = precision*10 + int(c-'0')
 					i++
 					if i >= len(f) {
@@ -136,12 +161,16 @@ func sqlitePrintf(formatString string, args []format.Value) (string, bool) {
 			}
 		}
 
+		if width > maxSQLStringOrBlobLen || precision > maxSQLStringOrBlobLen {
+			return "", false, errs.New(errs.TooBig, "string or blob too big")
+		}
+
 		// Conversion type.
 		infop := printfInfoOf(c)
 		if infop == nil {
 			// Unknown conversion: stop formatting; the accumulated
 			// output so far is the result (NULL if empty).
-			return out.String(), null
+			return out.String(), null, nil
 		}
 		xtype := infop.typ
 
@@ -183,6 +212,11 @@ func sqlitePrintf(formatString string, args []format.Value) (string, bool) {
 				if flagZeroPad {
 					// 9 followed by zeros (rendered via huge iDP)
 					var sb strings.Builder
+					if s.sign == '-' {
+						sb.WriteByte('-')
+					} else if flagPrefix != 0 {
+						sb.WriteByte(flagPrefix)
+					}
 					sb.WriteByte('9')
 					for k := 0; k < precision; k++ {
 						sb.WriteByte('0')
@@ -634,9 +668,6 @@ func sqlitePrintf(formatString string, args []format.Value) (string, bool) {
 			length = 0
 			width = 0
 			goto doWidth
-		default:
-			// etTOKEN / etSRCITEM / invalid: stop formatting.
-			return out.String(), null
 		}
 
 	adjustWidthForUTF8:
@@ -670,7 +701,7 @@ func sqlitePrintf(formatString string, args []format.Value) (string, bool) {
 		}
 		null = false
 	}
-	return out.String(), null
+	return out.String(), null, nil
 }
 
 // utf8PrefixLen returns the byte length of the longest prefix of s with
@@ -862,12 +893,12 @@ func valueToInt64Strict(v format.Value) int64 {
 		}
 		n, err := strconv.ParseInt(intPart, 10, 64)
 		if err != nil {
-			if errorsIs(err, strconv.ErrRange) {
+			if errors.Is(err, strconv.ErrRange) {
 				// Overflow: sqlite3_value_int64 saturates via the double
 				// path for huge values.
 				f, ferr := strconv.ParseFloat(p, 64)
 				if ferr == nil {
-					return int64(f)
+					return floatToInt64(f)
 				}
 			}
 			return 0
@@ -1213,11 +1244,6 @@ func leadingZeros64(v uint64) int {
 		n++
 	}
 	return n
-}
-
-// errorsIs is a tiny helper matching errors.Is for strconv.ErrRange.
-func errorsIs(err, target error) bool {
-	return err == target
 }
 
 // roundTrips reports whether v×10^p parses back to r (SQLite's

@@ -121,11 +121,11 @@ func (p *Provider) GetBlock(ctx context.Context, id manifest.BlockID, _ bool) (c
 	}
 	p.touchMRULocked(uint32(index))
 	key := append([]byte(nil), p.key...)
-	p.mu.Unlock()
-
 	data := make([]byte, p.blockSize)
-	if _, err := p.data.ReadAt(data, int64(slot-1)*p.blockSize); err != nil {
-		return nil, err
+	_, readErr := p.data.ReadAt(data, int64(slot-1)*p.blockSize)
+	p.mu.Unlock()
+	if readErr != nil {
+		return nil, readErr
 	}
 	if len(key) != 0 {
 		if err := encrypt.Transform(key, int64(slot-1)*p.blockSize, data); err != nil {

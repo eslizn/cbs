@@ -25,6 +25,9 @@ func (m *Manifest) Encode() ([]byte, error) {
 	if m.Version != Version {
 		return nil, fmt.Errorf("%w: cannot encode version %d", ErrUnsupportedVersion, m.Version)
 	}
+	if m.BlockSize == 0 {
+		return nil, fmt.Errorf("%w: block_size must be > 0", ErrBlockSizePageSize)
+	}
 	if m.NameBytes < MinNameBytes || m.NameBytes > MaxNameBytes {
 		return nil, fmt.Errorf("%w: got %d", ErrInvalidNameBytes, m.NameBytes)
 	}

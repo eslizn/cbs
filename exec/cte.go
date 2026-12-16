@@ -39,12 +39,15 @@ func (c *CteScan) Schema() *Schema { return c.schema }
 
 func (c *CteScan) Open(ctx context.Context) error {
 	if !c.primed {
+		c.rows = nil
 		if err := c.Plan.Open(ctx); err != nil {
 			return err
 		}
 		for {
 			r, err := c.Plan.Next(ctx)
 			if err != nil {
+				_ = c.Plan.Close(ctx)
+				c.rows = nil
 				return err
 			}
 			if r == nil {
@@ -53,6 +56,7 @@ func (c *CteScan) Open(ctx context.Context) error {
 			c.rows = append(c.rows, CloneRow(r))
 		}
 		if err := c.Plan.Close(ctx); err != nil {
+			c.rows = nil
 			return err
 		}
 		c.primed = true
@@ -105,11 +109,12 @@ type RecursiveCteScan struct {
 	Anchor    Iterator
 	Recursive Iterator // re-opened each iteration
 
-	rows   []*Row
-	pos    int
-	seq    []*Row // new rows from last iteration
-	primed bool
-	schema *Schema
+	rows       []*Row
+	pos        int
+	seq        []*Row // new rows from last iteration
+	primed     bool
+	anchorOpen bool
+	schema     *Schema
 
 	dedup      bool             // UNION (distinct) recursion
 	limit      int64            // total row cap (0 = unlimited)
@@ -135,11 +140,20 @@ func NewRecursiveCteScan(anchor, recursive Iterator, names []string, dedup bool,
 func (r *RecursiveCteScan) Schema() *Schema { return r.schema }
 
 func (r *RecursiveCteScan) Open(ctx context.Context) error {
+	if r.anchorOpen {
+		_ = r.Anchor.Close(ctx)
+		r.anchorOpen = false
+	}
 	r.rows = nil
+	r.seq = nil
 	r.pos = 0
 	r.primed = false
 	r.seen = nil
-	return r.Anchor.Open(ctx)
+	if err := r.Anchor.Open(ctx); err != nil {
+		return err
+	}
+	r.anchorOpen = true
+	return nil
 }
 
 func (r *RecursiveCteScan) Next(ctx context.Context) (*Row, error) {
@@ -151,6 +165,8 @@ func (r *RecursiveCteScan) Next(ctx context.Context) (*Row, error) {
 		for {
 			row, err := r.Anchor.Next(ctx)
 			if err != nil {
+				_ = r.Anchor.Close(ctx)
+				r.anchorOpen = false
 				return nil, err
 			}
 			if row == nil {
@@ -166,18 +182,28 @@ func (r *RecursiveCteScan) Next(ctx context.Context) (*Row, error) {
 				break
 			}
 		}
-		r.Anchor.Close(ctx)
+		if err := r.Anchor.Close(ctx); err != nil {
+			r.anchorOpen = false
+			return nil, err
+		}
+		r.anchorOpen = false
 
 		// Phase 2: iterate the queue to fixpoint.
 		for len(r.seq) > 0 && (r.limit == 0 || int64(len(r.rows)) < r.limit) {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			// Inject the current queue into the self-reference inside the
 			// recursive term, then run it once.
 			r.injectSeq()
-			r.Recursive.Open(ctx)
+			if err := r.Recursive.Open(ctx); err != nil {
+				return nil, err
+			}
 			var next []*Row
 			for {
 				row, err := r.Recursive.Next(ctx)
 				if err != nil {
+					_ = r.Recursive.Close(ctx)
 					return nil, err
 				}
 				if row == nil {
@@ -193,7 +219,9 @@ func (r *RecursiveCteScan) Next(ctx context.Context) (*Row, error) {
 					break
 				}
 			}
-			r.Recursive.Close(ctx)
+			if err := r.Recursive.Close(ctx); err != nil {
+				return nil, err
+			}
 			r.seq = next
 		}
 		r.primed = true
@@ -233,14 +261,17 @@ func (r *RecursiveCteScan) encodeKey(vals []format.Value) string {
 }
 
 func (r *RecursiveCteScan) injectSeq() {
-	// Walk the recursive plan looking for CteScan nodes and inject seq.
+	// Walk the recursive plan looking for self-reference CteScan nodes and inject seq.
 	injectIntoPlan(r.Recursive, r.seq)
 }
 
 func injectIntoPlan(it Iterator, rows []*Row) bool {
 	if cs, ok := it.(*CteScan); ok {
-		cs.ResetWithRows(rows)
-		return true
+		if _, isSelf := cs.Plan.(*EmptyIterator); isSelf {
+			cs.ResetWithRows(rows)
+			return true
+		}
+		return injectIntoPlan(cs.Plan, rows)
 	}
 	if fl, ok := it.(*Filter); ok {
 		return injectIntoPlan(fl.Child, rows)
@@ -251,6 +282,9 @@ func injectIntoPlan(it Iterator, rows []*Row) bool {
 	if so, ok := it.(*Sort); ok {
 		return injectIntoPlan(so.Child, rows)
 	}
+	if rev, ok := it.(*Reverse); ok {
+		return injectIntoPlan(rev.Child, rows)
+	}
 	if ha, ok := it.(*HashAggregate); ok {
 		return injectIntoPlan(ha.Child, rows)
 	}
@@ -258,16 +292,19 @@ func injectIntoPlan(it Iterator, rows []*Row) bool {
 		return false
 	}
 	if nl, ok := it.(*NestedLoopJoin); ok {
-		if injectIntoPlan(nl.Left, rows) {
-			return true
-		}
-		return injectIntoPlan(nl.Right, rows)
+		l := injectIntoPlan(nl.Left, rows)
+		r := injectIntoPlan(nl.Right, rows)
+		return l || r
 	}
 	if hj, ok := it.(*HashJoin); ok {
-		if injectIntoPlan(hj.Left, rows) {
-			return true
-		}
-		return injectIntoPlan(hj.Right, rows)
+		l := injectIntoPlan(hj.Left, rows)
+		r := injectIntoPlan(hj.Right, rows)
+		return l || r
+	}
+	if mj, ok := it.(*MergeJoin); ok {
+		l := injectIntoPlan(mj.Left, rows)
+		r := injectIntoPlan(mj.Right, rows)
+		return l || r
 	}
 	if lim, ok := it.(*Limit); ok {
 		return injectIntoPlan(lim.Child, rows)
@@ -276,10 +313,9 @@ func injectIntoPlan(it Iterator, rows []*Row) bool {
 		return injectIntoPlan(d.Child, rows)
 	}
 	if u, ok := it.(*UnionAll); ok {
-		if injectIntoPlan(u.Left, rows) {
-			return true
-		}
-		return injectIntoPlan(u.Right, rows)
+		l := injectIntoPlan(u.Left, rows)
+		r := injectIntoPlan(u.Right, rows)
+		return l || r
 	}
 	if ws, ok := it.(*WindowSort); ok {
 		return injectIntoPlan(ws.Child, rows)
@@ -298,8 +334,14 @@ func (e *EmptyIterator) Next(context.Context) (*Row, error) { return nil, nil }
 func (e *EmptyIterator) Close(context.Context) error        { return nil }
 
 func (r *RecursiveCteScan) Close(ctx context.Context) error {
+	var err error
+	if r.anchorOpen {
+		err = r.Anchor.Close(ctx)
+		r.anchorOpen = false
+	}
 	r.rows = nil
 	r.seq = nil
+	r.seen = nil
 	r.primed = false
-	return nil
+	return err
 }

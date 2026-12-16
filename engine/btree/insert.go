@@ -119,6 +119,16 @@ func (in *Inserter) insertIntoLeaf(ctx context.Context, leafPgno pager.PageNo, r
 	}
 	totalPayload := uint64(len(payload))
 	cellSize, overflow := format.TableLeafCellSize(rowID, uint32(totalPayload), in.PageSize, in.Reserved)
+	if pb.FreeSpace() < int(cellSize)+2 {
+		// Try defragmenting first; if still no room, page is genuinely full.
+		// Check BEFORE allocating overflow pages so ErrPageFull does not leak them.
+		if err := pb.Defragment(in.PageSize, in.Reserved); err != nil {
+			return err
+		}
+		if pb.FreeSpace() < int(cellSize)+2 {
+			return ErrPageFull
+		}
+	}
 
 	// Decide inline payload + optional overflow chain.
 	var (
@@ -146,15 +156,6 @@ func (in *Inserter) insertIntoLeaf(ctx context.Context, leafPgno pager.PageNo, r
 	cw := format.EncodeTableLeafCell(rowID, totalPayload, inlineBytes, firstOverflowPgno)
 	if int(cellSize) != len(cw.Bytes) {
 		return errors.New("btree: cell size estimate mismatch")
-	}
-	if pb.FreeSpace() < int(cellSize)+2 {
-		// Try defragmenting first; if still no room, page is genuinely full.
-		if err := pb.Defragment(in.PageSize, in.Reserved); err != nil {
-			return err
-		}
-		if pb.FreeSpace() < int(cellSize)+2 {
-			return ErrPageFull
-		}
 	}
 	if err := pb.InsertLeafCell(idx, cw.Bytes); err != nil {
 		return err
@@ -444,7 +445,8 @@ func (de *Deleter) tryMergeLeaf(ctx context.Context, leafPgno pager.PageNo, ance
 	// copied because the source slices alias the page buffers, which are
 	// overwritten while the sibling is rebuilt below.
 	var cells []leafCell
-	collect := func(bt *format.BTreePage) error {
+	var movedOverflows []uint32
+	collect := func(bt *format.BTreePage, trackOverflow bool) error {
 		for i := 0; i < int(bt.CellCount); i++ {
 			cb, err := bt.CellSlice(i)
 			if err != nil {
@@ -454,16 +456,19 @@ func (de *Deleter) tryMergeLeaf(ctx context.Context, leafPgno pager.PageNo, ance
 			if err != nil {
 				return err
 			}
+			if trackOverflow && tc.OverflowFirstPage != 0 {
+				movedOverflows = append(movedOverflows, tc.OverflowFirstPage)
+			}
 			data := make([]byte, n)
 			copy(data, cb[:n])
 			cells = append(cells, leafCell{rowID: tc.RowID, data: data})
 		}
 		return nil
 	}
-	if err := collect(leafBT); err != nil {
+	if err := collect(leafBT, true); err != nil {
 		return err
 	}
-	if err := collect(sibBT); err != nil {
+	if err := collect(sibBT, false); err != nil {
 		return err
 	}
 
@@ -487,6 +492,11 @@ func (de *Deleter) tryMergeLeaf(ctx context.Context, leafPgno pager.PageNo, ance
 			return err
 		}
 	}
+	for _, ovfl := range movedOverflows {
+		if err := de.Tx.PtrmapSet(ctx, pager.PageNo(ovfl), pager.PtrmapOverflow1, uint32(siblingPgno)); err != nil {
+			return err
+		}
+	}
 
 	// Update the parent: the merged cells live in the sibling.
 	parentPB := format.LoadPageBuilder(parentBT, parentPage)
@@ -501,6 +511,9 @@ func (de *Deleter) tryMergeLeaf(ctx context.Context, leafPgno pager.PageNo, ance
 			if err := parentPB.DeleteCell(leafIdx); err != nil {
 				return err
 			}
+		}
+		if err := de.Tx.Free(ctx, leafPgno); err != nil {
+			return err
 		}
 	case siblingIsRightMost:
 		// The leaf was the parent's rightmost child (no divider cell);
@@ -525,6 +538,148 @@ func (de *Deleter) tryMergeLeaf(ctx context.Context, leafPgno pager.PageNo, ance
 	}
 
 	return nil
+}
+
+// freeOverflowPages returns an overflow page chain starting at firstPgno to
+// the freelist.
+func freeOverflowPages(ctx context.Context, tx *pager.Tx, firstPgno uint32) error {
+	pgno := firstPgno
+	for pgno != 0 {
+		page, err := tx.Page(ctx, pager.PageNo(pgno))
+		if err != nil {
+			return err
+		}
+		next := uint32(0)
+		if len(page) >= 4 {
+			next = uint32(page[0])<<24 | uint32(page[1])<<16 | uint32(page[2])<<8 | uint32(page[3])
+		}
+		if err := tx.Free(ctx, pager.PageNo(pgno)); err != nil {
+			return err
+		}
+		pgno = next
+	}
+	return nil
+}
+
+// updateMovedPageChildPtrmaps re-parents all child B-tree pages and overflow1
+// chains referenced by a page whose bytes were copied into dstPgno (e.g.
+// growRoot / growRootIndex).
+func updateMovedPageChildPtrmaps(ctx context.Context, tx *pager.Tx, dstPgno pager.PageNo, raw []byte, pageSize, reserved uint32) error {
+	var hdrOff uint16
+	if dstPgno == 1 {
+		hdrOff = format.HeaderSize
+	}
+	bt, err := format.DecodeBTreePage(raw, uint32(dstPgno), hdrOff)
+	if err != nil {
+		return err
+	}
+	for i := 0; i < int(bt.CellCount); i++ {
+		cb, _ := bt.CellSlice(i)
+		switch bt.Type {
+		case format.LeafTable:
+			c, _, err := format.DecodeTableLeafCell(cb, pageSize, reserved)
+			if err != nil {
+				return err
+			}
+			if c.OverflowFirstPage != 0 {
+				if err := tx.PtrmapSet(ctx, pager.PageNo(c.OverflowFirstPage), pager.PtrmapOverflow1, uint32(dstPgno)); err != nil {
+					return err
+				}
+			}
+		case format.InteriorTable:
+			c, _, err := format.DecodeTableInteriorCell(cb)
+			if err != nil {
+				return err
+			}
+			if err := tx.PtrmapSet(ctx, pager.PageNo(c.LeftChild), pager.PtrmapBTree, uint32(dstPgno)); err != nil {
+				return err
+			}
+		case format.LeafIndex:
+			c, _, err := format.DecodeIndexLeafCell(cb, pageSize, reserved)
+			if err != nil {
+				return err
+			}
+			if c.OverflowFirstPage != 0 {
+				if err := tx.PtrmapSet(ctx, pager.PageNo(c.OverflowFirstPage), pager.PtrmapOverflow1, uint32(dstPgno)); err != nil {
+					return err
+				}
+			}
+		case format.InteriorIndex:
+			c, _, err := format.DecodeIndexInteriorCell(cb, pageSize, reserved)
+			if err != nil {
+				return err
+			}
+			if err := tx.PtrmapSet(ctx, pager.PageNo(c.LeftChild), pager.PtrmapBTree, uint32(dstPgno)); err != nil {
+				return err
+			}
+			if c.OverflowFirstPage != 0 {
+				if err := tx.PtrmapSet(ctx, pager.PageNo(c.OverflowFirstPage), pager.PtrmapOverflow1, uint32(dstPgno)); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	if bt.Type.IsInterior() && bt.RightMost != 0 {
+		if err := tx.PtrmapSet(ctx, pager.PageNo(bt.RightMost), pager.PtrmapBTree, uint32(dstPgno)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// chooseByteSplit chooses a split index in [1, len(sizes)-1] that minimizes the
+// larger half's on-page byte footprint (cell bytes + 2-byte pointer each).
+// When liftDivider is true, sizes[mid] is lifted out of both halves (index
+// B-Tree split); otherwise sizes[:mid] goes left and sizes[mid:] goes right.
+func chooseByteSplit(sizes []int, liftDivider bool, maxHalf int) int {
+	n := len(sizes)
+	if n <= 2 {
+		return n / 2
+	}
+	prefix := make([]int, n+1)
+	for i, sz := range sizes {
+		prefix[i+1] = prefix[i] + sz + 2
+	}
+	total := prefix[n]
+	bestMid := n / 2
+	bestMax := total + 1
+	end := n - 1
+	if liftDivider && n >= 3 {
+		// Prefer leaving at least one entry on both sides when it fits.
+		for mid := 1; mid < n-1; mid++ {
+			left := prefix[mid]
+			right := total - prefix[mid+1]
+			hi := left
+			if right > hi {
+				hi = right
+			}
+			if hi < bestMax {
+				bestMax = hi
+				bestMid = mid
+			}
+		}
+		if bestMax <= maxHalf {
+			return bestMid
+		}
+	}
+	for mid := 1; mid <= end; mid++ {
+		left := prefix[mid]
+		var right int
+		if liftDivider {
+			right = total - prefix[mid+1]
+		} else {
+			right = total - prefix[mid]
+		}
+		hi := left
+		if right > hi {
+			hi = right
+		}
+		if hi < bestMax {
+			bestMax = hi
+			bestMid = mid
+		}
+	}
+	return bestMid
 }
 
 // leafCell holds a single table leaf cell with its rowID for sorting.

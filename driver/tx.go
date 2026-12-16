@@ -70,6 +70,12 @@ func (s *Stmt) execSavepoint(ctx context.Context, statement *ast.SavepointStmt) 
 		if index < 0 || s.conn.openTx == nil {
 			return nil, fmt.Errorf("no such savepoint: %s", statement.Name)
 		}
+		committing := index == 0 && s.conn.savepointOwnsTx
+		if committing {
+			if err := s.conn.validateForeignKeys(ctx, s.conn.openTx); err != nil {
+				return nil, err
+			}
+		}
 		if err := s.conn.openTx.Release(name); err != nil {
 			return nil, err
 		}
@@ -78,22 +84,11 @@ func (s *Stmt) execSavepoint(ctx context.Context, statement *ast.SavepointStmt) 
 			s.conn.runtime.PopTransaction()
 		}
 		s.notifyVtabSavepoint("release", name)
-		if len(s.conn.savepoints) == 0 && s.conn.savepointOwnsTx {
-			if err := s.conn.validateForeignKeys(ctx, s.conn.openTx); err != nil {
+		if committing {
+			tx := s.conn.openTx
+			before, _ := s.conn.pager.DataVersion(ctx)
+			if err := s.conn.finishWriteCommit(ctx, tx, before, "cbs: RELEASE commit failed"); err != nil {
 				return nil, err
-			}
-			if err := s.conn.openTx.Commit(ctx); err != nil {
-				return nil, fmt.Errorf("cbs: RELEASE commit failed: %w", err)
-			}
-			if err := s.notifyVtabTransaction("commit"); err != nil {
-				return nil, err
-			}
-			s.conn.openTx = nil
-			s.conn.savepointOwnsTx = false
-			if s.conn.cbs != nil {
-				if err := s.conn.drainWALToCBS(ctx); err != nil {
-					return nil, err
-				}
 			}
 		}
 		return &ExecResult{}, nil
@@ -141,6 +136,63 @@ func (c *Conn) clearTransactionRuntime() {
 	c.runtime.SetPragma("defer_foreign_keys", format.Value{Kind: format.ValueInt})
 }
 
+// finishWriteCommit commits an active write transaction, clears transaction
+// state even on commit error, applies any auto-vacuum root-page moves,
+// notifies virtual tables, and drains WAL frames for CBS backends.
+// Caller must hold c.mu.
+func (c *Conn) finishWriteCommit(ctx context.Context, tx *pager.Tx, before int64, errPrefix string) error {
+	if err := tx.Commit(ctx); err != nil {
+		c.openTx = nil
+		c.clearTransactionRuntime()
+		_ = c.notifyVtabTransaction("rollback")
+		_ = c.reloadCatalog(ctx, c.pager, true)
+		return fmt.Errorf("%s: %w", errPrefix, err)
+	}
+	c.recordOwnCommit(ctx, before)
+	c.pristine = false
+	moved := tx.MovedRoots()
+	c.openTx = nil
+	c.clearTransactionRuntime()
+	// Auto-vacuum may have relocated root pages; rewrite the affected
+	// sqlite_schema.rootpage values and reload the catalog so the
+	// in-memory roots stay in sync.
+	if len(moved) > 0 {
+		if err := exec.FixRootPageMoves(ctx, c.wpager, pager.PageNo(1), c.hdr.PageSize, uint32(c.hdr.ReservedPerPage), moved); err != nil {
+			return err
+		}
+		_ = c.reloadCatalog(ctx, c.pager, true)
+	}
+	if err := c.notifyVtabTransaction("commit"); err != nil {
+		return err
+	}
+	if c.cbs != nil {
+		if err := c.drainWALToCBS(ctx); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// rollbackOpenTx rolls back the active transaction (if any), restores the
+// in-memory catalog on write transactions, and notifies virtual tables.
+// Caller must hold c.mu.
+func (c *Conn) rollbackOpenTx(ctx context.Context) error {
+	if c.openTx == nil {
+		return errors.New("cbs: no transaction to rollback")
+	}
+	wasWrite := c.wpager != nil && c.openTx.IsWrite()
+	if c.wpager != nil {
+		_ = c.openTx.Rollback()
+	}
+	c.openTx = nil
+	c.clearTransactionRuntime()
+	vtabErr := c.notifyVtabTransaction("rollback")
+	if wasWrite {
+		_ = c.reloadCatalog(ctx, c.pager, true)
+	}
+	return vtabErr
+}
+
 // execBegin starts an explicit transaction.
 func (s *Stmt) execBegin(ctx context.Context) (driver.Result, error) {
 	s.conn.mu.Lock()
@@ -160,7 +212,7 @@ func (s *Stmt) execBegin(ctx context.Context) (driver.Result, error) {
 	}
 	s.conn.openTx = tx
 	s.conn.runtime.PushTransaction("transaction")
-	if err := s.notifyVtabTransaction("begin"); err != nil {
+	if err := s.conn.notifyVtabTransaction("begin"); err != nil {
 		_ = tx.Rollback()
 		s.conn.openTx = nil
 		s.conn.clearTransactionRuntime()
@@ -170,38 +222,38 @@ func (s *Stmt) execBegin(ctx context.Context) (driver.Result, error) {
 }
 
 // execCommit commits an explicit transaction.
+func (c *Conn) commitReadOnlyTx(ctx context.Context, tx *pager.Tx) error {
+	var commitErr error
+	if c.wpager != nil {
+		commitErr = tx.Commit(ctx)
+	}
+	c.openTx = nil
+	c.clearTransactionRuntime()
+	if commitErr != nil {
+		return fmt.Errorf("cbs: COMMIT read-only: %w", commitErr)
+	}
+	return nil
+}
+
 func (s *Stmt) execCommit(ctx context.Context) (driver.Result, error) {
 	s.conn.mu.Lock()
 	defer s.conn.mu.Unlock()
-	if s.conn.openTx == nil {
+	tx := s.conn.openTx
+	if tx == nil {
 		return nil, errors.New("cbs: no transaction to commit")
 	}
-	if err := s.conn.validateForeignKeys(ctx, s.conn.openTx); err != nil {
-		return nil, err
-	}
-	if err := s.conn.openTx.Commit(ctx); err != nil {
-		return nil, fmt.Errorf("cbs: COMMIT failed: %w", err)
-	}
-	// Auto-vacuum may have relocated root pages; rewrite the affected
-	// sqlite_schema.rootpage values and reload the catalog so the
-	// in-memory roots stay in sync.
-	if moved := s.conn.openTx.MovedRoots(); len(moved) > 0 {
-		if err := exec.FixRootPageMoves(ctx, s.conn.wpager, pager.PageNo(1), s.conn.hdr.PageSize, uint32(s.conn.hdr.ReservedPerPage), moved); err != nil {
+	if s.conn.wpager == nil || !tx.IsWrite() {
+		if err := s.conn.commitReadOnlyTx(ctx, tx); err != nil {
 			return nil, err
 		}
-		if newCat, err := loadCatalog(ctx, s.conn.pager, s.conn.hdr, s.conn.vtabShadowStore()); err == nil {
-			s.conn.catalog = newCat
-		}
+		return &ExecResult{}, nil
 	}
-	s.conn.openTx = nil
-	s.conn.clearTransactionRuntime()
-	if err := s.notifyVtabTransaction("commit"); err != nil {
+	if err := s.conn.validateForeignKeys(ctx, tx); err != nil {
 		return nil, err
 	}
-	if s.conn.cbs != nil {
-		if err := s.conn.drainWALToCBS(ctx); err != nil {
-			return nil, err
-		}
+	before, _ := s.conn.pager.DataVersion(ctx)
+	if err := s.conn.finishWriteCommit(ctx, tx, before, "cbs: COMMIT failed"); err != nil {
+		return nil, err
 	}
 	return &ExecResult{}, nil
 }
@@ -210,13 +262,7 @@ func (s *Stmt) execCommit(ctx context.Context) (driver.Result, error) {
 func (s *Stmt) execRollback(ctx context.Context) (driver.Result, error) {
 	s.conn.mu.Lock()
 	defer s.conn.mu.Unlock()
-	if s.conn.openTx == nil {
-		return nil, errors.New("cbs: no transaction to rollback")
-	}
-	_ = s.conn.openTx.Rollback()
-	s.conn.openTx = nil
-	s.conn.clearTransactionRuntime()
-	if err := s.notifyVtabTransaction("rollback"); err != nil {
+	if err := s.conn.rollbackOpenTx(ctx); err != nil {
 		return nil, err
 	}
 	return &ExecResult{}, nil
@@ -224,8 +270,11 @@ func (s *Stmt) execRollback(ctx context.Context) (driver.Result, error) {
 
 // notifyVtabTransaction forwards explicit transaction boundaries to
 // virtual-table modules that implement the Transactioner contract.
-func (s *Stmt) notifyVtabTransaction(phase string) error {
-	for _, tbl := range s.conn.catalog.Tables() {
+func (c *Conn) notifyVtabTransaction(phase string) error {
+	if c.catalog == nil {
+		return nil
+	}
+	for _, tbl := range c.catalog.Tables() {
 		if !tbl.Virtual || tbl.VirtualTbl == nil {
 			continue
 		}

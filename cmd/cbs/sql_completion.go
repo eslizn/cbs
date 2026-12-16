@@ -80,14 +80,16 @@ func (r *repl) run() {
 			break
 		}
 		if strings.HasPrefix(line, ".") && buf.Len() == 0 {
-			r.handleDot(ctx, line)
+			if r.handleDot(ctx, line) {
+				return
+			}
 			lineEditor.SetPrompt("cbs> ")
 			continue
 		}
 		buf.WriteString(line)
-		buf.WriteByte(' ')
+		buf.WriteByte('\n')
 		s := strings.TrimSpace(buf.String())
-		if strings.HasSuffix(s, ";") {
+		if stmtComplete(s) {
 			for _, stmt := range splitStmts(s) {
 				if stmt = strings.TrimSpace(stmt); stmt != "" {
 					r.execute(ctx, stmt)
@@ -100,7 +102,7 @@ func (r *repl) run() {
 		}
 	}
 	if buf.Len() > 0 {
-		for _, stmt := range splitStmts(strings.TrimSpace(strings.TrimSuffix(buf.String(), ";"))) {
+		for _, stmt := range splitStmts(strings.TrimSpace(buf.String())) {
 			if stmt = strings.TrimSpace(stmt); stmt != "" {
 				r.execute(ctx, stmt)
 			}
@@ -122,7 +124,17 @@ func (c *sqlCompleter) Do(line []rune, pos int) ([][]rune, int) {
 		return nil, 0
 	}
 	prefix := currentToken(text)
-	if strings.HasPrefix(strings.TrimSpace(text), ".") {
+	trimmedLeft := strings.TrimLeftFunc(text, unicode.IsSpace)
+	if strings.HasPrefix(trimmedLeft, ".") {
+		if strings.IndexFunc(trimmedLeft, unicode.IsSpace) >= 0 {
+			// After ".schema " or ".indexes ", complete schema object names.
+			fields := strings.Fields(trimmedLeft)
+			cmd := strings.ToLower(fields[0])
+			if cmd == ".schema" || cmd == ".indexes" {
+				return completeCandidates(c.schemaObjectCandidates(), prefix)
+			}
+			return nil, 0
+		}
 		commands := make([]string, len(replCommands))
 		for i, command := range replCommands {
 			commands[i] = strings.TrimPrefix(command, ".")
@@ -132,6 +144,25 @@ func (c *sqlCompleter) Do(line []rune, pos int) ([][]rune, int) {
 	candidates := append([]string(nil), sqlKeywords...)
 	candidates = append(candidates, c.schemaCandidates()...)
 	return completeCandidates(uniqueStrings(candidates), prefix)
+}
+
+func (c *sqlCompleter) schemaObjectCandidates() []string {
+	if c == nil || c.db == nil {
+		return nil
+	}
+	rows, err := c.db.QueryContext(context.Background(), `SELECT name FROM sqlite_schema WHERE name IS NOT NULL AND name NOT LIKE 'sqlite_%' ORDER BY name`)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	var objects []string
+	for rows.Next() {
+		var name string
+		if rows.Scan(&name) == nil {
+			objects = append(objects, name)
+		}
+	}
+	return uniqueStrings(objects)
 }
 
 func currentToken(line string) string {

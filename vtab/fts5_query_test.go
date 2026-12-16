@@ -192,8 +192,8 @@ func TestFTS5_QueryParse(t *testing.T) {
 		t.Fatal(err)
 	}
 	ph := q.root.(*fts5QPhrase)
-	if !ph.prefixLast {
-		t.Fatal("he* must set prefixLast")
+	if len(ph.prefixes) != 1 || !ph.prefixes[0] {
+		t.Fatalf("he* must set prefixes[0], got %v", ph.prefixes)
 	}
 	q, err = parse("^hello")
 	if err != nil {

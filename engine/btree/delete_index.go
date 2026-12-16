@@ -190,71 +190,127 @@ func (de *IndexDeleter) replaceDividerWithPrevious(ctx context.Context, pageNo p
 	if err != nil {
 		return err
 	}
-	cell, _, err := format.DecodeIndexInteriorCell(cellBuf, pageSize, reserved)
+	cell, oldCellSize, err := format.DecodeIndexInteriorCell(cellBuf, pageSize, reserved)
 	if err != nil {
 		return err
 	}
 	leftChild := cell.LeftChild
 
-	// Locate the replacement before mutating anything: the last cell of
-	// the rightmost leaf of the left subtree.
-	leafPgno := pager.PageNo(leftChild)
+	// Locate the largest surviving key in the left subtree before mutating
+	// pageNo. Descend RightMost while tracking interior ancestors so an empty
+	// rightmost leaf never detaches non-empty siblings.
+	type pathEntry struct {
+		pgno pager.PageNo
+		bt   *format.BTreePage
+	}
+	curPgno := pager.PageNo(leftChild)
+	var path []pathEntry
 	var (
-		leafDirty    []byte
-		leafBt       *format.BTreePage
+		srcPgno      pager.PageNo
+		srcBt        *format.BTreePage
+		srcIsLeaf    bool
+		srcNewRight  uint32 // when srcIsLeaf==false, new RightMost after promoting last cell
+		emptyToFree  []pager.PageNo
 		replCell     format.CellWriter
-		replPayload  []byte
 		replOverflow uint32
-		replSize     uint64
+		hasRepl      bool
 	)
 	for {
-		raw, err := de.Tx.Page(ctx, leafPgno)
+		if len(path) > maxBTreeDepth {
+			return ErrInvalidRoot
+		}
+		raw, err := de.Tx.Page(ctx, curPgno)
 		if err != nil {
 			return err
 		}
-		var lHdrOff uint16
-		if leafPgno == 1 {
-			lHdrOff = format.HeaderSize
-		}
-		lbt, err := format.DecodeBTreePage(raw, uint32(leafPgno), lHdrOff)
+		lbt, err := format.DecodeBTreePage(raw, uint32(curPgno), 0)
 		if err != nil {
 			return err
 		}
 		if lbt.Type == format.InteriorIndex {
-			leafPgno = pager.PageNo(lbt.RightMost)
+			path = append(path, pathEntry{pgno: curPgno, bt: lbt})
+			curPgno = pager.PageNo(lbt.RightMost)
 			continue
 		}
 		if lbt.Type != format.LeafIndex {
 			return ErrNotIndexBTree
 		}
-		if lbt.CellCount == 0 {
-			// Left subtree is empty: the divider simply disappears.
-			if err := freeOverflowChainIndexInterior(ctx, de.Tx, pageSize, reserved, bt, cellIdx); err != nil {
+		if lbt.CellCount > 0 {
+			srcPgno = curPgno
+			srcBt = lbt
+			srcIsLeaf = true
+			last := int(lbt.CellCount) - 1
+			leafCellBuf, _ := lbt.CellSlice(last)
+			leafCell, _, err := format.DecodeIndexLeafCell(leafCellBuf, pageSize, reserved)
+			if err != nil {
 				return err
 			}
-			pb := format.LoadPageBuilder(bt, dirty)
-			return pb.DeleteCell(cellIdx)
+			replPayload := append([]byte(nil), leafCell.InlinePayload...)
+			replOverflow = leafCell.OverflowFirstPage
+			replCell = format.EncodeIndexInteriorCell(leftChild, leafCell.PayloadSize, replPayload, replOverflow)
+			hasRepl = true
+			break
 		}
-		leafDirty, err = de.Tx.DirtyPage(ctx, leafPgno)
-		if err != nil {
-			return err
+		// Rightmost leaf is empty. Walk back up path; any interior node with
+		// CellCount > 0 has its last interior cell as the true maximum key in
+		// the left subtree (and its empty RightMost chain can be freed).
+		emptyToFree = append(emptyToFree, curPgno)
+		for len(path) > 0 {
+			entry := path[len(path)-1]
+			path = path[:len(path)-1]
+			if entry.bt.CellCount == 0 {
+				emptyToFree = append(emptyToFree, entry.pgno)
+				continue
+			}
+			last := int(entry.bt.CellCount) - 1
+			pCellBuf, _ := entry.bt.CellSlice(last)
+			pCell, _, err := format.DecodeIndexInteriorCell(pCellBuf, pageSize, reserved)
+			if err != nil {
+				return err
+			}
+			replPayload := append([]byte(nil), pCell.InlinePayload...)
+			replOverflow = pCell.OverflowFirstPage
+			replCell = format.EncodeIndexInteriorCell(leftChild, pCell.PayloadSize, replPayload, replOverflow)
+			srcPgno = entry.pgno
+			srcBt = entry.bt
+			srcNewRight = pCell.LeftChild
+			hasRepl = true
+			break
 		}
-		leafBt = lbt
-		last := int(lbt.CellCount) - 1
-		leafCellBuf, err := lbt.CellSlice(last)
-		if err != nil {
-			return err
-		}
-		leafCell, _, err := format.DecodeIndexLeafCell(leafCellBuf, pageSize, reserved)
-		if err != nil {
-			return err
-		}
-		replPayload = make([]byte, len(leafCell.InlinePayload))
-		copy(replPayload, leafCell.InlinePayload)
-		replOverflow = leafCell.OverflowFirstPage
-		replSize = leafCell.PayloadSize
-		replCell = format.EncodeIndexInteriorCell(leftChild, replSize, replPayload, replOverflow)
 		break
+	}
+
+	freeEmpty := func() error {
+		for _, ep := range emptyToFree {
+			if err := de.Tx.Free(ctx, ep); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	if !hasRepl {
+		// Entire left subtree is genuinely empty: drop the divider and free
+		// the empty pages.
+		if err := freeOverflowChainIndexInterior(ctx, de.Tx, pageSize, reserved, bt, cellIdx); err != nil {
+			return err
+		}
+		pb := format.LoadPageBuilder(bt, dirty)
+		_ = pb.DeleteCell(cellIdx)
+		return freeEmpty()
+	}
+
+	// Verify room on pageNo BEFORE freeing the old divider's overflow chain or
+	// mutating pageNo.
+	pb := format.LoadPageBuilder(bt, dirty)
+	needSpace := len(replCell.Bytes) + 2
+	if pb.FreeSpace()+oldCellSize+2 < needSpace {
+		if err := pb.Defragment(pageSize, reserved); err != nil {
+			return err
+		}
+		if pb.FreeSpace()+oldCellSize+2 < needSpace {
+			return ErrParentFull
+		}
 	}
 
 	// Free the divider's overflow chain before its bytes are overwritten,
@@ -262,26 +318,32 @@ func (de *IndexDeleter) replaceDividerWithPrevious(ctx context.Context, pageNo p
 	if err := freeOverflowChainIndexInterior(ctx, de.Tx, pageSize, reserved, bt, cellIdx); err != nil {
 		return err
 	}
-	pb := format.LoadPageBuilder(bt, dirty)
-	if err := pb.DeleteCell(cellIdx); err != nil {
-		return err
-	}
-	if pb.FreeSpace() < len(replCell.Bytes)+2 {
+	_ = pb.DeleteCell(cellIdx)
+	if pb.FreeSpace() < needSpace {
 		if err := pb.Defragment(pageSize, reserved); err != nil {
 			return err
-		}
-		if pb.FreeSpace() < len(replCell.Bytes)+2 {
-			return ErrParentFull
 		}
 	}
 	if err := pb.InsertLeafCell(cellIdx, replCell.Bytes); err != nil {
 		return err
 	}
+	if replOverflow != 0 {
+		if err := de.Tx.PtrmapSet(ctx, pager.PageNo(replOverflow), pager.PtrmapOverflow1, uint32(pageNo)); err != nil {
+			return err
+		}
+	}
 
-	// Remove the moved cell from the leaf. Its overflow chain moves with
-	// it (do not free).
-	leafPb := format.LoadPageBuilder(leafBt, leafDirty)
-	return leafPb.DeleteCell(int(leafBt.CellCount) - 1)
+	// Remove the moved cell from its source page (already read in this active
+	// write tx, so DirtyPage promotes the cached page in memory). Its overflow
+	// chain moved with it (do not free).
+	srcDirty, _ := de.Tx.DirtyPage(ctx, srcPgno)
+	srcPb := format.LoadPageBuilder(srcBt, srcDirty)
+	_ = srcPb.DeleteCell(int(srcBt.CellCount) - 1)
+	if !srcIsLeaf {
+		_ = srcPb.SetRightMost(srcNewRight)
+		return freeEmpty()
+	}
+	return nil
 }
 
 // freeOverflowChainIndex returns the overflow pages of the leaf cell at
@@ -356,6 +418,9 @@ func (de *IndexDeleter) descendToLeaf(ctx context.Context, keyRec format.Record)
 	}
 
 	for {
+		if len(ancestors) >= maxBTreeDepth {
+			return 0, nil, ErrInvalidRoot
+		}
 		raw, err := de.Tx.Page(ctx, pgno)
 		if err != nil {
 			return 0, nil, err

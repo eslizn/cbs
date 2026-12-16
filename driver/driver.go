@@ -142,6 +142,82 @@ type DSN struct {
 	Memory bool
 }
 
+// String returns RedactedString so formatting a *DSN never leaks credentials.
+func (d *DSN) String() string {
+	return d.RedactedString()
+}
+
+// RedactedString returns a human-readable summary of d with all secret
+// credentials replaced by "REDACTED".
+func (d *DSN) RedactedString() string {
+	if d == nil {
+		return "<nil>"
+	}
+	if !d.IsCBS {
+		if d.Memory {
+			return ":memory:"
+		}
+		return fmt.Sprintf("%s?mode=%s", d.Path, d.Mode)
+	}
+	var parts []string
+	switch {
+	case d.GCSBucket != "":
+		parts = append(parts, "scheme=gcs", "bucket="+d.GCSBucket)
+		if d.GCSAccessToken != "" {
+			parts = append(parts, "access_token=REDACTED")
+		}
+	case d.AzureAccountName != "":
+		parts = append(parts, "scheme=azure", "account="+d.AzureAccountName, "container="+d.AzureContainer)
+		if d.AzureAccountKey != "" {
+			parts = append(parts, "account_key=REDACTED")
+		}
+	case d.CloudBaseBucketID != "" || d.CloudBaseEnvID != "":
+		parts = append(parts, "scheme=tcb", "bucket="+d.CloudBaseBucketID)
+		if d.CloudBaseSecretID != "" {
+			parts = append(parts, "secret_id="+d.CloudBaseSecretID)
+		}
+		if d.CloudBaseSecretKey != "" {
+			parts = append(parts, "secret_key=REDACTED")
+		}
+		if d.CloudBaseAccessToken != "" {
+			parts = append(parts, "access_token=REDACTED")
+		}
+	case d.Bucket != "":
+		parts = append(parts, "scheme=s3", "endpoint="+d.Endpoint, "bucket="+d.Bucket)
+		if d.AWSAccessKeyID != "" {
+			parts = append(parts, "access_key_id="+d.AWSAccessKeyID)
+		}
+		if d.AWSSecretKey != "" {
+			parts = append(parts, "secret_key=REDACTED")
+		}
+		if d.AWSSessionToken != "" {
+			parts = append(parts, "session_token=REDACTED")
+		}
+	default:
+		parts = append(parts, "scheme=fs", "path="+d.Path)
+	}
+	if d.DB != "" {
+		parts = append(parts, "db="+d.DB)
+	}
+	if d.Mode != "" {
+		parts = append(parts, "mode="+d.Mode)
+	}
+	if d.DaemonAuth != "" {
+		parts = append(parts, "daemon_auth=REDACTED")
+	}
+	return strings.Join(parts, " ")
+}
+
+// sanitizeURLError strips the raw URL (which may carry embedded secrets)
+// from a *url.Error before surfacing it to callers.
+func sanitizeURLError(err error) error {
+	var ue *url.Error
+	if errors.As(err, &ue) && ue.Err != nil {
+		return ue.Err
+	}
+	return err
+}
+
 // ParseDSN parses a connection string. s3:// and tcb:// are CBS
 // containers; other values are local SQLite paths.
 //
@@ -174,7 +250,7 @@ func ParseDSN(s string) (*DSN, error) {
 func parseGCSDSN(s string) (*DSN, error) {
 	u, err := url.Parse(s)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrInvalidDSN, err)
+		return nil, fmt.Errorf("%w: %v", ErrInvalidDSN, sanitizeURLError(err))
 	}
 	q := u.Query()
 	d := &DSN{IsCBS: true, DB: q.Get("db"), Mode: q.Get("mode"), GCSBucket: u.Host, GCSAccessToken: q.Get("access_token"), CacheDir: q.Get("cache_dir")}
@@ -196,7 +272,7 @@ func parseGCSDSN(s string) (*DSN, error) {
 func parseAzureDSN(s string) (*DSN, error) {
 	u, err := url.Parse(s)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrInvalidDSN, err)
+		return nil, fmt.Errorf("%w: %v", ErrInvalidDSN, sanitizeURLError(err))
 	}
 	q := u.Query()
 	d := &DSN{IsCBS: true, DB: q.Get("db"), Mode: q.Get("mode"), AzureAccountName: u.Host, AzureAccountKey: q.Get("account_key"), CacheDir: q.Get("cache_dir")}
@@ -220,7 +296,7 @@ func parseAzureDSN(s string) (*DSN, error) {
 func parseCloudBaseDSN(s string) (*DSN, error) {
 	u, err := url.Parse(s)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrInvalidDSN, err)
+		return nil, fmt.Errorf("%w: %v", ErrInvalidDSN, sanitizeURLError(err))
 	}
 	q := u.Query()
 	d := &DSN{IsCBS: true, Mode: q.Get("mode")}
@@ -300,7 +376,6 @@ func parseCloudBaseDSN(s string) (*DSN, error) {
 		return nil, fmt.Errorf("%w: tcb DSN requires token or SecretID/SecretKey", ErrInvalidDSN)
 	}
 	d.CacheDir = q.Get("cache_dir")
-	d.AWSSessionToken = q.Get("session_token")
 	return d, nil
 }
 
@@ -308,7 +383,7 @@ func parseCloudBaseDSN(s string) (*DSN, error) {
 func parseCBSDSN(s string) (*DSN, error) {
 	u, err := url.Parse(s)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrInvalidDSN, err)
+		return nil, fmt.Errorf("%w: %v", ErrInvalidDSN, sanitizeURLError(err))
 	}
 	q := u.Query()
 	d := &DSN{IsCBS: true, DB: q.Get("db")}
@@ -427,6 +502,7 @@ func parseNewS3(d *DSN, u *url.URL, q url.Values) (*DSN, error) {
 			d.AWSSecretKey = pw
 		}
 	}
+	d.AWSSessionToken = q.Get("session_token")
 	d.CacheDir = q.Get("cache_dir")
 	if err := parseDaemonOptions(d, q); err != nil {
 		return nil, err
@@ -855,16 +931,68 @@ func (c *Conn) vtabShadowStore() vtab.ShadowStore {
 // connVtabStore adapts a Conn to vtab.ShadowStore.
 type connVtabStore struct{ c *Conn }
 
+// isClosed reports whether the connection has been closed, safely acquiring c.mu.
+func (c *Conn) isClosed() bool {
+	c.mu.Lock()
+	closed := c.closed
+	c.mu.Unlock()
+	return closed
+}
+
+// activeReadPager returns the pager view that observes uncommitted writes of
+// the current statement or explicit transaction, falling back to c.pager.
+func (c *Conn) activeReadPager() pager.Pager {
+	if c.stmtTx != nil {
+		return c.stmtTx.AsReader()
+	}
+	if c.openTx != nil && c.wpager != nil {
+		return c.openTx.AsReader()
+	}
+	return c.pager
+}
+
+// reloadCatalog reloads the connection's catalog from source while preserving
+// connection-scoped TEMP tables/views, ATTACHed databases, management/KV
+// virtual tables, and optionally live virtual table instances.
+func (c *Conn) reloadCatalog(ctx context.Context, source pager.Pager, preserveVtab bool) error {
+	newCat, err := loadCatalog(ctx, source, c.hdr, c.vtabShadowStore())
+	if err != nil {
+		return err
+	}
+	if c.catalog != nil {
+		newCat.TempTables = c.catalog.TempTables
+		newCat.TempViews = c.catalog.TempViews
+		if preserveVtab {
+			for _, old := range c.catalog.Tables() {
+				if old.Virtual && old.VirtualTbl != nil {
+					if nt := newCat.Lookup(old.Name); nt != nil && nt.Virtual {
+						nt.VirtualTbl = old.VirtualTbl
+					}
+				}
+			}
+		}
+	}
+	if len(c.attached) > 0 {
+		newCat.AttachedDBs = make(map[string]*analyzer.Catalog, len(c.attached))
+		for k, adb := range c.attached {
+			if adb != nil && adb.catalog != nil {
+				newCat.AttachedDBs[k] = adb.catalog
+			}
+		}
+	}
+	installManagementTables(newCat, c.management)
+	if c.cbs != nil {
+		installKVTable(newCat, c.cbs.kvStore)
+	}
+	c.catalog = newCat
+	c.schemaVersion++
+	return nil
+}
+
 // ReadHandle returns a pager facade that includes dirty (uncommitted)
 // pages of the current statement or explicit transaction.
 func (st connVtabStore) ReadHandle() pager.Pager {
-	if st.c.stmtTx != nil {
-		return st.c.stmtTx.AsReader()
-	}
-	if st.c.openTx != nil {
-		return st.c.openTx.AsReader()
-	}
-	return st.c.pager
+	return st.c.activeReadPager()
 }
 
 // ShadowRoot returns the btree root page of a shadow table.
@@ -1236,9 +1364,7 @@ func (c *Conn) PrepareContext(ctx context.Context, query string) (stmt driver.St
 		if len(s.Returning) > 0 {
 			out.retDel = s
 		}
-		if s.Where != nil {
-			out.nArgs = countExprParams(s.Where)
-		}
+		out.nArgs = countDeleteParams(s)
 	case *ast.ExplainStmt:
 		out.nArgs = countExplainParams(s)
 	case *ast.CreateTableStmt, *ast.DropTableStmt, *ast.DropIndexStmt, *ast.DropViewStmt, *ast.DropTriggerStmt, *ast.CreateIndexStmt, *ast.AlterTableStmt, *ast.CreateViewStmt, *ast.CreateTriggerStmt, *ast.BeginStmt, *ast.CommitStmt, *ast.RollbackStmt, *ast.SavepointStmt, *ast.PragmaStmt, *ast.VacuumStmt, *ast.CreateVirtualTableStmt, *ast.AttachStmt, *ast.DetachStmt, *ast.AnalyzeStmt, *ast.ReindexStmt:
@@ -1275,19 +1401,26 @@ func (s *Stmt) ensureCurrent() error {
 		return fmt.Errorf("%w: expected exactly one statement", ErrUnsupported)
 	}
 	parsed := stmts[0]
+	prevCat, prevAtt := s.catalog, s.attached
+	s.catalog = s.conn.catalog
+	s.attached = s.conn.attached
 	// Re-analyze SELECT / UNION queries against current catalog.
 	switch p := parsed.(type) {
 	case *ast.SelectStmt:
 		a, err := analyzer.Analyze(p, s.conn.catalog)
 		if err != nil {
+			s.catalog = prevCat
+			s.attached = prevAtt
 			return err
 		}
 		s.stmt = p
 		s.a = a
 		s.raw = parsed
+		s.nArgs = countParams(p)
 	case *ast.UnionStmt:
 		s.union = p
 		s.raw = parsed
+		s.nArgs = countUnionParams(p)
 	default:
 		// DML/DDL: clear SELECT/UNION-specific analysis state (stale
 		// after re-parse) and update raw. Return-path fields
@@ -1318,15 +1451,11 @@ func (s *Stmt) ensureCurrent() error {
 			if len(p.Returning) > 0 {
 				s.retDel = p
 			}
-			if p.Where != nil {
-				s.nArgs = countExprParams(p.Where)
-			}
+			s.nArgs = countDeleteParams(p)
 		}
 	}
 	// Update snapshot.
 	s.schemaVersion = s.conn.schemaVersion
-	s.catalog = s.conn.catalog
-	s.attached = s.conn.attached
 	return nil
 }
 
@@ -1346,6 +1475,9 @@ func (c *Conn) Close() error {
 	defer c.mu.Unlock()
 	if c.closed {
 		return nil
+	}
+	if c.openTx != nil {
+		_ = c.rollbackOpenTx(context.Background())
 	}
 	c.closed = true
 	// Clean up attached databases.
@@ -1415,7 +1547,7 @@ func (c *Conn) BeginTx(ctx context.Context, opts driver.TxOptions) (txOut driver
 
 func (c *Conn) Ping(ctx context.Context) (err error) {
 	defer func() { err = resultError("ping", err) }()
-	if c.closed {
+	if c.isClosed() {
 		return ErrConnClosed
 	}
 	if err := ctx.Err(); err != nil {
@@ -1423,6 +1555,42 @@ func (c *Conn) Ping(ctx context.Context) (err error) {
 	}
 	return nil
 }
+
+// IsValid implements driver.Validator for database/sql connection pooling.
+func (c *Conn) IsValid() bool {
+	return !c.isClosed()
+}
+
+// ResetSession implements driver.SessionResetter. Pooled connections keep
+// session-scoped state (SQL-level transactions/savepoints, PRAGMAs, TEMP
+// tables, and ATTACHed databases, matching SQLite drivers), while closed
+// connections are rejected with driver.ErrBadConn.
+func (c *Conn) ResetSession(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if c.isClosed() {
+		return driver.ErrBadConn
+	}
+	return nil
+}
+
+// CheckNamedValue implements driver.NamedValueChecker so Go scalar types,
+// driver.Valuer, and time.Time are validated and normalized cleanly.
+func (c *Conn) CheckNamedValue(nv *driver.NamedValue) error {
+	v, err := driver.DefaultParameterConverter.ConvertValue(nv.Value)
+	if err != nil {
+		return err
+	}
+	nv.Value = v
+	return nil
+}
+
+var (
+	_ driver.Validator         = (*Conn)(nil)
+	_ driver.SessionResetter   = (*Conn)(nil)
+	_ driver.NamedValueChecker = (*Conn)(nil)
+)
 
 func (c *Conn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (rows driver.Rows, err error) {
 	defer func() { err = resultError("query", err) }()
@@ -1448,23 +1616,33 @@ func (s *Stmt) Query(args []driver.Value) (driver.Rows, error) {
 	return s.QueryContext(context.Background(), named)
 }
 
-// pragmaTable resolves the table named by a PRAGMA argument, honoring an
-// optional attached-database qualifier (PRAGMA aux.table_info(g)). Unknown
-// schemas return nil, matching SQLite's empty result for missing tables.
-func (s *Stmt) pragmaTable(pragma *ast.PragmaStmt) *analyzer.Table {
+// pragmaCatalog resolves the catalog targeted by a PRAGMA's optional schema
+// qualifier (e.g. PRAGMA aux.index_info(idx)). Unknown schemas return nil.
+func (s *Stmt) pragmaCatalog(pragma *ast.PragmaStmt) *analyzer.Catalog {
 	if pragma.Schema == "" || strings.EqualFold(pragma.Schema, "main") {
-		return s.catalog.Lookup(pragma.Value)
+		return s.catalog
 	}
 	adb, ok := s.conn.attached[strings.ToLower(pragma.Schema)]
 	if !ok || adb == nil {
 		return nil
 	}
-	return adb.catalog.Lookup(pragma.Value)
+	return adb.catalog
+}
+
+// pragmaTable resolves the table named by a PRAGMA argument, honoring an
+// optional attached-database qualifier (PRAGMA aux.table_info(g)). Unknown
+// schemas return nil, matching SQLite's empty result for missing tables.
+func (s *Stmt) pragmaTable(pragma *ast.PragmaStmt) *analyzer.Table {
+	cat := s.pragmaCatalog(pragma)
+	if cat == nil {
+		return nil
+	}
+	return cat.Lookup(pragma.Value)
 }
 
 func (s *Stmt) QueryContext(ctx context.Context, args []driver.NamedValue) (rows driver.Rows, err error) {
 	defer func() { err = resultError("step query", err) }()
-	if s.conn.closed {
+	if s.conn.isClosed() {
 		return nil, ErrConnClosed
 	}
 	if err := s.ensureCurrent(); err != nil {
@@ -1478,7 +1656,7 @@ func (s *Stmt) QueryContext(ctx context.Context, args []driver.NamedValue) (rows
 	if pragma, ok := s.raw.(*ast.PragmaStmt); ok {
 		name := strings.ToLower(pragma.Name)
 		if name == "integrity_check" || name == "quick_check" {
-			problems := integrityCheck(ctx, s.conn.pager, s.conn.hdr, s.catalog)
+			problems := integrityCheck(ctx, s.conn.activeReadPager(), s.conn.hdr, s.catalog)
 			rows := make([][]driver.Value, 0, len(problems)+1)
 			if len(problems) == 0 {
 				rows = append(rows, []driver.Value{"ok"})
@@ -1551,7 +1729,7 @@ func (s *Stmt) QueryContext(ctx context.Context, args []driver.NamedValue) (rows
 			return rows, nil
 		}
 		if name == "freelist_count" {
-			page, err := s.conn.pager.ReadPage(ctx, 1)
+			page, err := s.conn.activeReadPager().ReadPage(ctx, 1)
 			if err != nil {
 				return nil, err
 			}
@@ -1583,11 +1761,7 @@ func (s *Stmt) QueryContext(ctx context.Context, args []driver.NamedValue) (rows
 			// The mode is a database property stored in the page-1 header
 			// (bytes 52-55 flag, 64-67 incremental flag), not a
 			// connection-local setting.
-			source := s.conn.pager
-			if s.conn.openTx != nil {
-				source = s.conn.openTx.AsReader()
-			}
-			page, err := source.ReadPage(ctx, 1)
+			page, err := s.conn.activeReadPager().ReadPage(ctx, 1)
 			if err != nil {
 				return nil, err
 			}
@@ -1648,9 +1822,14 @@ func (s *Stmt) QueryContext(ctx context.Context, args []driver.NamedValue) (rows
 			}, nil
 		}
 		if name == "foreign_key_list" && pragma.Value != "" {
+			cat := s.pragmaCatalog(pragma)
+			var fkRows [][]driver.Value
+			if cat != nil {
+				fkRows = pragmaForeignKeyListRows(cat, cat.Lookup(pragma.Value))
+			}
 			return &multiRowRows{
 				cols: []string{"id", "seq", "table", "from", "to", "on_update", "on_delete", "match"},
-				rows: pragmaForeignKeyListRows(s.catalog, s.pragmaTable(pragma)),
+				rows: fkRows,
 			}, nil
 		}
 		if name == "foreign_key_check" {
@@ -1686,7 +1865,11 @@ func (s *Stmt) QueryContext(ctx context.Context, args []driver.NamedValue) (rows
 			if xinfo {
 				cols = []string{"seqno", "cid", "name", "desc", "coll", "key"}
 			}
-			return &multiRowRows{cols: cols, rows: pragmaIndexInfoRows(s.catalog, pragma.Value, xinfo)}, nil
+			var idxRows [][]driver.Value
+			if cat := s.pragmaCatalog(pragma); cat != nil {
+				idxRows = pragmaIndexInfoRows(cat, pragma.Value, xinfo)
+			}
+			return &multiRowRows{cols: cols, rows: idxRows}, nil
 		}
 		if (name == "user_version" || name == "application_id" || name == "schema_version") && pragma.Value != "" {
 			// Assignment form: write the header field and return no rows.
@@ -1763,13 +1946,26 @@ func (s *Stmt) QueryContext(ctx context.Context, args []driver.NamedValue) (rows
 			views := append([]*analyzer.View(nil), s.catalog.Views()...)
 			sort.Slice(views, func(i, j int) bool { return strings.ToLower(views[i].Name) < strings.ToLower(views[j].Name) })
 			for _, table := range tables {
+				if strings.EqualFold(table.Name, "sqlite_schema") || strings.EqualFold(table.Name, "sqlite_master") {
+					continue
+				}
 				result = append(result, []driver.Value{"main", table.Name, "table", int64(len(table.Columns)), boolToInt64(table.WithoutRowID), boolToInt64(table.Strict)})
 			}
 			for _, view := range views {
 				result = append(result, []driver.Value{"main", view.Name, "view", int64(len(view.Columns)), int64(0), int64(0)})
 			}
+			for _, table := range s.catalog.TempTables {
+				result = append(result, []driver.Value{"temp", table.Name, "table", int64(len(table.Columns)), boolToInt64(table.WithoutRowID), boolToInt64(table.Strict)})
+			}
+			for _, view := range s.catalog.TempViews {
+				result = append(result, []driver.Value{"temp", view.Name, "view", int64(len(view.Columns)), int64(0), int64(0)})
+			}
 			sort.Slice(result, func(i, j int) bool {
-				return strings.ToLower(result[i][1].(string)) < strings.ToLower(result[j][1].(string))
+				li, lj := strings.ToLower(result[i][1].(string)), strings.ToLower(result[j][1].(string))
+				if li != lj {
+					return li < lj
+				}
+				return result[i][0].(string) < result[j][0].(string)
 			})
 			return &multiRowRows{cols: []string{"schema", "name", "type", "ncol", "wr", "strict"}, rows: result}, nil
 		}
@@ -1824,11 +2020,7 @@ func (s *Stmt) QueryContext(ctx context.Context, args []driver.NamedValue) (rows
 			return &multiRowRows{cols: []string{"name", "builtin", "type", "enc", "narg", "flags"}, rows: rows}, nil
 		}
 		if name == "user_version" || name == "application_id" || name == "schema_version" {
-			source := s.conn.pager
-			if s.conn.openTx != nil {
-				source = s.conn.openTx.AsReader()
-			}
-			page, headerErr := source.ReadPage(ctx, pager.PageNo(1))
+			page, headerErr := s.conn.activeReadPager().ReadPage(ctx, pager.PageNo(1))
 			if headerErr != nil {
 				return nil, headerErr
 			}
@@ -1849,11 +2041,7 @@ func (s *Stmt) QueryContext(ctx context.Context, args []driver.NamedValue) (rows
 			if pragma.Value != "" {
 				return nil, fmt.Errorf("%w: PRAGMA %s is read-only", ErrUnsupported, pragma.Name)
 			}
-			source := s.conn.pager
-			if s.conn.openTx != nil {
-				source = s.conn.openTx.AsReader()
-			}
-			count, countErr := source.PageCount(ctx)
+			count, countErr := s.conn.activeReadPager().PageCount(ctx)
 			if countErr != nil {
 				return nil, countErr
 			}
@@ -1863,11 +2051,7 @@ func (s *Stmt) QueryContext(ctx context.Context, args []driver.NamedValue) (rows
 			if pragma.Value != "" {
 				return nil, fmt.Errorf("%w: PRAGMA %s is read-only", ErrUnsupported, pragma.Name)
 			}
-			source := s.conn.pager
-			if s.conn.openTx != nil {
-				source = s.conn.openTx.AsReader()
-			}
-			page, headerErr := source.ReadPage(ctx, pager.PageNo(1))
+			page, headerErr := s.conn.activeReadPager().ReadPage(ctx, pager.PageNo(1))
 			if headerErr != nil {
 				return nil, headerErr
 			}
@@ -1935,6 +2119,7 @@ func (s *Stmt) QueryContext(ctx context.Context, args []driver.NamedValue) (rows
 			return nil, err
 		}
 		if err := it.Open(ctx); err != nil {
+			_ = it.Close(context.Background())
 			closePager()
 			return nil, err
 		}
@@ -1964,6 +2149,7 @@ func (s *Stmt) QueryContext(ctx context.Context, args []driver.NamedValue) (rows
 		return nil, err
 	}
 	if err := it.Open(ctx); err != nil {
+		_ = it.Close(context.Background())
 		closePager()
 		return nil, err
 	}
@@ -2197,44 +2383,29 @@ func convertGoValue(v any) (format.Value, error) {
 // countParamsQuery scans a query expression (SELECT or compound) for the
 // largest positional placeholder index.
 func countParamsQuery(q ast.Query) int {
-	switch q := q.(type) {
-	case *ast.SelectStmt:
-		return countParams(q)
-	case *ast.UnionStmt:
-		max := 0
-		members, _ := q.Members()
-		for _, m := range members {
-			max = maxInt(max, countParams(m))
-		}
-		var walker func(e ast.Expr)
-		walker = func(e ast.Expr) {
-			if p, ok := e.(*ast.Param); ok && p.Index > max {
-				max = p.Index
-			}
-		}
-		for _, ot := range q.OrderBy {
-			walker(ot.Expr)
-		}
-		if q.Limit != nil {
-			walker(q.Limit)
-		}
-		if q.Offset != nil {
-			walker(q.Offset)
-		}
-		return max
-	}
-	return 0
+	max := 0
+	countWalkQuery(newParamWalker(&max), q, &max)
+	return max
 }
 
 // countParams scans a SELECT for the largest positional placeholder index.
 func countParams(s *ast.SelectStmt) int {
 	max := 0
+	countWalkSelect(newParamWalker(&max), s, &max)
+	return max
+}
+
+// newParamWalker returns a recursive AST expression walker that records the
+// highest positional placeholder index into max.
+func newParamWalker(max *int) func(ast.Expr) {
 	var walker func(e ast.Expr)
 	walker = func(e ast.Expr) {
 		switch v := e.(type) {
+		case nil:
+			return
 		case *ast.Param:
-			if v.Index > max {
-				max = v.Index
+			if v.Index > *max {
+				*max = v.Index
 			}
 		case *ast.UnaryOp:
 			walker(v.Expr)
@@ -2261,51 +2432,52 @@ func countParams(s *ast.SelectStmt) int {
 			walker(v.Pattern)
 		case *ast.ParenExpr:
 			walker(v.Expr)
+		case *ast.CollateExpr:
+			walker(v.Expr)
+		case *ast.RowExpr:
+			for _, x := range v.Values {
+				walker(x)
+			}
 		case *ast.FuncCall:
 			for _, a := range v.Args {
 				walker(a)
 			}
+			walker(v.Filter)
+			for _, ot := range v.OrderBy {
+				walker(ot.Expr)
+			}
+			if v.Over != nil {
+				for _, p := range v.Over.PartitionBy {
+					walker(p)
+				}
+				for _, ot := range v.Over.OrderBy {
+					walker(ot.Expr)
+				}
+				if v.Over.Frame != nil {
+					walker(v.Over.Frame.Start.N)
+					walker(v.Over.Frame.End.N)
+				}
+			}
 		case *ast.CaseExpr:
+			walker(v.CaseExpr)
 			for i := range v.Whens {
 				walker(v.Whens[i].When)
 				walker(v.Whens[i].Then)
 			}
-			if v.Else != nil {
-				walker(v.Else)
-			}
+			walker(v.Else)
 		case *ast.IsDistinctFromExpr:
 			walker(v.Left)
 			walker(v.Right)
 		case *ast.ExistsExpr:
-			countWalkQuery(walker, v.Query, &max)
+			countWalkQuery(walker, v.Query, max)
 		case *ast.SubqueryExpr:
-			countWalkQuery(walker, v.Query, &max)
+			countWalkQuery(walker, v.Query, max)
+		case *ast.InSubqueryExpr:
+			walker(v.Expr)
+			countWalkQuery(walker, v.Query, max)
 		}
 	}
-	for _, rc := range s.Cols {
-		if rc.Expr != nil {
-			walker(rc.Expr)
-		}
-	}
-	if s.Where != nil {
-		walker(s.Where)
-	}
-	for _, g := range s.GroupBy {
-		walker(g)
-	}
-	if s.Having != nil {
-		walker(s.Having)
-	}
-	for _, ot := range s.OrderBy {
-		walker(ot.Expr)
-	}
-	if s.Limit != nil {
-		walker(s.Limit)
-	}
-	if s.Offset != nil {
-		walker(s.Offset)
-	}
-	return max
+	return walker
 }
 
 // ---- Rows ---------------------------------------------------------------
@@ -2333,7 +2505,7 @@ func (r *Rows) Close() (err error) {
 		return nil
 	}
 	r.closed = true
-	err = r.it.Close(r.ctx)
+	err = r.it.Close(context.Background())
 	if r.closePager != nil {
 		r.closePager()
 	}
@@ -2342,6 +2514,9 @@ func (r *Rows) Close() (err error) {
 
 func (r *Rows) Next(dest []driver.Value) (err error) {
 	defer func() { err = resultError("step row", err) }()
+	if r.closed {
+		return io.EOF
+	}
 	row, err := r.it.Next(r.ctx)
 	if err != nil {
 		return err
@@ -2380,31 +2555,19 @@ func (t *Tx) Commit() (err error) {
 	}
 	// Read-only transactions only release their captured read view.  They
 	// must not validate/write/drain WAL state as part of COMMIT.
-	if !tx.IsWrite() {
-		if err := tx.Commit(context.Background()); err != nil {
-			return fmt.Errorf("cbs: COMMIT read-only: %w", err)
-		}
-		t.conn.openTx = nil
-		t.conn.clearTransactionRuntime()
-		return nil
+	if t.conn.wpager == nil || !tx.IsWrite() {
+		return t.conn.commitReadOnlyTx(context.Background(), tx)
 	}
 	ctx := context.Background()
 	if err := t.conn.validateForeignKeys(ctx, tx); err != nil {
+		// database/sql discards the Tx after a failed Commit and returns the
+		// Conn to the pool, so roll back the transaction here to avoid leaking
+		// openTx across subsequent pool uses.
+		_ = t.conn.rollbackOpenTx(ctx)
 		return err
 	}
 	before, _ := t.conn.pager.DataVersion(ctx)
-	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("cbs: COMMIT failed: %w", err)
-	}
-	t.conn.recordOwnCommit(ctx, before)
-	t.conn.openTx = nil
-	t.conn.clearTransactionRuntime()
-	if t.conn.cbs != nil {
-		if err := t.conn.drainWALToCBS(ctx); err != nil {
-			return err
-		}
-	}
-	return nil
+	return t.conn.finishWriteCommit(ctx, tx, before, "cbs: COMMIT failed")
 }
 
 func (c *Conn) validateForeignKeys(ctx context.Context, tx *pager.Tx) error {
@@ -2422,16 +2585,46 @@ func (t *Tx) Rollback() (err error) {
 	defer func() { err = resultError("rollback", err) }()
 	t.conn.mu.Lock()
 	defer t.conn.mu.Unlock()
-	if t.conn.openTx == nil {
-		return errors.New("cbs: no transaction to rollback")
+	return t.conn.rollbackOpenTx(context.Background())
+}
+
+// countWalkWith walks all CTE queries in a WITH clause.
+func countWalkWith(walker func(ast.Expr), w *ast.WithClause, max *int) {
+	if w == nil {
+		return
 	}
-	// Read-only transactions are no-ops.
-	if t.conn.wpager != nil {
-		_ = t.conn.openTx.Rollback()
+	for _, cte := range w.CTEs {
+		countWalkQuery(walker, cte.Query, max)
+		if cte.RecursiveQuery != nil {
+			countWalkQuery(walker, cte.RecursiveQuery, max)
+		}
 	}
-	t.conn.openTx = nil
-	t.conn.clearTransactionRuntime()
-	return nil
+}
+
+// countWalkFromItem walks FROM items (joins, subqueries, VALUES, table functions).
+func countWalkFromItem(walker func(ast.Expr), fi ast.FromItem, max *int) {
+	switch v := fi.(type) {
+	case *ast.TableRef:
+		for _, arg := range v.Args {
+			walker(arg)
+		}
+	case *ast.SubqueryRef:
+		countWalkQuery(walker, v.Query, max)
+	case *ast.ValuesRef:
+		for _, row := range v.Rows {
+			for _, e := range row {
+				walker(e)
+			}
+		}
+	case *ast.JoinExpr:
+		countWalkFromItem(walker, v.Left, max)
+		countWalkFromItem(walker, v.Right, max)
+		if v.On != nil {
+			walker(v.On)
+		}
+	case *ast.ParenJoinRef:
+		countWalkFromItem(walker, v.Inner, max)
+	}
 }
 
 // countWalkQuery walks a query expression (plain SELECT or compound) for
@@ -2454,25 +2647,20 @@ func countWalkQuery(walker func(ast.Expr), q ast.Query, max *int) {
 		if q.Offset != nil {
 			walker(q.Offset)
 		}
-		if q.With != nil {
-			for _, cte := range q.With.CTEs {
-				countWalkQuery(walker, cte.Query, max)
-				if cte.RecursiveQuery != nil {
-					countWalkQuery(walker, cte.RecursiveQuery, max)
-				}
-			}
-		}
+		countWalkWith(walker, q.With, max)
 	}
 }
 
 // countWalkSelect walks a SELECT for parameter placeholders using the
 // provided walker function. Used by countParams to recurse into subqueries.
 func countWalkSelect(walker func(ast.Expr), s *ast.SelectStmt, max *int) {
+	countWalkWith(walker, s.With, max)
 	for _, rc := range s.Cols {
 		if rc.Expr != nil {
 			walker(rc.Expr)
 		}
 	}
+	countWalkFromItem(walker, s.From, max)
 	if s.Where != nil {
 		walker(s.Where)
 	}
@@ -2490,14 +2678,6 @@ func countWalkSelect(walker func(ast.Expr), s *ast.SelectStmt, max *int) {
 	}
 	if s.Offset != nil {
 		walker(s.Offset)
-	}
-	if s.With != nil {
-		for _, cte := range s.With.CTEs {
-			countWalkQuery(walker, cte.Query, max)
-			if cte.RecursiveQuery != nil {
-				countWalkQuery(walker, cte.RecursiveQuery, max)
-			}
-		}
 	}
 }
 

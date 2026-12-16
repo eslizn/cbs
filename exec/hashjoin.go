@@ -10,6 +10,7 @@ package exec
 import (
 	"context"
 	"math"
+	"strings"
 	"sync"
 
 	"github.com/eslizn/cbs/engine/format"
@@ -33,12 +34,14 @@ type HashJoin struct {
 	// per input row (thousands of allocations for a modest join).  Entries
 	// keep offsets into valueBlocks and are linked per hash bucket, preserving
 	// right-input order without per-bucket slice allocations.
-	valueBlocks [][]format.Value
+	valueBlocks   [][]format.Value
+	valueBlockIdx int
 	// byteBlocks owns TEXT/BLOB bytes retained from the build side.  Keeping
 	// them in chunks avoids one heap allocation per variable-width value while
 	// still detaching from the scan's reusable page/record buffers.
-	byteBlocks [][]byte
-	entries    []hashEntry
+	byteBlocks   [][]byte
+	byteBlockIdx int
+	entries      []hashEntry
 	// Lazy materialization state.
 	curLeft    []format.Value // current left row values being probed
 	matchEntry int            // 1-based index into entries; 0 means none
@@ -109,8 +112,11 @@ func (h *HashJoin) Open(ctx context.Context) error {
 	for i := range h.byteBlocks {
 		h.byteBlocks[i] = h.byteBlocks[i][:0]
 	}
+	h.valueBlockIdx = 0
+	h.byteBlockIdx = 0
 	h.entries = h.entries[:0]
 	h.keyValues = h.keyValues[:0]
+	h.intKey = false
 	h.probeRow = nil
 	h.matchEntry = 0
 	h.curLeft = nil
@@ -126,11 +132,14 @@ func (h *HashJoin) Open(ctx context.Context) error {
 }
 
 func (h *HashJoin) Close(ctx context.Context) error {
+	var firstErr error
 	if err := h.Left.Close(ctx); err != nil {
-		return err
+		firstErr = err
 	}
 	if h.Right != nil && !h.rightClosed {
-		h.Right.Close(ctx)
+		if err := h.Right.Close(ctx); err != nil && firstErr == nil {
+			firstErr = err
+		}
 		h.rightClosed = true
 	}
 	h.probeRow = nil
@@ -149,7 +158,7 @@ func (h *HashJoin) Close(ctx context.Context) error {
 		hashJoinWorkspacePool.Put(workspace)
 	}
 	h.matchEntry = 0
-	return nil
+	return firstErr
 }
 
 func (h *HashJoin) Next(ctx context.Context) (*Row, error) {
@@ -292,16 +301,14 @@ func workspaceRetainedBytes(w *hashJoinWorkspace) int {
 }
 
 func (h *HashJoin) storeRightRow(values []format.Value) hashEntry {
-	if len(h.valueBlocks) == 0 {
+	for h.valueBlockIdx < len(h.valueBlocks) && cap(h.valueBlocks[h.valueBlockIdx])-len(h.valueBlocks[h.valueBlockIdx]) < len(values) {
+		h.valueBlockIdx++
+	}
+	if h.valueBlockIdx >= len(h.valueBlocks) {
 		h.valueBlocks = append(h.valueBlocks, make([]format.Value, 0, max(len(values)*hashJoinBlockRows, len(values))))
 	}
-	blockIdx := len(h.valueBlocks) - 1
+	blockIdx := h.valueBlockIdx
 	block := h.valueBlocks[blockIdx]
-	if cap(block)-len(block) < len(values) {
-		block = make([]format.Value, 0, max(len(values)*hashJoinBlockRows, len(values)))
-		h.valueBlocks = append(h.valueBlocks, block)
-		blockIdx++
-	}
 	off := len(block)
 	for _, value := range values {
 		if value.Kind == format.ValueText || value.Kind == format.ValueBlob {
@@ -321,14 +328,17 @@ func (h *HashJoin) storeBytes(source []byte) []byte {
 	if len(source) == 0 {
 		return nil
 	}
-	if len(h.byteBlocks) == 0 || cap(h.byteBlocks[len(h.byteBlocks)-1])-len(h.byteBlocks[len(h.byteBlocks)-1]) < len(source) {
+	for h.byteBlockIdx < len(h.byteBlocks) && cap(h.byteBlocks[h.byteBlockIdx])-len(h.byteBlocks[h.byteBlockIdx]) < len(source) {
+		h.byteBlockIdx++
+	}
+	if h.byteBlockIdx >= len(h.byteBlocks) {
 		size := hashJoinByteBlockSize
 		if len(source) > size {
 			size = len(source)
 		}
 		h.byteBlocks = append(h.byteBlocks, make([]byte, 0, size))
 	}
-	idx := len(h.byteBlocks) - 1
+	idx := h.byteBlockIdx
 	block := h.byteBlocks[idx]
 	off := len(block)
 	block = append(block, source...)
@@ -388,6 +398,10 @@ func (h *HashJoin) encodeKey(values []format.Value, cols []int) (string, bool) {
 	return valuecmp.JoinKey(h.keyValues)
 }
 
+func isBinaryCollation(coll string) bool {
+	return coll == "" || strings.EqualFold(coll, "BINARY")
+}
+
 func CanHashJoin(on ast.Expr, leftBase, rightBase int) (lKeys, rKeys []int, ok bool) {
 	for {
 		p, ok := on.(*ast.ParenExpr)
@@ -401,11 +415,14 @@ func CanHashJoin(on ast.Expr, leftBase, rightBase int) (lKeys, rKeys []int, ok b
 		return nil, nil, false
 	}
 	lCol, ok := be.Left.(*ast.ColumnRef)
-	if !ok || lCol.Resolved == nil {
+	if !ok || lCol.Resolved == nil || lCol.Resolved.Outer {
 		return nil, nil, false
 	}
 	rCol, ok := be.Right.(*ast.ColumnRef)
-	if !ok || rCol.Resolved == nil {
+	if !ok || rCol.Resolved == nil || rCol.Resolved.Outer {
+		return nil, nil, false
+	}
+	if !isBinaryCollation(lCol.Resolved.Collation) || !isBinaryCollation(rCol.Resolved.Collation) {
 		return nil, nil, false
 	}
 	// HashJoin keys are built from runtime values, while SQL equality first

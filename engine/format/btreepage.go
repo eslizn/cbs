@@ -138,7 +138,7 @@ func DecodeBTreePage(page []byte, pageNo uint32, headerOffset uint16) (*BTreePag
 	// Cell pointer array follows the header.
 	cellPtrOff := uint32(headerOffset) + uint32(hdrSize)
 	cellPtrEnd := cellPtrOff + uint32(bt.CellCount)*2
-	if cellPtrEnd > pageSize {
+	if cellPtrEnd > pageSize || bt.CellContentStart < cellPtrEnd || bt.CellContentStart > pageSize {
 		return nil, ErrCorruptCellPointer
 	}
 

@@ -122,7 +122,7 @@ func (t *Tx) ptrmapGetLocked(ctx context.Context, pgno PageNo) (uint8, uint32, e
 	}
 	usable := uint32(t.pager.UsableSize())
 	iPtrmap := ptrmapPageno(uint32(t.pager.pageSize), usable, pgno)
-	page, err := t.dirtyPageLocked(ctx, iPtrmap)
+	page, err := t.pageLocked(ctx, iPtrmap)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -262,6 +262,7 @@ func (t *Tx) relocatePageLocked(ctx context.Context, iDbPage uint32, etype uint8
 	// The old location is beyond the truncation point; drop it from the
 	// dirty set so it is not written at commit.
 	delete(t.dirty, PageNo(iDbPage))
+	delete(t.freed, PageNo(iFreePage))
 
 	if etype == PtrmapBTree || etype == PtrmapRootPage {
 		if err := t.setChildPtrmapsLocked(ctx, PageNo(iFreePage)); err != nil {
@@ -369,6 +370,9 @@ func (t *Tx) modifyPagePointerLocked(ctx context.Context, pPtrPage PageNo, iFrom
 	if err != nil {
 		return err
 	}
+	if etype == PtrmapBTree && !bt.Type.IsInterior() {
+		return errPtrmapCorrupt
+	}
 	for i := 0; i < int(bt.CellCount); i++ {
 		cellBuf, err := bt.CellSlice(i)
 		if err != nil {
@@ -385,6 +389,9 @@ func (t *Tx) modifyPagePointerLocked(ctx context.Context, pPtrPage PageNo, iFrom
 				return nil
 			}
 		} else if etype == PtrmapBTree {
+			if len(cellBuf) < 4 {
+				return errPtrmapCorrupt
+			}
 			if binary.BigEndian.Uint32(cellBuf[0:4]) == iFrom {
 				binary.BigEndian.PutUint32(cellBuf[0:4], iTo)
 				return nil
@@ -463,7 +470,7 @@ func (t *Tx) IncrementalVacuumStep(ctx context.Context) (bool, error) {
 	if err := t.ensureFreelist(ctx); err != nil {
 		return false, err
 	}
-	if !t.autoVacuum {
+	if !t.autoVacuum || !t.incrVacuum {
 		return true, nil
 	}
 	committed, err := t.pager.PageCount(ctx)

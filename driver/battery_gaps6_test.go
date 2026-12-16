@@ -284,10 +284,11 @@ func TestBattery_Defaults(t *testing.T) {
 	db := batteryDB(t)
 	batteryOK(t, db,
 		"CREATE TABLE def(a INTEGER DEFAULT 5, b TEXT DEFAULT 'x', c REAL DEFAULT 1.5, d INTEGER DEFAULT (abs(-3)))",
-		"INSERT INTO def VALUES (1)",
+		"INSERT INTO def(a) VALUES (1)",
 		"INSERT INTO def DEFAULT VALUES",
 		"INSERT INTO def(a, b) VALUES (2, 'y')",
 	)
+	batteryErr(t, db, "INSERT INTO def VALUES (1)", "1 values for 4 columns")
 	batteryDrain(t, db,
 		"SELECT * FROM def ORDER BY a",
 		"SELECT a, b, c, d FROM def WHERE a = 1",

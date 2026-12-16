@@ -74,10 +74,14 @@ func (c *Client) Exchange(ctx context.Context, request protocol.Message, expecte
 	}
 	defer reset()
 	if err := protocol.WriteMessage(c.conn, request); err != nil {
+		c.closed = true
+		_ = c.conn.Close()
 		return protocol.Message{}, err
 	}
 	response, err := protocol.ReadMessage(c.conn)
 	if err != nil {
+		c.closed = true
+		_ = c.conn.Close()
 		return protocol.Message{}, err
 	}
 	if expected != 0 && response.Type != expected {
@@ -102,7 +106,12 @@ func (c *Client) sendOnly(ctx context.Context, request protocol.Message) error {
 		return err
 	}
 	defer reset()
-	return protocol.WriteMessage(c.conn, request)
+	if err := protocol.WriteMessage(c.conn, request); err != nil {
+		c.closed = true
+		_ = c.conn.Close()
+		return err
+	}
+	return nil
 }
 
 // armContext makes cancellation interrupt both a blocked socket read and a
@@ -122,7 +131,9 @@ func (c *Client) armContext(ctx context.Context) (func(), error) {
 		return func() {}, nil
 	}
 	done := make(chan struct{})
+	watcherDone := make(chan struct{})
 	go func() {
+		defer close(watcherDone)
 		select {
 		case <-ctx.Done():
 			_ = c.conn.SetDeadline(time.Now())
@@ -131,6 +142,7 @@ func (c *Client) armContext(ctx context.Context) (func(), error) {
 	}()
 	return func() {
 		close(done)
+		<-watcherDone
 		_ = c.conn.SetDeadline(timeZero)
 	}, nil
 }

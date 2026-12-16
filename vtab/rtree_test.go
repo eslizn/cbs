@@ -107,7 +107,7 @@ func TestRTreeQuadraticSplit(t *testing.T) {
 		{key: 3, coord: []float32{10, 11, 10, 11}},
 		{key: 4, coord: []float32{12, 13, 12, 13}},
 	}
-	left, right := quadraticSplit(all, 2)
+	left, right := quadraticSplit(all, 2, 1)
 	if len(left)+len(right) != len(all) {
 		t.Fatalf("split lost cells: %d+%d != %d", len(left), len(right), len(all))
 	}

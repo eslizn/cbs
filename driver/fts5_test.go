@@ -3,6 +3,7 @@ package driver_test
 import (
 	"context"
 	"database/sql"
+	"os/exec"
 	"path/filepath"
 	"testing"
 
@@ -212,4 +213,99 @@ func queryStrings(t *testing.T, db *sql.DB, q string) []string {
 	}
 	require.NoError(t, rows.Err())
 	return out
+}
+
+// TestDriver_FTS5_SQLiteInteropBidirectional verifies on-disk FTS5 binary
+// compatibility in both directions with real SQLite (via python3 sqlite3):
+//   - CBS writes multi-byte varints (>127 rowids), updates, deletes, merge,
+//     and optimize with small pgsz -> real SQLite runs integrity-check & MATCH.
+//   - Real SQLite writes multi-page segments with split doclists -> CBS reads,
+//     runs MATCH/prefix queries, integrity-check, and optimize -> real SQLite
+//     re-verifies integrity-check & MATCH.
+func TestDriver_FTS5_SQLiteInteropBidirectional(t *testing.T) {
+	py, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 not available")
+	}
+	// Ensure system python3 sqlite3 has FTS5 enabled.
+	if out, err := exec.Command(py, "-c", "import sqlite3; c=sqlite3.connect(':memory:'); c.execute('CREATE VIRTUAL TABLE t USING fts5(x)')").CombinedOutput(); err != nil {
+		t.Skipf("python3 sqlite3 lacks fts5: %v (%s)", err, string(out))
+	}
+
+	ctx := context.Background()
+	dir := t.TempDir()
+
+	// Direction 1: CBS -> real SQLite.
+	cbsPath := filepath.Join(dir, "cbs_to_sqlite.db")
+	db := openFileDB(t, cbsPath)
+	require.NoError(t, exec0(db, ctx, "CREATE VIRTUAL TABLE docs USING fts5(title, body)"))
+	require.NoError(t, exec0(db, ctx, "INSERT INTO docs(docs, rank) VALUES('pgsz', 64)"))
+	require.NoError(t, exec0(db, ctx, "INSERT INTO docs(rowid, title, body) VALUES (1, 'hello world alpha', 'quick brown fox')"))
+	require.NoError(t, exec0(db, ctx, "INSERT INTO docs(rowid, title, body) VALUES (300, 'hello golang beta', 'delta gamma epsilon')"))
+	require.NoError(t, exec0(db, ctx, "INSERT INTO docs(rowid, title, body) VALUES (1000, 'hello sqlite gamma', 'zeta eta theta')"))
+	require.NoError(t, exec0(db, ctx, "INSERT INTO docs(rowid, title, body) VALUES (1500, 'obsolete entry', 'removed soon')"))
+	require.NoError(t, exec0(db, ctx, "UPDATE docs SET body = 'updated fox body' WHERE rowid = 1"))
+	require.NoError(t, exec0(db, ctx, "DELETE FROM docs WHERE rowid = 1500"))
+	require.NoError(t, exec0(db, ctx, "INSERT INTO docs(docs, rank) VALUES('merge', 2)"))
+	require.NoError(t, exec0(db, ctx, "INSERT INTO docs(docs) VALUES('optimize')"))
+	require.NoError(t, exec0(db, ctx, "INSERT INTO docs(docs) VALUES('integrity-check')"))
+	require.NoError(t, db.Close())
+
+	out, err := exec.Command(py, "-c", `
+import sqlite3, sys
+con = sqlite3.connect(sys.argv[1])
+con.execute("INSERT INTO docs(docs) VALUES('integrity-check')")
+r1 = [r[0] for r in con.execute("SELECT rowid FROM docs WHERE docs MATCH 'hello' ORDER BY rowid")]
+assert r1 == [1, 300, 1000], f"hello={r1}"
+r2 = [r[0] for r in con.execute("SELECT rowid FROM docs WHERE docs MATCH 'updated' ORDER BY rowid")]
+assert r2 == [1], f"updated={r2}"
+r3 = [r[0] for r in con.execute("SELECT rowid FROM docs WHERE docs MATCH 'obsolete'")]
+assert r3 == [], f"obsolete={r3}"
+r4 = [r[0] for r in con.execute("SELECT rowid FROM docs WHERE docs MATCH 'golang'")]
+assert r4 == [300], f"golang={r4}"
+print("CBS->SQLite OK")
+`, cbsPath).CombinedOutput()
+	require.NoError(t, err, "SQLite rejected CBS FTS5 DB: %s", string(out))
+
+	// Direction 2: real SQLite (multi-page split doclists + multi-level structure) -> CBS -> real SQLite.
+	sqlitePath := filepath.Join(dir, "sqlite_to_cbs.db")
+	out, err = exec.Command(py, "-c", `
+import sqlite3, sys
+con = sqlite3.connect(sys.argv[1])
+con.execute("CREATE VIRTUAL TABLE docs USING fts5(title, body)")
+con.execute("INSERT INTO docs(docs, rank) VALUES('pgsz', 64)")
+for i in range(1, 26):
+    con.execute("INSERT INTO docs(rowid, title, body) VALUES (?, ?, ?)", (i, f"common term{i:02d}", f"payload item{i:02d}"))
+con.execute("INSERT INTO docs(rowid, title, body) VALUES (500, 'common bigid', 'payload fivehundred')")
+con.commit()
+con.execute("DELETE FROM docs WHERE rowid = 10")
+con.execute("UPDATE docs SET title = 'common edited20' WHERE rowid = 20")
+con.commit()
+con.execute("INSERT INTO docs(docs) VALUES('integrity-check')")
+con.close()
+`, sqlitePath).CombinedOutput()
+	require.NoError(t, err, "Python setup failed: %s", string(out))
+
+	db2 := openFileDB(t, sqlitePath)
+	require.Equal(t, int64(25), countRows(t, db2, "SELECT rowid FROM docs WHERE docs MATCH 'common'"))
+	require.Equal(t, int64(1), countRows(t, db2, "SELECT rowid FROM docs WHERE docs MATCH 'fivehundred'"))
+	require.Equal(t, int64(0), countRows(t, db2, "SELECT rowid FROM docs WHERE docs MATCH 'term10'"))
+	require.Equal(t, int64(1), countRows(t, db2, "SELECT rowid FROM docs WHERE docs MATCH 'edited20'"))
+	require.Equal(t, int64(23), countRows(t, db2, "SELECT rowid FROM docs WHERE docs MATCH 'term*'"))
+	require.NoError(t, exec0(db2, ctx, "INSERT INTO docs(docs) VALUES('integrity-check')"))
+	require.NoError(t, exec0(db2, ctx, "INSERT INTO docs(docs) VALUES('optimize')"))
+	require.NoError(t, exec0(db2, ctx, "INSERT INTO docs(docs) VALUES('integrity-check')"))
+	require.NoError(t, db2.Close())
+
+	out, err = exec.Command(py, "-c", `
+import sqlite3, sys
+con = sqlite3.connect(sys.argv[1])
+con.execute("INSERT INTO docs(docs) VALUES('integrity-check')")
+cnt = con.execute("SELECT count(*) FROM docs WHERE docs MATCH 'common'").fetchone()[0]
+assert cnt == 25, f"common count={cnt}"
+r = [r[0] for r in con.execute("SELECT rowid FROM docs WHERE docs MATCH 'bigid'")]
+assert r == [500], f"bigid={r}"
+print("SQLite->CBS->SQLite OK")
+`, sqlitePath).CombinedOutput()
+	require.NoError(t, err, "SQLite rejected CBS-optimized DB: %s", string(out))
 }

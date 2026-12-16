@@ -66,12 +66,15 @@ var (
 // The dedicated lock fd is opened read-write so every lock phase can be
 // applied; on read-only files the OS part degrades gracefully.
 func registryEntry(file *File) (*lockEntry, error) {
+	registryMu.Lock()
+	defer registryMu.Unlock()
+	if file.lockEnt != nil {
+		return file.lockEnt, nil
+	}
 	key, err := fileKey(file.path)
 	if err != nil {
 		return nil, err
 	}
-	registryMu.Lock()
-	defer registryMu.Unlock()
 	if entry, ok := registry[key]; ok {
 		// Register the handle once; refs counts handles, not lock
 		// acquisitions.
@@ -81,6 +84,8 @@ func registryEntry(file *File) (*lockEntry, error) {
 			entry.refs++
 		}
 		entry.mu.Unlock()
+		file.lockKey = key
+		file.lockEnt = entry
 		return entry, nil
 	}
 	lockFd, err := os.OpenFile(file.path, os.O_RDWR, 0)
@@ -101,34 +106,44 @@ func registryEntry(file *File) (*lockEntry, error) {
 	}
 	entry.handles[file] = struct{}{}
 	registry[key] = entry
+	file.lockKey = key
+	file.lockEnt = entry
 	return entry, nil
 }
 
 // unregister removes one reference; the entry (and its lock fd) is torn
-// down when the last local handle closes.
+// down when the last local handle closes. If this handle still held a lock
+// while other handles remain open, downgrade OS locks and wake local waiters.
 func unregister(file *File) {
-	key, err := fileKey(file.path)
-	if err != nil {
-		return
-	}
 	registryMu.Lock()
 	defer registryMu.Unlock()
-	entry, ok := registry[key]
-	if !ok {
+	entry := file.lockEnt
+	key := file.lockKey
+	if entry == nil {
 		return
 	}
+	file.lockEnt = nil
 	entry.mu.Lock()
+	_, hadOwner := entry.owners[file]
 	delete(entry.owners, file)
 	if _, exists := entry.handles[file]; exists {
 		delete(entry.handles, file)
 		entry.refs--
 	}
 	if entry.refs <= 0 {
-		delete(registry, key)
+		if registry[key] == entry {
+			delete(registry, key)
+		}
 		if entry.lockFd != nil {
 			_ = entry.lockFd.Close()
 			entry.lockFd = nil
 		}
+		entry.notifyLocked()
+	} else if hadOwner {
+		to := aggregateLevel(entry, nil)
+		_ = applyOSLocks(entry.lockFd, entry.osLevel, to)
+		entry.osLevel = to
+		entry.notifyLocked()
 	}
 	entry.mu.Unlock()
 }
@@ -175,26 +190,34 @@ func acquireLock(ctx context.Context, file *File, level vfs.LockLevel) error {
 		entry.mu.Unlock()
 		select {
 		case <-ctx.Done():
-			entry.mu.Lock()
-			entry.mu.Unlock()
 			return ctx.Err()
 		case <-ch:
 		}
 		entry.mu.Lock()
 	}
-	from := entry.osLevel
+	prevLevel, hadPrev := entry.owners[file]
+	restoreOwnerLocked := func() {
+		if hadPrev {
+			entry.owners[file] = prevLevel
+		} else {
+			delete(entry.owners, file)
+		}
+		entry.notifyLocked()
+	}
 	entry.owners[file] = level
-	to := aggregateLevel(entry, nil)
 	// The OS byte-range lock may be held by another PROCESS; F_SETLK is
 	// non-blocking, so poll until it succeeds or the context expires. The
 	// in-process compatibility wait above already serialized local owners.
 	for {
+		from := entry.osLevel
+		to := aggregateLevel(entry, nil)
 		err := applyOSLocks(entry.lockFd, from, to)
 		if err == nil {
+			entry.osLevel = to
 			break
 		}
 		if !errors.Is(err, errWouldBlock) {
-			delete(entry.owners, file)
+			restoreOwnerLocked()
 			entry.mu.Unlock()
 			return err
 		}
@@ -205,20 +228,16 @@ func acquireLock(ctx context.Context, file *File, level vfs.LockLevel) error {
 		case <-ctx.Done():
 			timer.Stop()
 			entry.mu.Lock()
-			delete(entry.owners, file)
+			restoreOwnerLocked()
 			entry.mu.Unlock()
 			return ctx.Err()
 		case <-ch:
-			// A local state change may have altered the aggregate; recompute.
 			timer.Stop()
 			entry.mu.Lock()
-			to = aggregateLevel(entry, nil)
-			continue
 		case <-timer.C:
 			entry.mu.Lock()
 		}
 	}
-	entry.osLevel = to
 	entry.notifyLocked()
 	entry.mu.Unlock()
 	return nil
@@ -227,20 +246,29 @@ func acquireLock(ctx context.Context, file *File, level vfs.LockLevel) error {
 // releaseLock downgrades file to level (≤ its current level) and re-applies
 // the OS locks for the new aggregate.
 func releaseLock(file *File, level vfs.LockLevel) error {
-	key, err := fileKey(file.path)
-	if err != nil {
-		return err
-	}
 	registryMu.Lock()
-	entry, ok := registry[key]
+	entry := file.lockEnt
 	registryMu.Unlock()
-	if !ok {
-		return nil
+	if entry == nil {
+		key, err := fileKey(file.path)
+		if err != nil {
+			return err
+		}
+		registryMu.Lock()
+		entry = registry[key]
+		registryMu.Unlock()
+		if entry == nil {
+			return nil
+		}
 	}
 	entry.mu.Lock()
 	defer entry.mu.Unlock()
 	from := entry.osLevel
-	entry.owners[file] = level
+	if level == vfs.NoLock {
+		delete(entry.owners, file)
+	} else {
+		entry.owners[file] = level
+	}
 	to := aggregateLevel(entry, nil)
 	if err := applyOSLocks(entry.lockFd, from, to); err != nil {
 		return err

@@ -3,20 +3,36 @@ package exec
 import (
 	"context"
 	"encoding/binary"
-	"errors"
+	"fmt"
 
 	"github.com/eslizn/cbs/engine/format"
 	"github.com/eslizn/cbs/engine/pager"
 )
 
 // collectTreePages returns every page reachable from root: b-tree interior
-// children and leaf-cell overflow chains. The root itself is included.
+// children and cell overflow chains. The root itself is included.
 func collectTreePages(ctx context.Context, tx *pager.Tx, root pager.PageNo) ([]pager.PageNo, error) {
 	if root == 0 {
 		return nil, nil
 	}
 	seen := make(map[pager.PageNo]struct{})
 	var out []pager.PageNo
+	collectOverflow := func(overflow uint32) error {
+		for overflow != 0 {
+			pgno := pager.PageNo(overflow)
+			if _, ok := seen[pgno]; ok {
+				return nil
+			}
+			seen[pgno] = struct{}{}
+			out = append(out, pgno)
+			next, err := tx.Page(ctx, pgno)
+			if err != nil {
+				return err
+			}
+			overflow = binary.BigEndian.Uint32(next[0:4])
+		}
+		return nil
+	}
 	var visit func(pgno pager.PageNo) error
 	visit = func(pgno pager.PageNo) error {
 		if pgno == 0 {
@@ -62,6 +78,9 @@ func collectTreePages(ctx context.Context, tx *pager.Tx, root pager.PageNo) ([]p
 					if err := visit(pager.PageNo(cell.LeftChild)); err != nil {
 						return err
 					}
+					if err := collectOverflow(cell.OverflowFirstPage); err != nil {
+						return err
+					}
 				}
 			}
 			if err := visit(pager.PageNo(bt.RightMost)); err != nil {
@@ -87,15 +106,8 @@ func collectTreePages(ctx context.Context, tx *pager.Tx, root pager.PageNo) ([]p
 					}
 					overflow = cell.OverflowFirstPage
 				}
-				for overflow != 0 {
-					if err := visit(pager.PageNo(overflow)); err != nil {
-						return err
-					}
-					next, err := tx.Page(ctx, pager.PageNo(overflow))
-					if err != nil {
-						return err
-					}
-					overflow = binary.BigEndian.Uint32(next[0:4])
+				if err := collectOverflow(overflow); err != nil {
+					return err
 				}
 			}
 		}
@@ -126,4 +138,31 @@ func freeTreePages(ctx context.Context, tx *pager.Tx, root pager.PageNo) error {
 	return firstErr
 }
 
-var _ = errors.New // keep errors import if unused later
+// ResetIndexTree frees every non-root page (interior children and overflow
+// chains) reachable from root and reinitializes root as an empty LeafIndex
+// page. Used by REINDEX to rebuild an index cleanly even after collation
+// changes or stale key ordering.
+func ResetIndexTree(ctx context.Context, tx *pager.Tx, root pager.PageNo) error {
+	if root <= 1 {
+		return fmt.Errorf("exec: invalid index root page %d", root)
+	}
+	pages, err := collectTreePages(ctx, tx, root)
+	if err != nil {
+		return err
+	}
+	for _, pgno := range pages {
+		if pgno == root || pgno == 1 {
+			continue
+		}
+		if err := tx.Free(ctx, pgno); err != nil {
+			return err
+		}
+	}
+	buf, err := tx.DirtyPage(ctx, root)
+	if err != nil {
+		return err
+	}
+	clear(buf)
+	_, err = format.NewLeafPage(format.LeafIndex, buf, uint32(root))
+	return err
+}

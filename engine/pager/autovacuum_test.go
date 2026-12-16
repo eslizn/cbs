@@ -40,6 +40,7 @@ func newAutoVacuumPager(t *testing.T, mode uint32) (*WriteablePager, *wal.File) 
 	}
 	require.NoError(t, hdr.Encode(page[:format.HeaderSize]))
 	page[format.HeaderSize] = byte(format.LeafTable)
+	binary.BigEndian.PutUint16(page[format.HeaderSize+5:format.HeaderSize+7], 4096)
 	_, err = df.WriteAt(ctx, page, 0)
 	require.NoError(t, err)
 	require.NoError(t, df.Sync(ctx, vfs.SyncFull))

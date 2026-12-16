@@ -128,6 +128,9 @@ func (c *TableCursor) First(ctx context.Context) error {
 	// (i.e. cell[0].LeftChild), until we land on a leaf.
 	pgno := c.root
 	for {
+		if len(c.stack) >= maxBTreeDepth {
+			return ErrInvalidRoot
+		}
 		page, err := readBTreePage(ctx, c.pager, pgno)
 		if err != nil {
 			return err
@@ -159,9 +162,17 @@ func (c *TableCursor) First(ctx context.Context) error {
 		}
 	}
 
-	// Now top of stack is a leaf with cellIdx=0.
+	// Now top of stack is a leaf with cellIdx=0. If the leftmost leaf is
+	// empty (e.g. after deletes), advance to the next non-empty leaf.
+	if c.stack[len(c.stack)-1].page.CellCount == 0 {
+		c.valid = true
+		return c.Next(ctx)
+	}
 	return c.populateLeafCell(ctx)
 }
+
+// maxBTreeDepth guards cursor descents against cyclic/corrupt B-Tree page links.
+const maxBTreeDepth = 64
 
 // SeekRowID positions the cursor on the cell whose RowID == target. If
 // no such row exists Valid() returns false. Use after a Reset / fresh
@@ -176,6 +187,9 @@ func (c *TableCursor) SeekRowID(ctx context.Context, target int64) error {
 
 	pgno := c.root
 	for {
+		if len(c.stack) >= maxBTreeDepth {
+			return ErrInvalidRoot
+		}
 		page, err := readBTreePage(ctx, c.pager, pgno)
 		if err != nil {
 			return err
@@ -183,9 +197,9 @@ func (c *TableCursor) SeekRowID(ctx context.Context, target int64) error {
 		if !page.Type.IsTable() {
 			return ErrNotTableBTree
 		}
-		c.stack = append(c.stack, frame{page: page, cellIdx: 0})
 
 		if page.Type == format.LeafTable {
+			c.stack = append(c.stack, frame{page: page, cellIdx: 0})
 			break
 		}
 
@@ -209,6 +223,7 @@ func (c *TableCursor) SeekRowID(ctx context.Context, target int64) error {
 				hi = mid
 			}
 		}
+		c.stack = append(c.stack, frame{page: page, cellIdx: lo})
 		if lo == int(page.CellCount) {
 			pgno = pager.PageNo(page.RightMost)
 		} else {
@@ -269,6 +284,9 @@ func (c *TableCursor) Last(ctx context.Context) error {
 	// rightmost leaf — the leaf that holds the highest RowIDs.
 	pgno := c.root
 	for {
+		if len(c.stack) >= maxBTreeDepth {
+			return ErrInvalidRoot
+		}
 		page, err := readBTreePage(ctx, c.pager, pgno)
 		if err != nil {
 			return err
@@ -276,12 +294,12 @@ func (c *TableCursor) Last(ctx context.Context) error {
 		if !page.Type.IsTable() {
 			return ErrNotTableBTree
 		}
-		c.stack = append(c.stack, frame{page: page, cellIdx: 0})
-
 		if page.Type == format.LeafTable {
+			c.stack = append(c.stack, frame{page: page, cellIdx: 0})
 			break
 		}
-		// Interior: descend via RightMost (the subtree with highest RowIDs).
+		// Interior: descend via RightMost (cellIdx = CellCount represents RightMost).
+		c.stack = append(c.stack, frame{page: page, cellIdx: int(page.CellCount)})
 		pgno = pager.PageNo(page.RightMost)
 		if pgno == 0 {
 			c.valid = false
@@ -290,15 +308,64 @@ func (c *TableCursor) Last(ctx context.Context) error {
 		}
 	}
 
-	// Leaf: pick the last cell (highest RowID). Empty leaf → valid=false.
-	top := &c.stack[len(c.stack)-1]
-	if top.page.CellCount == 0 {
-		c.valid = false
-		c.eof = true
-		return nil
+	// If the rightmost leaf is non-empty, pick its last cell. Otherwise walk
+	// backward across interior siblings to find the last non-empty leaf.
+	for {
+		top := &c.stack[len(c.stack)-1]
+		if top.page.CellCount > 0 {
+			top.cellIdx = int(top.page.CellCount) - 1
+			return c.populateLeafCell(ctx)
+		}
+		c.stack = c.stack[:len(c.stack)-1]
+		found := false
+		for len(c.stack) > 0 {
+			f := &c.stack[len(c.stack)-1]
+			f.cellIdx--
+			if f.cellIdx >= 0 {
+				cellBuf, _ := f.page.CellSlice(f.cellIdx)
+				cell, _, err := format.DecodeTableInteriorCell(cellBuf)
+				if err != nil {
+					return err
+				}
+				if cell.LeftChild == 0 {
+					continue
+				}
+				pg := pager.PageNo(cell.LeftChild)
+				for {
+					if len(c.stack) >= maxBTreeDepth {
+						return ErrInvalidRoot
+					}
+					p, err := readBTreePage(ctx, c.pager, pg)
+					if err != nil {
+						return err
+					}
+					if !p.Type.IsTable() {
+						return ErrNotTableBTree
+					}
+					if p.Type == format.LeafTable {
+						c.stack = append(c.stack, frame{page: p, cellIdx: 0})
+						found = true
+						break
+					}
+					c.stack = append(c.stack, frame{page: p, cellIdx: int(p.CellCount)})
+					pg = pager.PageNo(p.RightMost)
+					if pg == 0 {
+						break
+					}
+				}
+				if found {
+					break
+				}
+				continue
+			}
+			c.stack = c.stack[:len(c.stack)-1]
+		}
+		if !found {
+			c.valid = false
+			c.eof = true
+			return nil
+		}
 	}
-	top.cellIdx = int(top.page.CellCount) - 1
-	return c.populateLeafCell(ctx)
 }
 
 // Next advances the cursor to the next leaf cell. Sets Eof when past the
@@ -349,6 +416,9 @@ func (c *TableCursor) Next(ctx context.Context) error {
 			// Descend leftmost from childPgno.
 			pgno := childPgno
 			for {
+				if len(c.stack) >= maxBTreeDepth {
+					return ErrInvalidRoot
+				}
 				page, err := readBTreePage(ctx, c.pager, pgno)
 				if err != nil {
 					return err

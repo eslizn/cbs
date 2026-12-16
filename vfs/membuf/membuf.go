@@ -29,7 +29,7 @@ type File struct {
 	data []byte
 	rw   bool // true for read-write files
 
-	mu        sync.Mutex
+	mu        sync.RWMutex
 	lockLevel vfs.LockLevel
 	closed    bool
 }
@@ -50,24 +50,28 @@ func NewRW(size int64) *File {
 var _ vfs.File = (*File)(nil)
 
 func (f *File) FileSize(ctx context.Context) (int64, error) {
-	if f.isClosed() {
-		return 0, vfs.ErrFileClosed
-	}
 	if err := ctx.Err(); err != nil {
 		return 0, err
+	}
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	if f.closed {
+		return 0, vfs.ErrFileClosed
 	}
 	return int64(len(f.data)), nil
 }
 
 func (f *File) ReadAt(ctx context.Context, p []byte, off int64) (int, error) {
-	if f.isClosed() {
-		return 0, vfs.ErrFileClosed
-	}
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
 	if off < 0 {
 		return 0, errors.New("membuf: negative offset")
+	}
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	if f.closed {
+		return 0, vfs.ErrFileClosed
 	}
 	if off >= int64(len(f.data)) {
 		return 0, nil
@@ -76,9 +80,9 @@ func (f *File) ReadAt(ctx context.Context, p []byte, off int64) (int, error) {
 	return n, nil
 }
 
-func (f *File) WriteAt(_ context.Context, p []byte, off int64) (int, error) {
-	if f.isClosed() {
-		return 0, vfs.ErrFileClosed
+func (f *File) WriteAt(ctx context.Context, p []byte, off int64) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
 	}
 	if !f.rw {
 		return 0, ErrReadOnly
@@ -87,18 +91,21 @@ func (f *File) WriteAt(_ context.Context, p []byte, off int64) (int, error) {
 		return 0, errors.New("membuf: negative offset")
 	}
 	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.closed {
+		return 0, vfs.ErrFileClosed
+	}
 	need := off + int64(len(p))
 	if need > int64(len(f.data)) {
 		f.grow(need)
 	}
 	n := copy(f.data[off:], p)
-	f.mu.Unlock()
 	return n, nil
 }
 
-func (f *File) Truncate(_ context.Context, size int64) error {
-	if f.isClosed() {
-		return vfs.ErrFileClosed
+func (f *File) Truncate(ctx context.Context, size int64) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if !f.rw {
 		return ErrReadOnly
@@ -108,7 +115,11 @@ func (f *File) Truncate(_ context.Context, size int64) error {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.closed {
+		return vfs.ErrFileClosed
+	}
 	if size <= int64(len(f.data)) {
+		clear(f.data[size:])
 		f.data = f.data[:size]
 	} else {
 		f.grow(size)
@@ -117,10 +128,15 @@ func (f *File) Truncate(_ context.Context, size int64) error {
 }
 
 func (f *File) Sync(ctx context.Context, _ vfs.SyncFlags) error {
-	if f.isClosed() {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	if f.closed {
 		return vfs.ErrFileClosed
 	}
-	return ctx.Err() // no-op: everything is in memory
+	return nil // no-op: everything is in memory
 }
 
 func (f *File) SectorSize() int { return 4096 }
@@ -130,14 +146,14 @@ func (f *File) DeviceCharacteristics() vfs.DeviceFlags {
 }
 
 func (f *File) Lock(ctx context.Context, level vfs.LockLevel) error {
-	if f.isClosed() {
-		return vfs.ErrFileClosed
-	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.closed {
+		return vfs.ErrFileClosed
+	}
 	if level <= f.lockLevel {
 		return nil
 	}
@@ -149,11 +165,11 @@ func (f *File) Lock(ctx context.Context, level vfs.LockLevel) error {
 }
 
 func (f *File) Unlock(_ context.Context, level vfs.LockLevel) error {
-	if f.isClosed() {
-		return vfs.ErrFileClosed
-	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.closed {
+		return vfs.ErrFileClosed
+	}
 	if level > f.lockLevel {
 		return vfs.ErrInvalidLockTrans
 	}
@@ -168,18 +184,14 @@ func (f *File) Close() error {
 	return nil
 }
 
-func (f *File) isClosed() bool {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.closed
-}
-
 // grow extends f.data to at least targetLen bytes.
 // Uses power-of-two growth with 4 MiB cap to avoid excessive copies for
 // WAL-heavy write workloads. Must be called with f.mu held.
 func (f *File) grow(targetLen int64) {
 	if targetLen <= int64(cap(f.data)) {
+		oldLen := len(f.data)
 		f.data = f.data[:targetLen]
+		clear(f.data[oldLen:])
 		return
 	}
 	// Start at 64 KiB, double until we cover targetLen, cap at 4 MiB per growth.

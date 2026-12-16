@@ -64,7 +64,7 @@ func Rebase(m0, m1, mCloud *manifest.Manifest) (*manifest.Manifest, error) {
 			touchedLocal[id] = true
 			continue
 		}
-		if l1.Version != l0.Version || !sameBlocks(l1.BlocksOrig, l0.BlocksOrig) {
+		if l1.Version != l0.Version || l1.Deleted != l0.Deleted || !sameBlocks(l1.BlocksOrig, l0.BlocksOrig) {
 			touchedLocal[id] = true
 		}
 	}
@@ -76,24 +76,20 @@ func Rebase(m0, m1, mCloud *manifest.Manifest) (*manifest.Manifest, error) {
 
 	// Row 6 (tombstone / delete-then-modify): detect when a db is deleted
 	// (soft-delete / tombstoned) in the cloud but our local tx still tries
-	// to modify it. This is a hard conflict.
-	// Row 12 (tombstone rename): detect when a db was tombstoned in the
-	// local branch (renamed with a deleted flag) while the cloud also
-	// modified it.
+	// to modify it, or symmetrically when we deleted a db that the cloud
+	// concurrently modified.
 	for id := range touchedLocal {
 		l1 := idxM1[id]
+		l0 := idxM0[id]
 		c, cloudHas := idxC[id]
 		if cloudHas && c.Deleted && !l1.Deleted {
 			return nil, fmt.Errorf("%w: db %d (%q) deleted remotely (row 6)",
 				ErrSnapshotConflict, id, l1.Name)
 		}
-		// Row 12: tombstone rename — both sides deleted the same db but
-		// with different tombstone names.
-		if cloudHas && c.Deleted && l1.Deleted {
-			if c.Name != l1.Name {
-				// Deterministic row-12 policy: both sides independently deleted;
-				// keep the committed cloud tombstone name and discard the local rename.
-			}
+		if cloudHas && !c.Deleted && l1.Deleted && l0 != nil &&
+			(c.Version != l0.Version || !sameBlocks(c.BlocksOrig, l0.BlocksOrig)) {
+			return nil, fmt.Errorf("%w: db %d (%q) modified remotely while deleted locally (row 6)",
+				ErrSnapshotConflict, id, l1.Name)
 		}
 	}
 
@@ -152,11 +148,17 @@ func Rebase(m0, m1, mCloud *manifest.Manifest) (*manifest.Manifest, error) {
 
 		// Both sides know this db. If the cloud version equals m0's,
 		// nobody else touched it -> trivial rebase, just keep ours.
-		if c.Version == l0.Version && sameBlocks(c.BlocksOrig, l0.BlocksOrig) {
+		if c.Version == l0.Version && c.Deleted == l0.Deleted && sameBlocks(c.BlocksOrig, l0.BlocksOrig) {
 			merged := cloneDB(*l1)
 			// Preserve l1's BlocksOrig + bump version once over cloud.
 			merged.Version = c.Version + 1
 			replaceDBInPlace(out, merged)
+			continue
+		}
+
+		// Both sides independently tombstoned the same db (row 12):
+		// keep the committed cloud tombstone.
+		if c.Deleted && l1.Deleted {
 			continue
 		}
 
@@ -168,9 +170,10 @@ func Rebase(m0, m1, mCloud *manifest.Manifest) (*manifest.Manifest, error) {
 		replaceDBInPlace(out, merged)
 	}
 
-	// DelBlocks union (row 9): take cloud's ∪ ours, keeping the smallest
-	// timestamp for any duplicate BlockID.
-	out.DelBlocks = unionDelBlocks(mCloud.DelBlocks, m1.DelBlocks)
+	// DelBlocks union (row 9): take cloud's ∪ locally-added entries (m1 \ m0),
+	// keeping the smallest timestamp for any duplicate BlockID so entries
+	// already cleaned up from mCloud are not resurrected.
+	out.DelBlocks = unionDelBlocks(mCloud.DelBlocks, addedDelBlocks(m0.DelBlocks, m1.DelBlocks))
 
 	// iMaxDbId monotonic invariant R1.
 	out.MaxDbID = max32(out.MaxDbID, max32(m1.MaxDbID, mCloud.MaxDbID))
@@ -274,10 +277,41 @@ func mergeDBBlocks(l0, l1, cloud *manifest.DB) (manifest.DB, error) {
 		}
 	}
 
+	// Trim trailing nil blocks created when one side truncated the DB;
+	// any interior nil indicates concurrent shrink+extend across the same
+	// boundary and must conflict rather than emit invalid nil BlockIDs.
+	for len(merged) > 0 && merged[len(merged)-1] == nil {
+		merged = merged[:len(merged)-1]
+	}
+	for i, blk := range merged {
+		if blk == nil {
+			return manifest.DB{}, fmt.Errorf(
+				"%w: db %d block %d truncated concurrently with growth",
+				ErrSnapshotConflict, l1.DbID, i)
+		}
+	}
+
 	out := cloneDB(*cloud)
 	out.BlocksOrig = merged
 	out.Version = max32(cloud.Version, l1.Version) + 1
 	return out, nil
+}
+
+func addedDelBlocks(m0Del, m1Del []manifest.GCEntry) []manifest.GCEntry {
+	if len(m1Del) == 0 {
+		return nil
+	}
+	base := make(map[string]uint64, len(m0Del))
+	for _, e := range m0Del {
+		base[e.BlockID.String()] = e.Time
+	}
+	var added []manifest.GCEntry
+	for _, e := range m1Del {
+		if oldT, ok := base[e.BlockID.String()]; !ok || e.Time < oldT {
+			added = append(added, e)
+		}
+	}
+	return added
 }
 
 func blockAt(s []manifest.BlockID, i int) manifest.BlockID {

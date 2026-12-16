@@ -36,6 +36,7 @@ func newCommand() *cli.Command {
 					&cli.IntFlag{Name: "port", Aliases: []string{"p"}, Value: 0, Usage: "TCP port; 0 selects the first available port in 22002-23001"},
 					&cli.StringFlag{Name: "cachesize", Aliases: []string{"c"}, Value: "1G", Usage: "maximum shared cache size, for example 1G or 512M"},
 					&cli.StringFlag{Name: "cache-dir", Aliases: []string{"d"}, Value: daemonapp.DefaultCacheDirectory(), Usage: "shared cache directory"},
+					&cli.StringFlag{Name: "fs-root", Value: "", Usage: "allowed root directory for storage=fs containers (empty disables storage=fs)"},
 				},
 				Action: runDaemonCommand,
 			},
@@ -64,29 +65,50 @@ func runDaemonCommand(_ context.Context, cmd *cli.Command) error {
 		"-cache-dir", cmd.String("cache-dir"),
 		"-log-level", cmd.String("log-level"),
 	}
+	if fsRoot := cmd.String("fs-root"); fsRoot != "" {
+		args = append(args, "-fs-root", fsRoot)
+	}
 	return daemonapp.Run(args, cmd.Root().ErrWriter)
 }
 
-func runREPL(dsn string) error {
-	// Add mode=rw by default when not specified.
-	if strings.HasPrefix(dsn, "s3://") {
-		if !strings.Contains(dsn, "mode=") {
+func normalizeREPLDSN(dsn string) string {
+	// URI schemes (s3://, tcb://, gcs://, azure://, file:...) and local paths
+	// that already carry query parameters must not be re-percent-encoded.
+	if strings.Contains(dsn, "://") || strings.HasPrefix(dsn, "file:") || strings.Contains(dsn, "?") {
+		if !hasQueryParam(dsn, "mode") {
 			if strings.Contains(dsn, "?") {
-				dsn += "&mode=rw"
-			} else {
-				dsn += "?mode=rw"
+				return dsn + "&mode=rw"
 			}
+			return dsn + "?mode=rw"
 		}
-	} else if !strings.Contains(dsn, "mode=") {
-		// Plain file path: encode characters that break DSN parsing and append
-		// mode=rw as the only query parameter.
-		dsn = encodePath(dsn) + "?mode=rw"
+		return dsn
 	}
+	return encodePath(dsn) + "?mode=rw"
+}
+
+func hasQueryParam(dsn, key string) bool {
+	qIdx := strings.IndexByte(dsn, '?')
+	if qIdx < 0 {
+		return false
+	}
+	for _, part := range strings.Split(dsn[qIdx+1:], "&") {
+		if eq := strings.IndexByte(part, '='); eq >= 0 && part[:eq] == key {
+			return true
+		}
+	}
+	return false
+}
+
+func runREPL(dsn string) error {
+	dsn = normalizeREPLDSN(dsn)
 
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return err
 	}
+	// Pin the REPL to a single connection so transactions, TEMP tables,
+	// ATTACHed databases, and PRAGMA settings persist across statements.
+	db.SetMaxOpenConns(1)
 	defer db.Close()
 	(&repl{db: db}).run()
 	return nil

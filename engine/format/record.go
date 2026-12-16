@@ -148,11 +148,10 @@ func decodeRecord(buf []byte, values *[]Value, types *[]SerialType) (Record, int
 		if err != nil {
 			return Record{}, 0, err
 		}
-		st := SerialType(v)
-		if st == 10 || st == 11 {
+		if v < 0 || v == 10 || v == 11 {
 			return Record{}, 0, ErrInvalidSerialType
 		}
-		stypes = append(stypes, st)
+		stypes = append(stypes, SerialType(v))
 		off += uint64(n)
 	}
 	if off != headerEnd {

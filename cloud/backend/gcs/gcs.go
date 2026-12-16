@@ -55,9 +55,12 @@ func (a AccessTokenAuth) SetAuth(req *http.Request) error {
 
 // Backend is the GCS-backed implementation of backend.Backend.
 type Backend struct {
-	config Config
-	client *http.Client
-	prefix string // normalised KeyPrefix (always ends with "/" if non-empty)
+	config      Config
+	client      *http.Client
+	prefix      string // normalised KeyPrefix (always ends with "/" if non-empty)
+	storageURL  string
+	uploadURL   string
+	downloadURL string
 }
 
 // New constructs a Backend. It does not make any network call.
@@ -75,9 +78,12 @@ func New(cfg Config) (*Backend, error) {
 	}
 
 	return &Backend{
-		config: cfg,
-		client: &http.Client{Timeout: 30 * time.Second},
-		prefix: prefix,
+		config:      cfg,
+		client:      &http.Client{Timeout: 30 * time.Second},
+		prefix:      prefix,
+		storageURL:  gcsStorageURL,
+		uploadURL:   gcsUploadURL,
+		downloadURL: gcsDownloadURL,
 	}, nil
 }
 
@@ -128,77 +134,48 @@ func (b *Backend) newRequest(ctx context.Context, method, urlStr string, body io
 	return req, b.config.AuthMethod.SetAuth(req)
 }
 
-// urlEncode encodes an object name for GCS URL paths.
-func urlEncode(s string) string {
-	return url.PathEscape(s)
+func gcsETag(generation, etag string) backend.ETag {
+	if generation != "" {
+		return backend.ETag(generation)
+	}
+	return backend.ETag(strings.Trim(etag, `"`))
+}
+
+func generationToken(etag backend.ETag) string {
+	return strings.Trim(string(etag), `"`)
 }
 
 // Get retrieves an object by key.
 func (b *Backend) Get(ctx context.Context, key string) (*backend.Object, error) {
-	if err := validateKey(key); err != nil {
-		return nil, err
-	}
-	fullKey := b.keyOf(key)
-	u := fmt.Sprintf("%s/b/%s/o/%s?alt=media", gcsDownloadURL, b.config.Bucket, urlEncode(fullKey))
-	req, err := b.newRequest(ctx, http.MethodGet, u, nil)
-	if err != nil {
-		return nil, err
-	}
-	resp, err := b.client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-
-	if err := mapStatusErr(resp); err != nil {
-		return nil, err
-	}
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, err
-	}
-
-	etag := resp.Header.Get("ETag")
-	size, _ := strconv.ParseInt(resp.Header.Get("Content-Length"), 10, 64)
-	dateHeader := resp.Header.Get("Date")
-	lastModifiedHeader := resp.Header.Get("Last-Modified")
-	date, _ := http.ParseTime(dateHeader)
-	lastMod, _ := http.ParseTime(lastModifiedHeader)
-
-	return &backend.Object{
-		ObjectInfo: backend.ObjectInfo{
-			Key:              key,
-			Size:             size,
-			ETag:             backend.ETag(strings.Trim(etag, `"`)),
-			Date:             date,
-			LastModified:     lastMod,
-			HTTPDate:         dateHeader,
-			HTTPLastModified: lastModifiedHeader,
-		},
-		Body: io.NopCloser(bytes.NewReader(body)),
-	}, nil
+	return b.getObject(ctx, key, "")
 }
 
-// GetIfNoneMatch retrieves an object only if its ETag differs from ifNoneMatch.
+// GetIfNoneMatch retrieves an object only if its generation/ETag differs from ifNoneMatch.
 func (b *Backend) GetIfNoneMatch(ctx context.Context, key string, ifNoneMatch backend.ETag) (*backend.Object, error) {
+	return b.getObject(ctx, key, generationToken(ifNoneMatch))
+}
+
+func (b *Backend) getObject(ctx context.Context, key, ifGenNotMatch string) (*backend.Object, error) {
 	if err := validateKey(key); err != nil {
 		return nil, err
 	}
 	fullKey := b.keyOf(key)
-	u := fmt.Sprintf("%s/b/%s/o/%s?alt=media", gcsDownloadURL, b.config.Bucket, urlEncode(fullKey))
+	u := fmt.Sprintf("%s/b/%s/o/%s?alt=media", b.downloadURL, url.PathEscape(b.config.Bucket), url.PathEscape(fullKey))
+	if ifGenNotMatch != "" {
+		u += "&ifGenerationNotMatch=" + url.QueryEscape(ifGenNotMatch)
+	}
 	req, err := b.newRequest(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("If-None-Match", string(ifNoneMatch))
 	resp, err := b.client.Do(req)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode == http.StatusNotModified {
+	if ifGenNotMatch != "" && resp.StatusCode == http.StatusNotModified {
+		_, _ = io.Copy(io.Discard, resp.Body)
 		return nil, backend.ErrNotModified
 	}
 	if err := mapStatusErr(resp); err != nil {
@@ -210,8 +187,10 @@ func (b *Backend) GetIfNoneMatch(ctx context.Context, key string, ifNoneMatch ba
 		return nil, err
 	}
 
-	etag := resp.Header.Get("ETag")
-	size, _ := strconv.ParseInt(resp.Header.Get("Content-Length"), 10, 64)
+	size, parseErr := strconv.ParseInt(resp.Header.Get("Content-Length"), 10, 64)
+	if parseErr != nil {
+		size = int64(len(body))
+	}
 	dateHeader := resp.Header.Get("Date")
 	lastModifiedHeader := resp.Header.Get("Last-Modified")
 	date, _ := http.ParseTime(dateHeader)
@@ -221,7 +200,7 @@ func (b *Backend) GetIfNoneMatch(ctx context.Context, key string, ifNoneMatch ba
 		ObjectInfo: backend.ObjectInfo{
 			Key:              key,
 			Size:             size,
-			ETag:             backend.ETag(strings.Trim(etag, `"`)),
+			ETag:             gcsETag(resp.Header.Get("X-Goog-Generation"), resp.Header.Get("ETag")),
 			Date:             date,
 			LastModified:     lastMod,
 			HTTPDate:         dateHeader,
@@ -233,42 +212,19 @@ func (b *Backend) GetIfNoneMatch(ctx context.Context, key string, ifNoneMatch ba
 
 // Put uploads an object using simple (non-resumable) upload.
 func (b *Backend) Put(ctx context.Context, key string, body io.Reader, opts backend.PutOptions) (backend.ETag, error) {
-	if err := validateKey(key); err != nil {
-		return "", err
-	}
-	data, err := io.ReadAll(body)
-	if err != nil {
-		return "", err
-	}
-	fullKey := b.keyOf(key)
-	u := fmt.Sprintf("%s/b/%s/o?uploadType=media&name=%s", gcsUploadURL, b.config.Bucket, urlEncode(fullKey))
-	req, err := b.newRequest(ctx, http.MethodPost, u, bytes.NewReader(data))
-	if err != nil {
-		return "", err
-	}
-	if opts.ContentType != "" {
-		req.Header.Set("Content-Type", opts.ContentType)
-	}
-	req.ContentLength = int64(len(data))
-	resp, err := b.client.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-
-	if err := mapStatusErr(resp); err != nil {
-		return "", err
-	}
-
-	var obj gcsObject
-	if err := json.NewDecoder(resp.Body).Decode(&obj); err != nil {
-		return "", fmt.Errorf("gcs backend: decode put response: %w", err)
-	}
-	return backend.ETag(strings.Trim(obj.ETag, `"`)), nil
+	return b.putObject(ctx, key, body, opts, "", false)
 }
 
-// PutIfMatch uploads conditionally. ETagAny means "only if absent".
+// PutIfMatch uploads conditionally using GCS ifGenerationMatch. ETagAny means "only if absent" (ifGenerationMatch=0).
 func (b *Backend) PutIfMatch(ctx context.Context, key string, body io.Reader, opts backend.PutOptions, ifMatch backend.ETag) (backend.ETag, error) {
+	gen := "0"
+	if ifMatch != backend.ETagAny {
+		gen = generationToken(ifMatch)
+	}
+	return b.putObject(ctx, key, body, opts, gen, true)
+}
+
+func (b *Backend) putObject(ctx context.Context, key string, body io.Reader, opts backend.PutOptions, ifGenMatch string, conditional bool) (backend.ETag, error) {
 	if err := validateKey(key); err != nil {
 		return "", err
 	}
@@ -277,40 +233,10 @@ func (b *Backend) PutIfMatch(ctx context.Context, key string, body io.Reader, op
 		return "", err
 	}
 	fullKey := b.keyOf(key)
-
-	if ifMatch == backend.ETagAny {
-		// If-None-Match: * → fail if the object exists.
-		u := fmt.Sprintf("%s/b/%s/o?uploadType=media&name=%s&ifGenerationMatch=0", gcsUploadURL, b.config.Bucket, urlEncode(fullKey))
-		req, err := b.newRequest(ctx, http.MethodPost, u, bytes.NewReader(data))
-		if err != nil {
-			return "", err
-		}
-		if opts.ContentType != "" {
-			req.Header.Set("Content-Type", opts.ContentType)
-		}
-		req.ContentLength = int64(len(data))
-		resp, err := b.client.Do(req)
-		if err != nil {
-			return "", err
-		}
-		defer resp.Body.Close()
-
-		if resp.StatusCode == http.StatusPreconditionFailed || resp.StatusCode == http.StatusConflict {
-			return "", backend.ErrPreconditionFailed
-		}
-		if err := mapStatusErr(resp); err != nil {
-			return "", err
-		}
-
-		var obj gcsObject
-		if err := json.NewDecoder(resp.Body).Decode(&obj); err != nil {
-			return "", fmt.Errorf("gcs backend: decode put response: %w", err)
-		}
-		return backend.ETag(strings.Trim(obj.ETag, `"`)), nil
+	u := fmt.Sprintf("%s/b/%s/o?uploadType=media&name=%s", b.uploadURL, url.PathEscape(b.config.Bucket), url.QueryEscape(fullKey))
+	if conditional {
+		u += "&ifGenerationMatch=" + url.QueryEscape(ifGenMatch)
 	}
-
-	// If-Match: GCS supports If-Match header directly.
-	u := fmt.Sprintf("%s/b/%s/o?uploadType=media&name=%s", gcsUploadURL, b.config.Bucket, urlEncode(fullKey))
 	req, err := b.newRequest(ctx, http.MethodPost, u, bytes.NewReader(data))
 	if err != nil {
 		return "", err
@@ -318,7 +244,6 @@ func (b *Backend) PutIfMatch(ctx context.Context, key string, body io.Reader, op
 	if opts.ContentType != "" {
 		req.Header.Set("Content-Type", opts.ContentType)
 	}
-	req.Header.Set("If-Match", string(ifMatch))
 	req.ContentLength = int64(len(data))
 	resp, err := b.client.Do(req)
 	if err != nil {
@@ -326,7 +251,8 @@ func (b *Backend) PutIfMatch(ctx context.Context, key string, body io.Reader, op
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode == http.StatusPreconditionFailed {
+	if conditional && (resp.StatusCode == http.StatusPreconditionFailed || resp.StatusCode == http.StatusConflict || resp.StatusCode == http.StatusNotFound) {
+		_, _ = io.Copy(io.Discard, resp.Body)
 		return "", backend.ErrPreconditionFailed
 	}
 	if err := mapStatusErr(resp); err != nil {
@@ -337,7 +263,7 @@ func (b *Backend) PutIfMatch(ctx context.Context, key string, body io.Reader, op
 	if err := json.NewDecoder(resp.Body).Decode(&obj); err != nil {
 		return "", fmt.Errorf("gcs backend: decode put response: %w", err)
 	}
-	return backend.ETag(strings.Trim(obj.ETag, `"`)), nil
+	return gcsETag(obj.Generation, obj.ETag), nil
 }
 
 // Delete removes an object.
@@ -346,7 +272,7 @@ func (b *Backend) Delete(ctx context.Context, key string) error {
 		return err
 	}
 	fullKey := b.keyOf(key)
-	u := fmt.Sprintf("%s/b/%s/o/%s", gcsStorageURL, b.config.Bucket, urlEncode(fullKey))
+	u := fmt.Sprintf("%s/b/%s/o/%s", b.storageURL, url.PathEscape(b.config.Bucket), url.PathEscape(fullKey))
 	req, err := b.newRequest(ctx, http.MethodDelete, u, nil)
 	if err != nil {
 		return err
@@ -355,41 +281,44 @@ func (b *Backend) Delete(ctx context.Context, key string) error {
 	if err != nil {
 		return err
 	}
-	resp.Body.Close()
+	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusNotFound {
+		_, _ = io.Copy(io.Discard, resp.Body)
 		return nil // idempotent
 	}
 	if err := mapStatusErr(resp); err != nil {
 		return err
 	}
+	_, _ = io.Copy(io.Discard, resp.Body)
 	return nil
 }
 
-// DeleteIfMatch removes an object only if its ETag matches.
+// DeleteIfMatch removes an object only if its generation matches ifMatch.
 func (b *Backend) DeleteIfMatch(ctx context.Context, key string, ifMatch backend.ETag) error {
 	if err := validateKey(key); err != nil {
 		return err
 	}
 	fullKey := b.keyOf(key)
-	u := fmt.Sprintf("%s/b/%s/o/%s", gcsStorageURL, b.config.Bucket, urlEncode(fullKey))
+	u := fmt.Sprintf("%s/b/%s/o/%s?ifGenerationMatch=%s", b.storageURL, url.PathEscape(b.config.Bucket), url.PathEscape(fullKey), url.QueryEscape(generationToken(ifMatch)))
 	req, err := b.newRequest(ctx, http.MethodDelete, u, nil)
 	if err != nil {
 		return err
 	}
-	req.Header.Set("If-Match", string(ifMatch))
 	resp, err := b.client.Do(req)
 	if err != nil {
 		return err
 	}
-	resp.Body.Close()
+	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusPreconditionFailed || resp.StatusCode == http.StatusNotFound {
+		_, _ = io.Copy(io.Discard, resp.Body)
 		return backend.ErrPreconditionFailed
 	}
 	if err := mapStatusErr(resp); err != nil {
 		return err
 	}
+	_, _ = io.Copy(io.Discard, resp.Body)
 	return nil
 }
 
@@ -404,7 +333,7 @@ func (b *Backend) List(ctx context.Context, prefix string) iter.Seq2[backend.Obj
 				return
 			}
 
-			u := fmt.Sprintf("%s/b/%s/o?prefix=%s", gcsStorageURL, b.config.Bucket, url.QueryEscape(fullPrefix))
+			u := fmt.Sprintf("%s/b/%s/o?prefix=%s", b.storageURL, url.PathEscape(b.config.Bucket), url.QueryEscape(fullPrefix))
 			if pageToken != "" {
 				u += "&pageToken=" + url.QueryEscape(pageToken)
 			}
@@ -443,7 +372,7 @@ func (b *Backend) List(ctx context.Context, prefix string) iter.Seq2[backend.Obj
 				info := backend.ObjectInfo{
 					Key:          key,
 					Size:         size,
-					ETag:         backend.ETag(strings.Trim(item.ETag, `"`)),
+					ETag:         gcsETag(item.Generation, item.ETag),
 					LastModified: lastMod,
 				}
 				if !yield(info, nil) {
@@ -477,10 +406,11 @@ func mapStatusErr(resp *http.Response) error {
 
 // gcsObject is the JSON structure returned by GCS for object operations.
 type gcsObject struct {
-	Name    string `json:"name"`
-	ETag    string `json:"etag"`
-	Size    string `json:"size,omitempty"`
-	Updated string `json:"updated,omitempty"`
+	Name       string `json:"name"`
+	Generation string `json:"generation,omitempty"`
+	ETag       string `json:"etag"`
+	Size       string `json:"size,omitempty"`
+	Updated    string `json:"updated,omitempty"`
 }
 
 // gcsListResponse is the JSON structure for GCS List Objects.

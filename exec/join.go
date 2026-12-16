@@ -110,6 +110,8 @@ func (j *NestedLoopJoin) Open(ctx context.Context) error {
 	j.rightOpen = false
 	j.leftExhausted = false
 	j.fullPhase2 = false
+	j.bufPos = 0
+	j.nextUnmatched = 0
 	j.collectedRight = nil
 	j.rightMatched = nil
 	j.buf = j.buf[:0] // reuse last execution's buffer
@@ -120,11 +122,14 @@ func (j *NestedLoopJoin) Open(ctx context.Context) error {
 			return err
 		}
 		if err := j.Right.Open(ctx); err != nil {
+			_ = j.Left.Close(ctx)
 			return err
 		}
 		for {
 			r, err := j.Right.Next(ctx)
 			if err != nil {
+				_ = j.Right.Close(ctx)
+				_ = j.Left.Close(ctx)
 				return err
 			}
 			if r == nil {
@@ -133,7 +138,10 @@ func (j *NestedLoopJoin) Open(ctx context.Context) error {
 			// Copy values: upstream may reuse buffer on next Next() call.
 			j.collectedRight = append(j.collectedRight, CloneRow(r))
 		}
-		j.Right.Close(ctx)
+		if err := j.Right.Close(ctx); err != nil {
+			_ = j.Left.Close(ctx)
+			return err
+		}
 		j.rightMatched = make([]bool, len(j.collectedRight))
 		return nil
 	}

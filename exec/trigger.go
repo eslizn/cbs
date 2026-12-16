@@ -24,8 +24,12 @@ var errTriggerIgnore = errors.New("RAISE(IGNORE)")
 // triggerRowRefs carries the OLD and NEW row images for trigger firing.
 // INSERT provides NEW only, DELETE provides OLD only, UPDATE provides both.
 type triggerRowRefs struct {
-	oldVals []format.Value
-	newVals []format.Value
+	oldVals     []format.Value
+	newVals     []format.Value
+	oldRowID    int64
+	newRowID    int64
+	hasOldRowID bool
+	hasNewRowID bool
 }
 
 // selectTriggers returns the triggers whose timing and event match the DML,
@@ -69,7 +73,7 @@ func selectTriggers(triggers []*analyzer.TriggerInfo, timing ast.TriggerTiming, 
 // returned count is the number of rows changed indirectly by the program.
 func fireTriggers(ctx context.Context, tx *pager.Tx, catalog Catalog, tbl *analyzer.Table,
 	triggers []*analyzer.TriggerInfo, refs triggerRowRefs, rowID int64,
-	params *EvalContext, pageSize, reserved uint32, ancestorTables []string, depth int, recursive bool) (int64, error) {
+	params *EvalContext, pageSize, reserved uint32, fk FKOptions, ancestorTables []string, depth int, recursive bool) (int64, error) {
 
 	if depth >= maxTriggerDepth {
 		return 0, errors.New("too many levels of trigger recursion")
@@ -91,7 +95,7 @@ func fireTriggers(ctx context.Context, tx *pager.Tx, catalog Catalog, tbl *analy
 			}
 		}
 		for _, body := range stmt.Bodies {
-			changes, err := execTriggerBody(ctx, tx, catalog, tbl, body, refs, rowID, params, pageSize, reserved, chain, depth+1, recursive)
+			changes, err := execTriggerBody(ctx, tx, catalog, tbl, body, refs, rowID, params, pageSize, reserved, fk, chain, depth+1, recursive)
 			if err != nil {
 				return indirect, err
 			}
@@ -128,7 +132,7 @@ func evaluateTriggerWhen(when ast.Expr, tbl *analyzer.Table, refs triggerRowRefs
 // effects such as RAISE). fireNested controls whether the body's own DML
 // fires further triggers (recursive_triggers pragma).
 func execTriggerBody(ctx context.Context, tx *pager.Tx, catalog Catalog, tbl *analyzer.Table, body ast.Stmt,
-	refs triggerRowRefs, rowID int64, params *EvalContext, pageSize, reserved uint32, chain []string, depth int, recursive bool) (int64, error) {
+	refs triggerRowRefs, rowID int64, params *EvalContext, pageSize, reserved uint32, fk FKOptions, chain []string, depth int, recursive bool) (int64, error) {
 
 	substituted := substRowRefsStmt(body, tbl, refs)
 	if substituted == nil {
@@ -136,11 +140,11 @@ func execTriggerBody(ctx context.Context, tx *pager.Tx, catalog Catalog, tbl *an
 	}
 	switch s := substituted.(type) {
 	case *ast.InsertStmt:
-		return runTriggerInsert(ctx, tx, catalog, s, params, pageSize, reserved, chain, depth, recursive)
+		return runTriggerInsert(ctx, tx, catalog, s, params, pageSize, reserved, fk, chain, depth, recursive)
 	case *ast.UpdateStmt:
-		return runTriggerUpdate(ctx, tx, catalog, tbl, s, params, pageSize, reserved, chain, depth, recursive)
+		return runTriggerUpdate(ctx, tx, catalog, tbl, s, params, pageSize, reserved, fk, chain, depth, recursive)
 	case *ast.DeleteStmt:
-		return runTriggerDelete(ctx, tx, catalog, tbl, s, params, pageSize, reserved, chain, depth, recursive)
+		return runTriggerDelete(ctx, tx, catalog, tbl, s, params, pageSize, reserved, fk, chain, depth, recursive)
 	case *ast.SelectStmt:
 		// Evaluate the projection for side effects (RAISE etc.).
 		changes, err := runTriggerSelect(ctx, tx, catalog, s, params, pageSize, reserved)
@@ -149,7 +153,7 @@ func execTriggerBody(ctx context.Context, tx *pager.Tx, catalog Catalog, tbl *an
 	return 0, nil
 }
 
-func runTriggerInsert(ctx context.Context, tx *pager.Tx, catalog Catalog, s *ast.InsertStmt, params *EvalContext, pageSize, reserved uint32, chain []string, depth int, recursive bool) (int64, error) {
+func runTriggerInsert(ctx context.Context, tx *pager.Tx, catalog Catalog, s *ast.InsertStmt, params *EvalContext, pageSize, reserved uint32, fk FKOptions, chain []string, depth int, recursive bool) (int64, error) {
 	target := catalog.Lookup(s.Table.Name)
 	if target == nil {
 		if catalog.LookupView(s.Table.Name) != nil {
@@ -159,7 +163,10 @@ func runTriggerInsert(ctx context.Context, tx *pager.Tx, catalog Catalog, s *ast
 	}
 	colIdxs := make([]int, 0, len(target.Columns))
 	if len(s.Cols) == 0 {
-		for i := range target.Columns {
+		for i, c := range target.Columns {
+			if c.Generated != nil {
+				continue
+			}
 			colIdxs = append(colIdxs, i)
 		}
 	} else {
@@ -177,6 +184,7 @@ func runTriggerInsert(ctx context.Context, tx *pager.Tx, catalog Catalog, s *ast
 			}
 		}
 	}
+	explicitCount := len(colIdxs)
 	// Mirror the driver's resolveInsertColumns: append columns carrying a
 	// DEFAULT so trigger-body INSERTs apply them (SQLite semantics).
 	for i, column := range target.Columns {
@@ -193,7 +201,8 @@ func runTriggerInsert(ctx context.Context, tx *pager.Tx, catalog Catalog, s *ast
 		if !found {
 			colIdxs = append(colIdxs, i)
 		}
-	} // INSERT ... SELECT bodies: evaluate the select through the catalog
+	}
+	// INSERT ... SELECT bodies: evaluate the select through the catalog
 	// adapter and treat each returned row as one VALUES row.
 	var rowExprs [][]Eval
 	if s.Select != nil {
@@ -228,8 +237,8 @@ func runTriggerInsert(ctx context.Context, tx *pager.Tx, catalog Catalog, s *ast
 	}
 	rows := make([][]Eval, len(rowExprs))
 	for i, row := range rowExprs {
-		if len(row) > len(colIdxs) {
-			return 0, fmt.Errorf("exec: trigger INSERT has %d values for %d columns", len(row), len(colIdxs))
+		if len(row) != explicitCount {
+			return 0, fmt.Errorf("exec: trigger INSERT has %d values for %d columns", len(row), explicitCount)
 		}
 		rows[i] = make([]Eval, len(colIdxs))
 		for j, expression := range row {
@@ -252,6 +261,7 @@ func runTriggerInsert(ctx context.Context, tx *pager.Tx, catalog Catalog, s *ast
 		Tx: tx, Table: target, Catalog: catalog, Cols: colIdxs, Rows: rows,
 		Params: params, PageSize: pageSize, Reserved: reserved,
 		ConflictAction:    s.ConflictAction,
+		FK:                fk,
 		Triggers:          catalog.TriggersFor(target.Name),
 		TriggerTables:     chain,
 		RecursiveTriggers: recursive,
@@ -264,13 +274,12 @@ func runTriggerInsert(ctx context.Context, tx *pager.Tx, catalog Catalog, s *ast
 	return result.RowsAffected + result.IndirectChanges, nil
 }
 
-func runTriggerUpdate(ctx context.Context, tx *pager.Tx, catalog Catalog, tbl *analyzer.Table, s *ast.UpdateStmt, params *EvalContext, pageSize, reserved uint32, chain []string, depth int, recursive bool) (int64, error) {
+func runTriggerUpdate(ctx context.Context, tx *pager.Tx, catalog Catalog, tbl *analyzer.Table, s *ast.UpdateStmt, params *EvalContext, pageSize, reserved uint32, fk FKOptions, chain []string, depth int, recursive bool) (int64, error) {
 	target := catalog.Lookup(s.Table.Name)
 	if target == nil {
 		return 0, fmt.Errorf("exec: trigger target table %q not found", s.Table.Name)
 	}
 	sets := make([]UpdateSet, len(s.Sets))
-	var setCols []string
 	for i, us := range s.Sets {
 		idx := -1
 		for j, c := range target.Columns {
@@ -291,7 +300,6 @@ func runTriggerUpdate(ctx context.Context, tx *pager.Tx, catalog Catalog, tbl *a
 			return 0, err
 		}
 		sets[i] = UpdateSet{ColIdx: idx, Eval: evaluator}
-		setCols = append(setCols, us.Column)
 	}
 	where := Eval(nil)
 	if s.Where != nil {
@@ -308,6 +316,7 @@ func runTriggerUpdate(ctx context.Context, tx *pager.Tx, catalog Catalog, tbl *a
 		Tx: tx, Table: target, Catalog: catalog, Sets: sets, Where: where,
 		Params: params, PageSize: pageSize, Reserved: reserved,
 		ConflictAction:    s.ConflictAction,
+		FK:                fk,
 		Triggers:          catalog.TriggersFor(target.Name),
 		TriggerTables:     chain,
 		RecursiveTriggers: recursive,
@@ -320,7 +329,7 @@ func runTriggerUpdate(ctx context.Context, tx *pager.Tx, catalog Catalog, tbl *a
 	return result.RowsAffected + result.IndirectChanges, nil
 }
 
-func runTriggerDelete(ctx context.Context, tx *pager.Tx, catalog Catalog, tbl *analyzer.Table, s *ast.DeleteStmt, params *EvalContext, pageSize, reserved uint32, chain []string, depth int, recursive bool) (int64, error) {
+func runTriggerDelete(ctx context.Context, tx *pager.Tx, catalog Catalog, tbl *analyzer.Table, s *ast.DeleteStmt, params *EvalContext, pageSize, reserved uint32, fk FKOptions, chain []string, depth int, recursive bool) (int64, error) {
 	target := catalog.Lookup(s.Table.Name)
 	if target == nil {
 		return 0, fmt.Errorf("exec: trigger target table %q not found", s.Table.Name)
@@ -339,6 +348,7 @@ func runTriggerDelete(ctx context.Context, tx *pager.Tx, catalog Catalog, tbl *a
 	deleter := &DeleteExec{
 		Tx: tx, Table: target, Catalog: catalog, Where: where,
 		Params: params, PageSize: pageSize, Reserved: reserved,
+		FK:                fk,
 		Triggers:          catalog.TriggersFor(target.Name),
 		TriggerTables:     chain,
 		RecursiveTriggers: recursive,
@@ -403,8 +413,9 @@ func substRowRefsStmt(stmt ast.Stmt, tbl *analyzer.Table, refs triggerRowRefs) a
 }
 
 func rowValue(refs triggerRowRefs, qualifier, column string, tbl *analyzer.Table) (*ast.Literal, bool) {
+	upper := strings.ToUpper(qualifier)
 	var values []format.Value
-	switch strings.ToUpper(qualifier) {
+	switch upper {
 	case "OLD":
 		values = refs.oldVals
 	case "NEW":
@@ -420,7 +431,111 @@ func rowValue(refs triggerRowRefs, qualifier, column string, tbl *analyzer.Table
 			return &ast.Literal{Kind: ast.LitNull}, true
 		}
 	}
+	if !tbl.WithoutRowID && (strings.EqualFold(column, "rowid") || strings.EqualFold(column, "_rowid_") || strings.EqualFold(column, "oid")) {
+		if upper == "OLD" && refs.hasOldRowID {
+			return &ast.Literal{Kind: ast.LitInt, Int: refs.oldRowID}, true
+		}
+		if upper == "NEW" && refs.hasNewRowID {
+			return &ast.Literal{Kind: ast.LitInt, Int: refs.newRowID}, true
+		}
+	}
 	return nil, false
+}
+
+func substOrderTerms(terms []ast.OrderTerm, tbl *analyzer.Table, refs triggerRowRefs) []ast.OrderTerm {
+	if len(terms) == 0 {
+		return nil
+	}
+	out := make([]ast.OrderTerm, len(terms))
+	for i, t := range terms {
+		t.Expr = substExpr(t.Expr, tbl, refs)
+		out[i] = t
+	}
+	return out
+}
+
+func substOverClause(over *ast.OverClause, tbl *analyzer.Table, refs triggerRowRefs) *ast.OverClause {
+	if over == nil {
+		return nil
+	}
+	clone := *over
+	if len(over.PartitionBy) > 0 {
+		clone.PartitionBy = make([]ast.Expr, len(over.PartitionBy))
+		for i, e := range over.PartitionBy {
+			clone.PartitionBy[i] = substExpr(e, tbl, refs)
+		}
+	}
+	clone.OrderBy = substOrderTerms(over.OrderBy, tbl, refs)
+	if over.Frame != nil {
+		fr := *over.Frame
+		fr.Start.N = substExpr(fr.Start.N, tbl, refs)
+		fr.End.N = substExpr(fr.End.N, tbl, refs)
+		clone.Frame = &fr
+	}
+	return &clone
+}
+
+func substQuery(q ast.Query, tbl *analyzer.Table, refs triggerRowRefs) ast.Query {
+	if q == nil {
+		return nil
+	}
+	return substStmt(q, tbl, refs).(ast.Query)
+}
+
+func substWithClause(w *ast.WithClause, tbl *analyzer.Table, refs triggerRowRefs) *ast.WithClause {
+	if w == nil {
+		return nil
+	}
+	clone := *w
+	clone.CTEs = make([]ast.CTE, len(w.CTEs))
+	for i, cte := range w.CTEs {
+		cte.Query = substQuery(cte.Query, tbl, refs)
+		cte.RecursiveQuery = substQuery(cte.RecursiveQuery, tbl, refs)
+		clone.CTEs[i] = cte
+	}
+	return &clone
+}
+
+func substFromItem(fi ast.FromItem, tbl *analyzer.Table, refs triggerRowRefs) ast.FromItem {
+	if fi == nil {
+		return nil
+	}
+	switch v := fi.(type) {
+	case *ast.TableRef:
+		clone := *v
+		if len(v.Args) > 0 {
+			clone.Args = make([]ast.Expr, len(v.Args))
+			for i, arg := range v.Args {
+				clone.Args[i] = substExpr(arg, tbl, refs)
+			}
+		}
+		return &clone
+	case *ast.JoinExpr:
+		clone := *v
+		clone.Left = substFromItem(v.Left, tbl, refs)
+		clone.Right = substFromItem(v.Right, tbl, refs)
+		clone.On = substExpr(v.On, tbl, refs)
+		return &clone
+	case *ast.SubqueryRef:
+		clone := *v
+		clone.Query = substQuery(v.Query, tbl, refs)
+		return &clone
+	case *ast.ParenJoinRef:
+		clone := *v
+		clone.Inner = substFromItem(v.Inner, tbl, refs)
+		return &clone
+	default:
+		vr := fi.(*ast.ValuesRef)
+		clone := *vr
+		clone.Rows = make([][]ast.Expr, len(vr.Rows))
+		for i, row := range vr.Rows {
+			clone.Rows[i] = make([]ast.Expr, len(row))
+			for j, expr := range row {
+				clone.Rows[i][j] = substExpr(expr, tbl, refs)
+			}
+		}
+		return &clone
+	}
 }
 
 func substExpr(e ast.Expr, tbl *analyzer.Table, refs triggerRowRefs) ast.Expr {
@@ -451,12 +566,25 @@ func substExpr(e ast.Expr, tbl *analyzer.Table, refs triggerRowRefs) ast.Expr {
 		clone := *v
 		clone.Expr = substExpr(v.Expr, tbl, refs)
 		return &clone
+	case *ast.CollateExpr:
+		clone := *v
+		clone.Expr = substExpr(v.Expr, tbl, refs)
+		return &clone
+	case *ast.RowExpr:
+		clone := *v
+		clone.Values = make([]ast.Expr, len(v.Values))
+		for i, item := range v.Values {
+			clone.Values[i] = substExpr(item, tbl, refs)
+		}
+		return &clone
 	case *ast.FuncCall:
 		clone := *v
 		clone.Args = make([]ast.Expr, len(v.Args))
 		for i, arg := range v.Args {
 			clone.Args[i] = substExpr(arg, tbl, refs)
 		}
+		clone.OrderBy = substOrderTerms(v.OrderBy, tbl, refs)
+		clone.Over = substOverClause(v.Over, tbl, refs)
 		clone.Filter = substExpr(v.Filter, tbl, refs)
 		return &clone
 	case *ast.CaseExpr:
@@ -475,6 +603,19 @@ func substExpr(e ast.Expr, tbl *analyzer.Table, refs triggerRowRefs) ast.Expr {
 		for i, item := range v.Values {
 			clone.Values[i] = substExpr(item, tbl, refs)
 		}
+		return &clone
+	case *ast.InSubqueryExpr:
+		clone := *v
+		clone.Expr = substExpr(v.Expr, tbl, refs)
+		clone.Query = substQuery(v.Query, tbl, refs)
+		return &clone
+	case *ast.SubqueryExpr:
+		clone := *v
+		clone.Query = substQuery(v.Query, tbl, refs)
+		return &clone
+	case *ast.ExistsExpr:
+		clone := *v
+		clone.Query = substQuery(v.Query, tbl, refs)
 		return &clone
 	case *ast.IsNullExpr:
 		clone := *v
@@ -510,6 +651,7 @@ func substStmt(stmt ast.Stmt, tbl *analyzer.Table, refs triggerRowRefs) ast.Stmt
 	switch s := stmt.(type) {
 	case *ast.InsertStmt:
 		clone := *s
+		clone.With = substWithClause(s.With, tbl, refs)
 		clone.Rows = make([][]ast.Expr, len(s.Rows))
 		for ri, row := range s.Rows {
 			clone.Rows[ri] = make([]ast.Expr, len(row))
@@ -524,9 +666,20 @@ func substStmt(stmt ast.Stmt, tbl *analyzer.Table, refs triggerRowRefs) ast.Stmt
 				}
 			}
 		}
+		if s.Upsert != nil {
+			up := *s.Upsert
+			up.Sets = make([]ast.UpsertSet, len(s.Upsert.Sets))
+			for i, us := range s.Upsert.Sets {
+				up.Sets[i] = ast.UpsertSet{Column: us.Column, Expr: substExpr(us.Expr, tbl, refs)}
+			}
+			up.Where = substExpr(s.Upsert.Where, tbl, refs)
+			clone.Upsert = &up
+		}
 		return &clone
 	case *ast.UpdateStmt:
 		clone := *s
+		clone.With = substWithClause(s.With, tbl, refs)
+		clone.From = substFromItem(s.From, tbl, refs)
 		clone.Sets = make([]ast.UpdateSet, len(s.Sets))
 		for i, us := range s.Sets {
 			clone.Sets[i] = ast.UpdateSet{Column: us.Column, Value: substExpr(us.Value, tbl, refs)}
@@ -535,15 +688,46 @@ func substStmt(stmt ast.Stmt, tbl *analyzer.Table, refs triggerRowRefs) ast.Stmt
 		return &clone
 	case *ast.DeleteStmt:
 		clone := *s
+		clone.With = substWithClause(s.With, tbl, refs)
 		clone.Where = substExpr(s.Where, tbl, refs)
 		return &clone
 	case *ast.SelectStmt:
 		clone := *s
+		clone.With = substWithClause(s.With, tbl, refs)
 		clone.Cols = make([]ast.ResultCol, len(s.Cols))
 		for i, rcol := range s.Cols {
-			clone.Cols[i] = ast.ResultCol{Alias: rcol.Alias, Expr: substExpr(rcol.Expr, tbl, refs)}
+			rcol.Expr = substExpr(rcol.Expr, tbl, refs)
+			clone.Cols[i] = rcol
 		}
+		clone.From = substFromItem(s.From, tbl, refs)
 		clone.Where = substExpr(s.Where, tbl, refs)
+		if len(s.GroupBy) > 0 {
+			clone.GroupBy = make([]ast.Expr, len(s.GroupBy))
+			for i, g := range s.GroupBy {
+				clone.GroupBy[i] = substExpr(g, tbl, refs)
+			}
+		}
+		clone.Having = substExpr(s.Having, tbl, refs)
+		clone.OrderBy = substOrderTerms(s.OrderBy, tbl, refs)
+		clone.Limit = substExpr(s.Limit, tbl, refs)
+		clone.Offset = substExpr(s.Offset, tbl, refs)
+		return &clone
+	case *ast.UnionStmt:
+		clone := *s
+		clone.With = substWithClause(s.With, tbl, refs)
+		if s.Left != nil {
+			if sub, ok := substStmt(s.Left, tbl, refs).(*ast.UnionStmt); ok {
+				clone.Left = sub
+			}
+		}
+		if s.Right != nil {
+			if sub, ok := substStmt(s.Right, tbl, refs).(*ast.SelectStmt); ok {
+				clone.Right = sub
+			}
+		}
+		clone.OrderBy = substOrderTerms(s.OrderBy, tbl, refs)
+		clone.Limit = substExpr(s.Limit, tbl, refs)
+		clone.Offset = substExpr(s.Offset, tbl, refs)
 		return &clone
 	}
 	return nil
@@ -627,6 +811,6 @@ func literalFromValue(v format.Value) *ast.Literal {
 // indirectly.
 func FireInsteadOf(ctx context.Context, tx *pager.Tx, catalog Catalog, view *analyzer.Table,
 	triggers []*analyzer.TriggerInfo, oldVals, newVals []format.Value, params *EvalContext,
-	pageSize, reserved uint32, chain []string, depth int, recursive bool) (int64, error) {
-	return fireTriggers(ctx, tx, catalog, view, triggers, triggerRowRefs{oldVals: oldVals, newVals: newVals}, 0, params, pageSize, reserved, chain, depth, recursive)
+	pageSize, reserved uint32, fk FKOptions, chain []string, depth int, recursive bool) (int64, error) {
+	return fireTriggers(ctx, tx, catalog, view, triggers, triggerRowRefs{oldVals: oldVals, newVals: newVals}, 0, params, pageSize, reserved, fk, chain, depth, recursive)
 }

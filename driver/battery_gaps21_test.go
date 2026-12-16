@@ -200,9 +200,10 @@ func TestBattery21_VtabInsertEdges(t *testing.T) {
 		"INSERT INTO rt(id, x1, x2, y1, y2) SELECT id + 100, x1, x2, y1, y2 FROM boxes",
 		"INSERT INTO ft(title, body) SELECT 'doc-' || id, 'content ' || id FROM boxes",
 		"INSERT INTO ft(rowid, title, body) VALUES (7, 'single', 'row')",
-		"INSERT INTO ft VALUES ('defaults')",
+		"INSERT INTO ft(title) VALUES ('defaults')",
 		"INSERT INTO ft(ft) VALUES ('optimize')",
 	)
+	batteryErr(t, db, "INSERT INTO ft VALUES ('too_few')", "1 values for 2 columns")
 	batteryErr(t, db, "INSERT INTO ft VALUES ('a', 'b', 'c')", "values for")
 	batteryVal(t, db, "SELECT count(*) FROM ft", int64(4))
 	batteryVal(t, db, "SELECT count(*) FROM rt", int64(2))

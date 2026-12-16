@@ -293,6 +293,7 @@ func jsonbLookup(blob []byte, iRoot int, elems []jsonbPathElem, at int, label in
 			appendContainer: iRoot,
 			appendAt:        iEnd,
 			stack:           append(stack, iRoot),
+			missingAt:       at,
 		}
 	case jsonbPathAppend:
 		if op != jsonbArray {
@@ -302,6 +303,7 @@ func jsonbLookup(blob []byte, iRoot int, elems []jsonbPathElem, at int, label in
 			appendContainer: iRoot,
 			appendAt:        iRoot + n + sz,
 			stack:           append(stack, iRoot),
+			missingAt:       at,
 		}
 	}
 	return jsonbLookupResult{pathError: true}
@@ -536,17 +538,12 @@ func jsonbEdit(blob []byte, path string, value []byte, mode int) ([]byte, error)
 			ins = append(ins, label...)
 			ins = append(ins, inner...)
 		} else {
-			// Array end: the value itself for a single-element tail, the
-			// wrapped substructure otherwise.
-			sub, err := jsonbBuildSubstructure(elems, 0, value)
+			// Array end: build only the remaining tail after the append element.
+			sub, err := jsonbBuildSubstructure(elems, r.missingAt+1, value)
 			if err != nil {
 				return nil, err
 			}
-			if len(elems) == 1 {
-				ins = value
-			} else {
-				ins = sub
-			}
+			ins = sub
 		}
 		return jsonbSplice(blob, r.appendAt, 0, ins, r.stack), nil
 	}
@@ -786,12 +783,13 @@ func jsonbMergePatch(target []byte, iTarget int, patch []byte, iPatch int, depth
 				delta += len(ins)
 				// Recurse into the fresh empty-object node.
 				fresh := at + len(ins) - 1
-				if _, err := jsonbMergePatch(target, fresh, patch, pv, depth+1); err != nil {
+				before := len(target)
+				var err error
+				target, err = jsonbMergePatch(target, fresh, patch, pv, depth+1)
+				if err != nil {
 					return nil, err
 				}
-				// The recursion's own level-end fixup already sized the
-				// fresh node; the appended bytes changed len(target).
-				delta = len(target) - (len(target) - delta) + delta
+				delta += len(target) - before
 			} else {
 				ins := append([]byte(nil), patch[labelStart:pValueEnd]...)
 				target = jsonbSplice(target, at, 0, ins, nil)

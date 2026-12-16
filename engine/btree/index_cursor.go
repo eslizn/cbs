@@ -102,6 +102,9 @@ func (c *IndexCursor) First(ctx context.Context) error {
 
 	pgno := c.root
 	for {
+		if len(c.stack) >= maxBTreeDepth {
+			return ErrInvalidRoot
+		}
 		page, err := readBTreePage(ctx, c.pager, pgno)
 		if err != nil {
 			return err
@@ -137,6 +140,9 @@ func (c *IndexCursor) First(ctx context.Context) error {
 		if pgno == 0 {
 			return ErrInvalidRoot
 		}
+	}
+	if c.stack[len(c.stack)-1].page.CellCount == 0 {
+		return c.advancePastLeaf(ctx)
 	}
 	return c.populateLeafIndex(ctx)
 }
@@ -252,6 +258,9 @@ func (c *IndexCursor) SeekGE(ctx context.Context, keyValues []format.Value) erro
 
 	pgno := c.root
 	for {
+		if len(c.stack) >= maxBTreeDepth {
+			return ErrInvalidRoot
+		}
 		page, err := readBTreePage(ctx, c.pager, pgno)
 		if err != nil {
 			return err
@@ -326,6 +335,9 @@ func (c *IndexCursor) advancePastLeaf(ctx context.Context) error {
 // to its leftmost leaf, populating the current leaf cell.
 func (c *IndexCursor) descendIndex(ctx context.Context, pgno pager.PageNo) error {
 	for {
+		if len(c.stack) >= maxBTreeDepth {
+			return ErrInvalidRoot
+		}
 		page, err := readBTreePage(ctx, c.pager, pgno)
 		if err != nil {
 			return err
@@ -335,6 +347,9 @@ func (c *IndexCursor) descendIndex(ctx context.Context, pgno pager.PageNo) error
 		}
 		if page.Type == format.LeafIndex {
 			c.stack = append(c.stack, frame{page: page, cellIdx: 0})
+			if page.CellCount == 0 {
+				return c.advancePastLeaf(ctx)
+			}
 			return c.populateLeafIndex(ctx)
 		}
 		if page.CellCount == 0 {
@@ -437,56 +452,119 @@ func (c *IndexCursor) populateInteriorIndexKey(ctx context.Context, top *frame) 
 	return nil
 }
 
+// FindLE returns the greatest index entry whose key is <= keyValues
+// under SQLite's record comparison (matching any leading keyValues
+// prefix). Returns (rec, true, nil) when found or (zero, false, nil)
+// when every entry in the index is > keyValues.
+func (c *IndexCursor) FindLE(ctx context.Context, keyValues []format.Value) (format.Record, bool, error) {
+	if c.root == 0 {
+		return format.Record{}, false, ErrInvalidRoot
+	}
+	var best format.Record
+	hasBest := false
+	pgno := c.root
+	for depth := 0; depth < maxBTreeDepth; depth++ {
+		page, err := readBTreePage(ctx, c.pager, pgno)
+		if err != nil {
+			return format.Record{}, false, err
+		}
+		if !page.Type.IsIndex() {
+			return format.Record{}, false, ErrNotIndexBTree
+		}
+		idx, prevRec, hasPrev, leftChild, err := c.searchBound(ctx, page, keyValues, true)
+		if err != nil {
+			return format.Record{}, false, err
+		}
+		if hasPrev {
+			best = prevRec
+			hasBest = true
+		}
+		if page.Type == format.LeafIndex {
+			return best, hasBest, nil
+		}
+		if idx == int(page.CellCount) {
+			pgno = pager.PageNo(page.RightMost)
+		} else {
+			pgno = pager.PageNo(leftChild)
+		}
+		if pgno == 0 {
+			return best, hasBest, nil
+		}
+	}
+	return format.Record{}, false, ErrInvalidRoot
+}
+
+// decodeCellRecord decodes the full key record (and LeftChild on interior
+// pages) of cellIdx on an index page.
+func (c *IndexCursor) decodeCellRecord(ctx context.Context, page *format.BTreePage, cellIdx int) (format.Record, uint32, error) {
+	pageSize := uint32(c.pager.PageSize())
+	reserved := uint32(c.pager.PageSize() - c.pager.UsableSize())
+	cellBuf, err := page.CellSlice(cellIdx)
+	if err != nil {
+		return format.Record{}, 0, err
+	}
+	var inline []byte
+	var overflowFirst, leftChild uint32
+	var pSize uint64
+	if page.Type == format.LeafIndex {
+		cell, _, err := format.DecodeIndexLeafCell(cellBuf, pageSize, reserved)
+		if err != nil {
+			return format.Record{}, 0, err
+		}
+		inline, overflowFirst, pSize = cell.InlinePayload, cell.OverflowFirstPage, cell.PayloadSize
+	} else {
+		cell, _, err := format.DecodeIndexInteriorCell(cellBuf, pageSize, reserved)
+		if err != nil {
+			return format.Record{}, 0, err
+		}
+		leftChild = cell.LeftChild
+		inline, overflowFirst, pSize = cell.InlinePayload, cell.OverflowFirstPage, cell.PayloadSize
+	}
+	full, err := format.AssemblePayload(
+		func(pgno uint32) ([]byte, error) {
+			return c.pager.ReadPage(ctx, pager.PageNo(pgno))
+		},
+		inline, overflowFirst, int(pSize), c.pager.UsableSize())
+	if err != nil {
+		return format.Record{}, 0, err
+	}
+	rec, _, err := format.DecodeRecord(full)
+	if err != nil {
+		return format.Record{}, 0, err
+	}
+	return rec, leftChild, nil
+}
+
 // lowerBound returns the index of the first cell whose key is >=
 // keyValues using binary search. Used by SeekGE to navigate interior pages.
 // For interior pages the result in [0, CellCount]; CellCount means "descend
 // the rightmost subtree".
 func (c *IndexCursor) lowerBound(ctx context.Context, page *format.BTreePage, keyValues []format.Value) (int, error) {
-	pageSize := uint32(c.pager.PageSize())
-	reserved := uint32(c.pager.PageSize() - c.pager.UsableSize())
+	idx, _, _, _, err := c.searchBound(ctx, page, keyValues, false)
+	return idx, err
+}
 
+// searchBound binary-searches page for the first cell whose key is >= keyValues
+// (when upper is false) or > keyValues (when upper is true). It also returns
+// the decoded record at idx-1 (when idx > 0) and the LeftChild of cell idx on
+// interior pages (when idx < CellCount) so FindLE avoids re-decoding cells.
+func (c *IndexCursor) searchBound(ctx context.Context, page *format.BTreePage, keyValues []format.Value, upper bool) (idx int, prevRec format.Record, hasPrev bool, leftChild uint32, err error) {
 	lo, hi := 0, int(page.CellCount)
 	for lo < hi {
 		mid := (lo + hi) / 2
-		cellBuf, err := page.CellSlice(mid)
-		if err != nil {
-			return 0, err
-		}
-		var rec format.Record
-		var inline []byte
-		var overflowFirst uint32
-		var pSize uint64
-		if page.Type == format.LeafIndex {
-			cell, _, err := format.DecodeIndexLeafCell(cellBuf, pageSize, reserved)
-			if err != nil {
-				return 0, err
-			}
-			inline, overflowFirst, pSize = cell.InlinePayload, cell.OverflowFirstPage, cell.PayloadSize
-		} else {
-			cell, _, err := format.DecodeIndexInteriorCell(cellBuf, pageSize, reserved)
-			if err != nil {
-				return 0, err
-			}
-			inline, overflowFirst, pSize = cell.InlinePayload, cell.OverflowFirstPage, cell.PayloadSize
-		}
-		full, err := format.AssemblePayload(
-			func(pgno uint32) ([]byte, error) {
-				return c.pager.ReadPage(ctx, pager.PageNo(pgno))
-			},
-			inline, overflowFirst, int(pSize), c.pager.UsableSize())
-		if err != nil {
-			return 0, err
-		}
-		rec, _, err = format.DecodeRecord(full)
-		if err != nil {
-			return 0, err
+		rec, child, derr := c.decodeCellRecord(ctx, page, mid)
+		if derr != nil {
+			return 0, format.Record{}, false, 0, derr
 		}
 		cmp := CompareRecordPrefix(rec, keyValues, c.KeySpecs)
-		if cmp < 0 {
+		if cmp < 0 || (upper && cmp == 0) {
 			lo = mid + 1
+			prevRec = rec
+			hasPrev = true
 		} else {
 			hi = mid
+			leftChild = child
 		}
 	}
-	return lo, nil
+	return lo, prevRec, hasPrev, leftChild, nil
 }

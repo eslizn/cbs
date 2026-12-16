@@ -1,7 +1,9 @@
 package exec
 
 import (
+	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -12,7 +14,8 @@ import (
 // parseIntPrefix parses the longest prefix of s that looks like an integer.
 // Implements SQLite's CAST(text AS INTEGER) semantics: skips leading
 // whitespace, handles optional sign, then greedily consumes digits.
-// Returns 0 if no digits are found after an optional sign.
+// Returns 0 if no digits are found after an optional sign, saturating to
+// math.MaxInt64 / math.MinInt64 on overflow.
 func parseIntPrefix(s string) int64 {
 	// Skip leading whitespace.
 	s = strings.TrimLeft(s, " \t\r\n")
@@ -26,24 +29,77 @@ func parseIntPrefix(s string) int64 {
 	} else if s[0] == '+' {
 		s = s[1:]
 	}
+	const maxPos = uint64(math.MaxInt64)
+	const maxNeg = uint64(math.MaxInt64) + 1
+	limit := maxPos
+	if neg {
+		limit = maxNeg
+	}
 	// Consume decimal digits.
-	var n int64
+	var n uint64
+	overflow := false
 	any := false
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		if c < '0' || c > '9' {
 			break
 		}
-		n = n*10 + int64(c-'0')
 		any = true
+		if overflow {
+			continue
+		}
+		d := uint64(c - '0')
+		if n > (limit-d)/10 {
+			overflow = true
+			continue
+		}
+		n = n*10 + d
 	}
 	if !any {
 		return 0
 	}
-	if neg {
-		return -n
+	if overflow {
+		if neg {
+			return math.MinInt64
+		}
+		return math.MaxInt64
 	}
-	return n
+	if neg {
+		if n == maxNeg {
+			return math.MinInt64
+		}
+		return -int64(n)
+	}
+	return int64(n)
+}
+
+func floatToInt64(f float64) int64 {
+	if math.IsNaN(f) {
+		return 0
+	}
+	if f >= 9223372036854775808.0 {
+		return math.MaxInt64
+	}
+	if f <= -9223372036854775808.0 {
+		return math.MinInt64
+	}
+	return int64(f)
+}
+
+func castAffinity(targetType string) string {
+	upper := strings.ToUpper(targetType)
+	switch {
+	case strings.Contains(upper, "INT"):
+		return "INTEGER"
+	case strings.Contains(upper, "CHAR"), strings.Contains(upper, "CLOB"), strings.Contains(upper, "TEXT"):
+		return "TEXT"
+	case upper == "" || strings.Contains(upper, "BLOB"):
+		return "BLOB"
+	case strings.Contains(upper, "REAL"), strings.Contains(upper, "FLOA"), strings.Contains(upper, "DOUB"):
+		return "REAL"
+	default:
+		return "NUMERIC"
+	}
 }
 
 func init() {
@@ -58,20 +114,20 @@ func init() {
 			if v.Kind == format.ValueNull {
 				return v, nil
 			}
-			switch strings.ToUpper(targetType) {
-			case "INT", "INTEGER":
+			switch castAffinity(targetType) {
+			case "INTEGER":
 				switch v.Kind {
 				case format.ValueInt:
 					return v, nil
 				case format.ValueFloat:
-					return format.Value{Kind: format.ValueInt, Int: int64(v.Float)}, nil
+					return format.Value{Kind: format.ValueInt, Int: floatToInt64(v.Float)}, nil
 				case format.ValueText, format.ValueBlob:
 					// SQLite parses the leading numeric prefix (blobs count as text).
 					n := parseIntPrefix(string(v.Bytes))
 					return format.Value{Kind: format.ValueInt, Int: n}, nil
 				}
 				return format.Value{Kind: format.ValueInt, Int: 0}, nil
-			case "REAL", "FLOAT", "DOUBLE":
+			case "REAL":
 				switch v.Kind {
 				case format.ValueInt:
 					return format.Value{Kind: format.ValueFloat, Float: float64(v.Int)}, nil
@@ -99,7 +155,7 @@ func init() {
 					// integer (MEM_IntReal), so unparseable text becomes
 					// INTEGER 0 rather than real 0.0.
 					f := parseRealPrefix(s)
-					if f == float64(int64(f)) {
+					if !math.IsNaN(f) && f >= -9223372036854775808.0 && f < 9223372036854775808.0 && f == float64(int64(f)) {
 						return format.Value{Kind: format.ValueInt, Int: int64(f)}, nil
 					}
 					return format.Value{Kind: format.ValueFloat, Float: f}, nil
@@ -301,6 +357,9 @@ func parseRealPrefix(s string) float64 {
 	}
 	f, err := strconv.ParseFloat(s[start:i], 64)
 	if err != nil {
+		if errors.Is(err, strconv.ErrRange) {
+			return f
+		}
 		return 0
 	}
 	return f

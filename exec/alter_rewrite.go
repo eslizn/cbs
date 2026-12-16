@@ -89,9 +89,13 @@ func quotedLiteralEnd(sql string, start int) int {
 // identifier starting at start (which must be a quote character).
 func quotedIdentEnd(sql string, start int) int {
 	open := sql[start]
+	closeCh := open
+	if open == '[' {
+		closeCh = ']'
+	}
 	i := start + 1
 	for i < len(sql) {
-		if sql[i] == open {
+		if sql[i] == closeCh {
 			if (open == '"' || open == '`') && i+1 < len(sql) && sql[i+1] == open {
 				i += 2 // doubled quote escape
 				continue
@@ -189,10 +193,23 @@ func containsKeyword(list []string, kw string) bool {
 	return false
 }
 
+func needsQuoting(name string) bool {
+	if name == "" {
+		return true
+	}
+	lex := lexer.New(name)
+	tok := lex.Next()
+	if tok.Kind != lexer.TokIdent || tok.Pos != 0 || len(tok.Value) != len(name) {
+		return true
+	}
+	return lex.Next().Kind != lexer.TokEOF
+}
+
 // rewriteNameToken builds the replacement text for a renamed identifier,
-// preserving the quoting style of the original token.
+// preserving the quoting style of the original token and quoting whenever
+// newName is a keyword or contains non-identifier characters.
 func rewriteNameToken(tok alterToken, newName string) string {
-	if strings.HasPrefix(tok.raw, `"`) || strings.HasPrefix(tok.raw, "`") || strings.HasPrefix(tok.raw, "[") {
+	if strings.HasPrefix(tok.raw, `"`) || strings.HasPrefix(tok.raw, "`") || strings.HasPrefix(tok.raw, "[") || needsQuoting(newName) {
 		return quoteName(newName)
 	}
 	return newName
@@ -272,7 +289,7 @@ func rewriteColumnNameInFKReferences(sql, table, oldCol, newCol string) string {
 				continue
 			}
 			if depth == 1 && nameEquals(tokens[k], oldCol) {
-				rewrites = append(rewrites, rewrite{start: tokens[k].start, end: tokens[k].end, text: newCol})
+				rewrites = append(rewrites, rewrite{start: tokens[k].start, end: tokens[k].end, text: rewriteNameToken(tokens[k], newCol)})
 			}
 		}
 	}
@@ -770,6 +787,17 @@ func walkExpr(expression ast.Expr, visit func(ast.Expr)) {
 		for _, arg := range node.Args {
 			walkExpr(arg, visit)
 		}
+		for _, term := range node.OrderBy {
+			walkExpr(term.Expr, visit)
+		}
+		if node.Over != nil {
+			for _, p := range node.Over.PartitionBy {
+				walkExpr(p, visit)
+			}
+			for _, term := range node.Over.OrderBy {
+				walkExpr(term.Expr, visit)
+			}
+		}
 		walkExpr(node.Filter, visit)
 	case *ast.CaseExpr:
 		walkExpr(node.CaseExpr, visit)
@@ -799,6 +827,12 @@ func walkExpr(expression ast.Expr, visit func(ast.Expr)) {
 	case *ast.MatchExpr:
 		walkExpr(node.Expr, visit)
 		walkExpr(node.Pattern, visit)
+	case *ast.CollateExpr:
+		walkExpr(node.Expr, visit)
+	case *ast.RowExpr:
+		for _, item := range node.Values {
+			walkExpr(item, visit)
+		}
 	case *ast.ParenExpr:
 		walkExpr(node.Expr, visit)
 	}

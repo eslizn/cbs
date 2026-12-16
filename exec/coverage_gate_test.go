@@ -55,10 +55,10 @@ func TestJSONBPlusLeadingDotIsCanonical(t *testing.T) {
 func TestCoverageGateApplyDefaults(t *testing.T) {
 	table := &analyzer.Table{Columns: []analyzer.Column{
 		{Name: "a", Affinity: analyzer.AffinityInteger, Default: &ast.Literal{Kind: ast.LitString, Str: "7"}},
-		{Name: "b", Default: &ast.Literal{Kind: ast.LitNull}},
+		{Name: "b", Default: &ast.Literal{Kind: ast.LitString, Str: "fallback"}},
 	}}
-	values := []format.Value{{Kind: format.ValueNull}, {Kind: format.ValueText, Bytes: []byte("kept")}}
-	require.NoError(t, applyDefaults(table, values, nil))
+	values := []format.Value{{Kind: format.ValueNull}, {Kind: format.ValueNull}}
+	require.NoError(t, applyMissingDefaults(table, values, []bool{false, true}, nil))
 	require.Equal(t, int64(7), values[0].Int)
-	require.Equal(t, "kept", string(values[1].Bytes))
+	require.Equal(t, format.ValueNull, values[1].Kind)
 }

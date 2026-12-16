@@ -32,6 +32,8 @@ func NewMergeJoin(left, right Iterator, leftKey, rightKey int) *MergeJoin {
 func (m *MergeJoin) Schema() *Schema { return m.schema }
 
 func (m *MergeJoin) Open(ctx context.Context) error {
+	m.left = nil
+	m.right = nil
 	m.group = nil
 	m.active = false
 	m.groupPos = 0

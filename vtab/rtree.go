@@ -512,12 +512,17 @@ func (t *RTreeTable) loadLocked(ctx context.Context) error {
 		t.nextNode = 2
 		return nil
 	}
+	visited := map[int64]bool{1: true}
 	queue := []int64{1}
 	for len(queue) > 0 {
 		cur := queue[0]
 		queue = queue[1:]
 		cn := t.nodes[cur]
 		for _, child := range children[cur] {
+			if visited[child] {
+				return fmt.Errorf("vtab: rtree %q: cyclic parent relation at node %d", t.name, child)
+			}
+			visited[child] = true
 			cn2 := t.nodes[child]
 			if cn2 == nil {
 				continue
@@ -593,7 +598,7 @@ func (t *RTreeTable) Insert(ctx context.Context, row []format.Value) error {
 
 // InsertReturningRowID implements RowIDReturner: inserts and returns the
 // assigned (or supplied) id.
-func (t *RTreeTable) InsertReturningRowID(ctx context.Context, row []format.Value) (int64, error) {
+func (t *RTreeTable) InsertReturningRowID(ctx context.Context, row []format.Value) (retID int64, retErr error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if err := t.ensureLoadedLocked(ctx); err != nil {
@@ -603,11 +608,18 @@ func (t *RTreeTable) InsertReturningRowID(ctx context.Context, row []format.Valu
 	if err != nil {
 		return 0, err
 	}
+	mutated := false
+	defer func() {
+		if retErr != nil && mutated {
+			t.invalidateLocked()
+		}
+	}()
 	d := newRTDirty()
 	if explicit {
 		if _, dup := t.rowidLeaf[id]; dup {
 			switch t.conflict {
 			case "REPLACE":
+				mutated = true
 				if err := t.deleteRowidLocked(ctx, id, d); err != nil {
 					return 0, err
 				}
@@ -618,11 +630,11 @@ func (t *RTreeTable) InsertReturningRowID(ctx context.Context, row []format.Valu
 			}
 		}
 	}
+	mutated = true
 	if err := t.insertCellLocked(ctx, rtCell{key: id, coord: coords}, d); err != nil {
 		return 0, err
 	}
 	if err := t.flushLocked(ctx, d); err != nil {
-		t.invalidateLocked()
 		return 0, err
 	}
 	return id, nil
@@ -644,9 +656,14 @@ func (t *RTreeTable) normalizeRow(row []format.Value) (id int64, coords []float3
 		if 2+2*i < len(row) {
 			hi = rtValueDouble(row[2+2*i])
 		}
+		if math.IsNaN(lo) || math.IsNaN(hi) {
+			return 0, nil, false, errs.New(errs.Constraint,
+				fmt.Sprintf("rtree constraint failed: %s.(%s<=%s)",
+					t.name, t.columns[1+2*i], t.columns[2+2*i]))
+		}
 		fLo := rtValueDown(lo)
 		fHi := rtValueUp(hi)
-		if fLo > fHi {
+		if !(fLo <= fHi) {
 			return 0, nil, false, errs.New(errs.Constraint,
 				fmt.Sprintf("rtree constraint failed: %s.(%s<=%s)",
 					t.name, t.columns[1+2*i], t.columns[2+2*i]))
@@ -691,7 +708,11 @@ func (t *RTreeTable) insertIntoNodeLocked(ctx context.Context, node *rtNode, cel
 	all := make([]rtCell, 0, len(node.cells)+1)
 	all = append(all, node.cells...)
 	all = append(all, cell)
-	left, right := quadraticSplit(all, t.dims)
+	minC := t.minCells
+	if minC < 1 {
+		minC = 1
+	}
+	left, right := quadraticSplit(all, t.dims, minC)
 
 	if node.nodeno == 1 {
 		ln := &rtNode{nodeno: t.nextNode, height: node.height, cells: left}
@@ -882,8 +903,8 @@ func cloneCoords(c []float32) []float32 {
 // quadraticSplit partitions cells into two groups using Guttman's
 // quadratic split: pick the seed pair with the largest wasted area, then
 // assign each remaining cell to the group whose box grows least (ties:
-// smaller box, then fewer cells).
-func quadraticSplit(cells []rtCell, dims int) (left, right []rtCell) {
+// smaller box, then fewer cells), while respecting minCells balance.
+func quadraticSplit(cells []rtCell, dims, minCells int) (left, right []rtCell) {
 	n := len(cells)
 	if n <= 2 {
 		if n == 1 {
@@ -891,8 +912,11 @@ func quadraticSplit(cells []rtCell, dims int) (left, right []rtCell) {
 		}
 		return cells[:1], cells[1:]
 	}
+	if minCells > n/2 {
+		minCells = n / 2
+	}
 	bestI, bestJ := 0, 1
-	bestWaste := -1.0
+	bestWaste := math.Inf(-1)
 	for i := 0; i < n; i++ {
 		for j := i + 1; j < n; j++ {
 			waste := unionArea(cells[i].coord, cells[j].coord, dims) -
@@ -910,17 +934,28 @@ func quadraticSplit(cells []rtCell, dims int) (left, right []rtCell) {
 	assigned := make([]bool, n)
 	assigned[bestI] = true
 	assigned[bestJ] = true
+	remaining := n - 2
 	for k := 0; k < n; k++ {
 		if assigned[k] {
 			continue
 		}
 		assigned[k] = true
 		c := cells[k]
-		dLeft := unionArea(leftBox, c.coord, dims) - cellArea(leftBox)
-		dRight := unionArea(rightBox, c.coord, dims) - cellArea(rightBox)
-		toLeft := dLeft < dRight ||
-			(dLeft == dRight && cellArea(leftBox) <= cellArea(rightBox)) ||
-			(dLeft == dRight && cellArea(leftBox) == cellArea(rightBox) && len(left) <= len(right))
+		var toLeft bool
+		if len(left)+remaining <= minCells {
+			toLeft = true
+		} else if len(right)+remaining <= minCells {
+			toLeft = false
+		} else {
+			lArea := cellArea(leftBox)
+			rArea := cellArea(rightBox)
+			dLeft := unionArea(leftBox, c.coord, dims) - lArea
+			dRight := unionArea(rightBox, c.coord, dims) - rArea
+			toLeft = dLeft < dRight ||
+				(dLeft == dRight && lArea < rArea) ||
+				(dLeft == dRight && lArea == rArea && len(left) <= len(right))
+		}
+		remaining--
 		if toLeft {
 			left = append(left, c)
 			leftBox = unionBox(leftBox, c.coord)
@@ -949,12 +984,17 @@ func unionBox(a, b []float32) []float32 {
 }
 
 // Delete removes the row with the given id; missing ids are a no-op.
-func (t *RTreeTable) Delete(ctx context.Context, rowid int64) error {
+func (t *RTreeTable) Delete(ctx context.Context, rowid int64) (retErr error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if err := t.ensureLoadedLocked(ctx); err != nil {
 		return err
 	}
+	defer func() {
+		if retErr != nil {
+			t.invalidateLocked()
+		}
+	}()
 	d := newRTDirty()
 	if err := t.deleteRowidLocked(ctx, rowid, d); err != nil {
 		return err
@@ -963,7 +1003,6 @@ func (t *RTreeTable) Delete(ctx context.Context, rowid int64) error {
 		return nil
 	}
 	if err := t.flushLocked(ctx, d); err != nil {
-		t.invalidateLocked()
 		return err
 	}
 	return nil
@@ -993,6 +1032,7 @@ func (t *RTreeTable) deleteRowidLocked(ctx context.Context, rowid int64, d *rtDi
 	leaf.cells = append(leaf.cells[:idx], leaf.cells[idx+1:]...)
 	d.nodes[leafNo] = leaf
 	delete(t.rowidLeaf, rowid)
+	delete(d.rowid, rowid)
 	d.delRowids = append(d.delRowids, rowid)
 	if rowid == t.maxRowID {
 		t.maxRowID = 0
@@ -1033,6 +1073,8 @@ func (t *RTreeTable) removeNodeLocked(ctx context.Context, node *rtNode, d *rtDi
 		}
 	}
 	d.nodes[parNo] = par
+	delete(d.nodes, node.nodeno)
+	delete(d.parent, node.nodeno)
 	d.delNodes = append(d.delNodes, node.nodeno)
 	d.delParents = append(d.delParents, node.nodeno)
 	delete(t.parent, node.nodeno)
@@ -1070,30 +1112,31 @@ func (t *RTreeTable) reinsertCellLocked(ctx context.Context, cell rtCell, height
 // into the root, reducing the tree height (SQLite rtreeDeleteRowid).
 func (t *RTreeTable) collapseRoot(d *rtDirty) {
 	root := t.nodes[1]
-	if root == nil || root.height == 0 || len(root.cells) != 1 {
-		return
+	for root != nil && root.height > 0 && len(root.cells) == 1 {
+		child := t.nodes[root.cells[0].key]
+		if child == nil {
+			return
+		}
+		delete(d.nodes, child.nodeno)
+		delete(d.parent, child.nodeno)
+		d.delNodes = append(d.delNodes, child.nodeno)
+		d.delParents = append(d.delParents, child.nodeno)
+		delete(t.parent, child.nodeno)
+		delete(t.nodes, child.nodeno)
+		root.cells = child.cells
+		root.height--
+		t.treeHeight = root.height
+		for _, c := range root.cells {
+			t.setMapping(c.key, root, d)
+		}
+		d.nodes[1] = root
 	}
-	child := t.nodes[root.cells[0].key]
-	if child == nil {
-		return
-	}
-	d.delNodes = append(d.delNodes, child.nodeno)
-	d.delParents = append(d.delParents, child.nodeno)
-	delete(t.parent, child.nodeno)
-	delete(t.nodes, child.nodeno)
-	root.cells = child.cells
-	root.height--
-	t.treeHeight = root.height
-	for _, c := range root.cells {
-		t.setMapping(c.key, root, d)
-	}
-	d.nodes[1] = root
 }
 
 // Update replaces the row identified by oldRowID. A new id that collides
 // is deleted first under OR REPLACE, or rejected otherwise; the old row
 // is then removed and the new one inserted (SQLite rtree xUpdate).
-func (t *RTreeTable) Update(ctx context.Context, oldRowID int64, row []format.Value) error {
+func (t *RTreeTable) Update(ctx context.Context, oldRowID int64, row []format.Value) (retErr error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if err := t.ensureLoadedLocked(ctx); err != nil {
@@ -1103,11 +1146,18 @@ func (t *RTreeTable) Update(ctx context.Context, oldRowID int64, row []format.Va
 	if err != nil {
 		return err
 	}
+	mutated := false
+	defer func() {
+		if retErr != nil && mutated {
+			t.invalidateLocked()
+		}
+	}()
 	d := newRTDirty()
 	if id != oldRowID {
 		if _, dup := t.rowidLeaf[id]; dup {
 			switch t.conflict {
 			case "REPLACE":
+				mutated = true
 				if err := t.deleteRowidLocked(ctx, id, d); err != nil {
 					return err
 				}
@@ -1118,6 +1168,7 @@ func (t *RTreeTable) Update(ctx context.Context, oldRowID int64, row []format.Va
 			}
 		}
 	}
+	mutated = true
 	if err := t.deleteRowidLocked(ctx, oldRowID, d); err != nil {
 		return err
 	}
@@ -1125,7 +1176,6 @@ func (t *RTreeTable) Update(ctx context.Context, oldRowID int64, row []format.Va
 		return err
 	}
 	if err := t.flushLocked(ctx, d); err != nil {
-		t.invalidateLocked()
 		return err
 	}
 	return nil
@@ -1348,50 +1398,88 @@ func (c *rtCursor) Next(ctx context.Context) (*Row, error) {
 
 func (c *rtCursor) Close(ctx context.Context) error { return nil }
 
-// constraintValue normalizes a constraint's bound value to the column's
-// affinity (id: INTEGER, coordinates: REAL), matching the values the
-// SQLite core passes to xBestIndex.
-func constraintValue(c Constraint, idColumn bool) (float64, int64, bool) {
-	if idColumn {
-		return 0, rtValueInt(c.Value), true
+// compareInt64Float64 returns -1 if a < b, 0 if a == b, +1 if a > b.
+// Callers must handle NaN before calling.
+func compareInt64Float64(a int64, b float64) int {
+	if b < -9223372036854775808.0 {
+		return 1
 	}
-	return rtValueDouble(c.Value), 0, true
+	if b >= 9223372036854775808.0 {
+		return -1
+	}
+	trunc := math.Trunc(b)
+	bi := int64(trunc)
+	if a < bi {
+		return -1
+	}
+	if a > bi {
+		return 1
+	}
+	if b > trunc {
+		return -1
+	}
+	if b < trunc {
+		return 1
+	}
+	return 0
+}
+
+func evalCmpOp(cmp int, op string) bool {
+	switch op {
+	case "=":
+		return cmp == 0
+	case "<":
+		return cmp < 0
+	case "<=":
+		return cmp <= 0
+	case ">":
+		return cmp > 0
+	case ">=":
+		return cmp >= 0
+	}
+	return true
 }
 
 // rtRowMatches applies leaf-level constraints with exact float32
 // comparisons against the stored coordinates (rtreeLeafConstraint).
+// Non-numeric TEXT/BLOB constraints are deferred to the driver's SQL
+// residual filter so SQLite storage-class ordering is never violated.
 func rtRowMatches(id int64, coord []float32, cons []Constraint, t *RTreeTable) bool {
 	for _, c := range cons {
+		if c.Value.Kind == format.ValueNull {
+			return false
+		}
+		if c.Value.Kind == format.ValueText || c.Value.Kind == format.ValueBlob {
+			continue
+		}
 		if c.Column == 0 {
-			_, iv, _ := constraintValue(c, true)
-			switch c.Op {
-			case "=":
-				if id != iv {
+			var cmp int
+			switch c.Value.Kind {
+			case format.ValueInt:
+				switch {
+				case id < c.Value.Int:
+					cmp = -1
+				case id > c.Value.Int:
+					cmp = 1
+				}
+			case format.ValueFloat:
+				if math.IsNaN(c.Value.Float) {
 					return false
 				}
-			case "<":
-				if !(id < iv) {
-					return false
-				}
-			case "<=":
-				if !(id <= iv) {
-					return false
-				}
-			case ">":
-				if !(id > iv) {
-					return false
-				}
-			case ">=":
-				if !(id >= iv) {
-					return false
-				}
+				cmp = compareInt64Float64(id, c.Value.Float)
+			}
+			if !evalCmpOp(cmp, c.Op) {
+				return false
 			}
 			continue
 		}
 		if c.Column < 1 || c.Column > len(coord) {
 			continue
 		}
-		v, _, _ := constraintValue(c, false)
+		v := rtValueDouble(c.Value)
+		if math.IsNaN(v) {
+			return false
+		}
 		f := float64(coord[c.Column-1])
 		switch c.Op {
 		case "=":
@@ -1426,19 +1514,36 @@ func rtRowMatches(id int64, coord []float32, cons []Constraint, t *RTreeTable) b
 // cannot prune internal nodes.
 func rtBoxMayMatch(coord []float32, cons []Constraint, t *RTreeTable) bool {
 	for _, c := range cons {
+		if c.Value.Kind == format.ValueNull {
+			return false
+		}
+		if c.Value.Kind == format.ValueText || c.Value.Kind == format.ValueBlob {
+			continue
+		}
 		if c.Column == 0 || c.Column < 1 || c.Column > len(coord) {
 			continue
 		}
-		v, _, _ := constraintValue(c, false)
+		v := rtValueDouble(c.Value)
+		if math.IsNaN(v) {
+			return false
+		}
 		pair := (c.Column - 1) &^ 1
 		lo := float64(coord[pair])
 		hi := float64(coord[pair+1])
 		switch c.Op {
-		case "<", "<=":
+		case "<":
+			if !(v > lo) {
+				return false
+			}
+		case "<=":
 			if !(v >= lo) {
 				return false
 			}
-		case ">", ">=":
+		case ">":
+			if !(v < hi) {
+				return false
+			}
+		case ">=":
 			if !(v <= hi) {
 				return false
 			}

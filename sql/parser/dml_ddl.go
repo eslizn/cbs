@@ -1,6 +1,7 @@
 package parser
 
 import (
+	"math"
 	"strings"
 
 	"github.com/eslizn/cbs/sql/ast"
@@ -77,6 +78,7 @@ func (p *Parser) parseInsertBody(is *ast.InsertStmt) error {
 		// DEFAULT VALUES inserts exactly one row. Represent it as an empty
 		// value tuple so the normal INSERT pipeline can populate every column
 		// from its default expression (or NULL when none is declared).
+		is.DefaultValues = true
 		is.Rows = append(is.Rows, nil)
 		if p.matchKeyword("ON") && p.matchKeyword("CONFLICT") {
 			uc, err := p.parseUpsertClause()
@@ -428,7 +430,7 @@ func (p *Parser) parseCreateTableTail(startTok lexer.Token) (ast.Stmt, error) {
 // constraint keyword: PRIMARY KEY, UNIQUE, CHECK, FOREIGN KEY, CONSTRAINT.
 func (p *Parser) isTableConstraintStart() bool {
 	tk := p.peek()
-	if tk.Kind != lexer.TokKeyword && tk.Kind != lexer.TokIdent {
+	if tk.Kind != lexer.TokKeyword {
 		return false
 	}
 	switch tk.UpperValue() {
@@ -768,16 +770,16 @@ func (p *Parser) parseColumnDef() (ast.ColumnDef, error) {
 			break
 		}
 		upper := next.UpperValue()
-		if upper == "DEFAULT" {
+		if next.Kind == lexer.TokKeyword && upper == "DEFAULT" {
 			p.consume()
-			defExpr, err := p.parseExpr(0)
+			defExpr, err := p.parseDefaultExpr()
 			if err != nil {
 				return col, err
 			}
 			col.Default = defExpr
 			continue
 		}
-		if isColumnConstraintStart(upper) {
+		if next.Kind == lexer.TokKeyword && isColumnConstraintStart(upper) {
 			break
 		}
 		typeWords = append(typeWords, upper)
@@ -791,6 +793,47 @@ func (p *Parser) parseColumnDef() (ast.ColumnDef, error) {
 	return col, nil
 }
 
+// parseDefaultExpr parses a SQLite column DEFAULT value: `(expr)`, a signed
+// numeric literal (`+1`, `-1`), or a single literal/keyword primary without
+// entering the infix expression loop (so trailing `NOT NULL` or `COLLATE`
+// constraints are never swallowed).
+func (p *Parser) parseDefaultExpr() (ast.Expr, error) {
+	if p.match(lexer.TokLParen) {
+		e, err := p.parseExpr(0)
+		if err != nil {
+			return nil, err
+		}
+		if !p.match(lexer.TokRParen) {
+			return nil, p.errorf("expected ')' after DEFAULT expression")
+		}
+		return e, nil
+	}
+	switch p.peek().Kind {
+	case lexer.TokMinus:
+		tk := p.consume()
+		operand, err := p.parsePrimary()
+		if err != nil {
+			return nil, err
+		}
+		if lit, ok := operand.(*ast.Literal); ok && lit.Kind == ast.LitFloat && lit.Raw == "9223372036854775808" {
+			return &ast.Literal{Kind: ast.LitInt, Int: math.MinInt64, Raw: "-9223372036854775808"}, nil
+		}
+		if lit, ok := operand.(*ast.Literal); ok && lit.Kind == ast.LitInt && lit.Int == math.MinInt64 &&
+			(strings.HasPrefix(lit.Raw, "0x") || strings.HasPrefix(lit.Raw, "0X")) {
+			return nil, p.wrap(tk, "hex literal too big: -"+lit.Raw)
+		}
+		return &ast.UnaryOp{Op: "-", Expr: operand}, nil
+	case lexer.TokPlus:
+		p.consume()
+		operand, err := p.parsePrimary()
+		if err != nil {
+			return nil, err
+		}
+		return &ast.UnaryOp{Op: "+", Expr: operand}, nil
+	}
+	return p.parsePrimary()
+}
+
 func isColumnConstraintStart(upper string) bool {
 	switch upper {
 	case "CONSTRAINT", "PRIMARY", "NOT", "NULL", "UNIQUE", "CHECK",
@@ -801,7 +844,7 @@ func isColumnConstraintStart(upper string) bool {
 }
 
 // parseColumnConstraints consumes column-level constraint keywords until
-// "," or ")" at depth 0. Parses REFERENCES (FK) and UNIQUE constraints.
+// ",", ")" or ";" at depth 0. Parses REFERENCES (FK) and UNIQUE constraints.
 func (p *Parser) parseColumnConstraints(col *ast.ColumnDef) error {
 	depth := 0
 	for {
@@ -809,6 +852,11 @@ func (p *Parser) parseColumnConstraints(col *ast.ColumnDef) error {
 		switch tk.Kind {
 		case lexer.TokEOF:
 			return nil
+		case lexer.TokSemicolon:
+			if depth == 0 {
+				return nil
+			}
+			p.consume()
 		case lexer.TokLParen:
 			depth++
 			p.consume()
@@ -886,7 +934,7 @@ func (p *Parser) parseColumnConstraints(col *ast.ColumnDef) error {
 				col.CheckName = col.ConstraintName
 			case "DEFAULT":
 				p.consume()
-				expr, err := p.parseExpr(0)
+				expr, err := p.parseDefaultExpr()
 				if err != nil {
 					return err
 				}
@@ -987,6 +1035,15 @@ func (p *Parser) parseColumnConstraints(col *ast.ColumnDef) error {
 
 func (p *Parser) parseFKTail(match *string, deferrable, initiallyDeferred *bool, onDelete, onUpdate *ast.FKAction) error {
 	for {
+		if p.peek().Kind != lexer.TokKeyword {
+			if *onDelete == ast.FKNone {
+				*onDelete = ast.FKNoAction
+			}
+			if *onUpdate == ast.FKNone {
+				*onUpdate = ast.FKNoAction
+			}
+			return nil
+		}
 		switch p.peek().UpperValue() {
 		case "MATCH":
 			p.consume()
@@ -1011,11 +1068,24 @@ func (p *Parser) parseFKTail(match *string, deferrable, initiallyDeferred *bool,
 				*onUpdate = action
 			}
 		case "NOT":
-			p.consume()
+			notTk := p.consume()
 			if !p.matchKeyword("DEFERRABLE") {
-				return p.errorf("expected DEFERRABLE after NOT")
+				// Leave NOT unconsumed (e.g. `REFERENCES p(id) NOT NULL`).
+				p.pushBack(notTk)
+				if *onDelete == ast.FKNone {
+					*onDelete = ast.FKNoAction
+				}
+				if *onUpdate == ast.FKNone {
+					*onUpdate = ast.FKNoAction
+				}
+				return nil
 			}
 			*deferrable = false
+			if p.matchKeyword("INITIALLY") {
+				if !p.matchKeyword("DEFERRED") && !p.matchKeyword("IMMEDIATE") {
+					return p.errorf("expected DEFERRED or IMMEDIATE")
+				}
+			}
 		case "DEFERRABLE":
 			p.consume()
 			*deferrable = true
@@ -1107,8 +1177,8 @@ func (p *Parser) parseDrop() (ast.Stmt, error) {
 		kind = "VIEW"
 	} else if p.matchKeyword("TRIGGER") {
 		kind = "TRIGGER"
-	} else {
-		p.matchKeyword("TABLE")
+	} else if !p.matchKeyword("TABLE") {
+		return nil, p.errorf("expected TABLE, INDEX, VIEW, or TRIGGER after DROP")
 	}
 	ifExists := false
 	if p.matchKeyword("IF") {
@@ -1155,33 +1225,31 @@ func (p *Parser) parseAlterTable() (*ast.AlterTableStmt, error) {
 	stmt := &ast.AlterTableStmt{Name: tk.Value}
 
 	if p.matchKeyword("RENAME") {
-		// RENAME [COLUMN] old_name TO new_name
-		if p.matchKeyword("COLUMN") {
+		if p.matchKeyword("TO") {
 			tk := p.consume()
 			if tk.Kind != lexer.TokIdent && tk.Kind != lexer.TokKeyword {
-				return nil, p.errorf("expected old column name")
+				return nil, p.errorf("expected new table name")
 			}
-			stmt.RenameCol = tk.Value
-			if !p.matchKeyword("TO") {
-				return nil, p.errorf("expected TO after column name")
-			}
-			tk2 := p.consume()
-			if tk2.Kind != lexer.TokIdent && tk2.Kind != lexer.TokKeyword {
-				return nil, p.errorf("expected new column name")
-			}
-			stmt.RenameNewCol = tk2.Value
-			stmt.Action = ast.AlterRenameColumn
+			stmt.Action = ast.AlterRenameTo
+			stmt.NewName = tk.Value
 			return stmt, nil
 		}
-		if !p.matchKeyword("TO") {
-			return nil, p.errorf("expected TO after RENAME")
-		}
+		// RENAME [COLUMN] old_name TO new_name
+		p.matchKeyword("COLUMN")
 		tk := p.consume()
 		if tk.Kind != lexer.TokIdent && tk.Kind != lexer.TokKeyword {
-			return nil, p.errorf("expected new table name")
+			return nil, p.errorf("expected old column name")
 		}
-		stmt.Action = ast.AlterRenameTo
-		stmt.NewName = tk.Value
+		stmt.RenameCol = tk.Value
+		if !p.matchKeyword("TO") {
+			return nil, p.errorf("expected TO after column name")
+		}
+		tk2 := p.consume()
+		if tk2.Kind != lexer.TokIdent && tk2.Kind != lexer.TokKeyword {
+			return nil, p.errorf("expected new column name")
+		}
+		stmt.RenameNewCol = tk2.Value
+		stmt.Action = ast.AlterRenameColumn
 		return stmt, nil
 	}
 	// DROP [COLUMN] col_name | DROP CONSTRAINT name
@@ -1477,42 +1545,43 @@ func (p *Parser) parseCreateVirtualTable() (ast.Stmt, error) {
 			if tk.Kind == lexer.TokRParen || tk.Kind == lexer.TokEOF {
 				break
 			}
-			var arg string
-			switch tk.Kind {
-			case lexer.TokString, lexer.TokIdent, lexer.TokKeyword, lexer.TokInteger, lexer.TokFloat:
-				arg = p.consume().Value
-				// Module options are written key=value (fts5 content='ext',
-				// tokenize='porter'); join the pair into one argument so
-				// the module sees the original option text. String values
-				// keep their quotes so empty values ('') survive a schema
-				// reload.
-				if p.peek().Kind == lexer.TokEQ {
-					p.consume()
-					vt := p.peek()
-					switch vt.Kind {
-					case lexer.TokIdent, lexer.TokKeyword, lexer.TokInteger, lexer.TokFloat:
-						arg += "=" + p.consume().Value
-					case lexer.TokString:
-						arg += "='" + strings.ReplaceAll(vt.Value, "'", "''") + "'"
-						p.consume()
-					}
+			var parts []string
+			for {
+				cur := p.peek()
+				if cur.Kind == lexer.TokComma || cur.Kind == lexer.TokRParen || cur.Kind == lexer.TokEOF {
+					break
 				}
-			default:
-				p.consume() // skip
-				continue
+				switch cur.Kind {
+				case lexer.TokString:
+					parts = append(parts, "'"+strings.ReplaceAll(p.consume().Value, "'", "''")+"'")
+				case lexer.TokIdent, lexer.TokKeyword, lexer.TokInteger, lexer.TokFloat:
+					tok := p.consume().Value
+					if p.peek().Kind == lexer.TokEQ {
+						p.consume()
+						vt := p.peek()
+						switch vt.Kind {
+						case lexer.TokIdent, lexer.TokKeyword, lexer.TokInteger, lexer.TokFloat:
+							tok += "=" + p.consume().Value
+						case lexer.TokString:
+							tok += "='" + strings.ReplaceAll(vt.Value, "'", "''") + "'"
+							p.consume()
+						}
+					}
+					parts = append(parts, tok)
+				default:
+					p.consume()
+				}
 			}
-			st.Args = append(st.Args, arg)
-			// Args within parentheses are space-or-comma separated.
-			if p.match(lexer.TokComma) {
-				continue
+			if len(parts) > 0 {
+				st.Args = append(st.Args, strings.Join(parts, " "))
 			}
-			// A key= pair whose value was not a literal (or the closing
-			// parenthesis) leaves the terminator pending; break on it.
-			if p.peek().Kind == lexer.TokRParen || p.peek().Kind == lexer.TokEOF {
-				continue
+			if !p.match(lexer.TokComma) {
+				break
 			}
 		}
-		p.match(lexer.TokRParen)
+		if !p.match(lexer.TokRParen) {
+			return nil, p.errorf("expected ')' after virtual table arguments")
+		}
 	}
 	return st, nil
 }

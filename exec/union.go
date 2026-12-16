@@ -112,6 +112,8 @@ func (u *UnionAll) Open(ctx context.Context) error {
 		for {
 			r, err := u.Right.Next(ctx)
 			if err != nil {
+				_ = u.Right.Close(ctx)
+				u.rightOpen = false
 				return err
 			}
 			if r == nil {
@@ -120,12 +122,12 @@ func (u *UnionAll) Open(ctx context.Context) error {
 			k := u.encodeKeyCoerced(r.Values)
 			u.seen[k] = struct{}{}
 		}
-		_ = u.Right.Close(ctx)
+		if err := u.Right.Close(ctx); err != nil {
+			u.rightOpen = false
+			return err
+		}
 		u.rightOpen = false
 		u.materialized = true
-	}
-	if u.dedup {
-		u.seen = make(map[string]struct{})
 	}
 	if u.materialized {
 		u.emitted = make(map[string]struct{})
@@ -152,8 +154,9 @@ func (u *UnionAll) Next(ctx context.Context) (*Row, error) {
 			if r == nil {
 				break
 			}
-			u.buffered = append(u.buffered, CloneRow(r))
-			u.keys = append(u.keys, u.coercedValues(r.Values))
+			cloned := CloneRow(r)
+			u.buffered = append(u.buffered, cloned)
+			u.keys = append(u.keys, u.coercedValues(cloned.Values))
 		}
 		u.sorted = true
 		u.buffered = sortBufferedRows(u.buffered, u.keys)

@@ -52,7 +52,7 @@ func DecodeFreelistTrunk(page []byte, usableSize uint32) (*FreelistTrunk, error)
 // zero the rest of the page; callers writing a fresh trunk should ensure
 // page is zero-initialised first.
 func (t *FreelistTrunk) Encode(page []byte) error {
-	if uint32(len(page)) < 8+t.LeafCount*4 {
+	if uint64(t.LeafCount) > uint64(len(t.Leaves)) || uint64(len(page)) < 8+uint64(t.LeafCount)*4 {
 		return ErrShortBuffer
 	}
 	binary.BigEndian.PutUint32(page[0:4], t.Next)

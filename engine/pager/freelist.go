@@ -64,14 +64,14 @@ func setHeaderFreelist(page1 []byte, trunk, count uint32) {
 }
 
 // Free adds pgno to the freelist using SQLite's algorithm. The page must
-// not be page 1. When secure delete is enabled the page content is zeroed
+// not be page 0 or page 1. When secure delete is enabled the page content is zeroed
 // first.
 func (t *Tx) Free(ctx context.Context, pgno PageNo) error {
 	if t.mode != TxWrite {
 		return ErrTxReadOnly
 	}
-	if pgno == 1 {
-		return fmt.Errorf("pager: cannot free page 1")
+	if pgno <= 1 {
+		return fmt.Errorf("pager: cannot free page %d", pgno)
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -86,19 +86,18 @@ func (t *Tx) Free(ctx context.Context, pgno PageNo) error {
 	if err != nil {
 		return err
 	}
-	oldCount := t.freelistCount
-	t.freelistCount++
-	setHeaderFreelist(page1, t.freelistTrunk, t.freelistCount)
-
 	freePage, err := t.dirtyPageLocked(ctx, pgno)
 	if err != nil {
 		return err
 	}
-	// Secure delete: overwrite the content with zeros before chaining.
-	if t.pager.secureDelete {
-		clear(freePage)
+	var trunkPage []byte
+	oldCount := t.freelistCount
+	if oldCount != 0 {
+		trunkPage, err = t.dirtyPageLocked(ctx, PageNo(t.freelistTrunk))
+		if err != nil {
+			return err
+		}
 	}
-
 	// In auto-vacuum databases every page is described by the pointer map;
 	// a freed page is marked PTRMAP_FREEPAGE (SQLite's freePage()).
 	if t.autoVacuum {
@@ -106,17 +105,20 @@ func (t *Tx) Free(ctx context.Context, pgno PageNo) error {
 			return err
 		}
 	}
+	// Secure delete: overwrite the content with zeros before chaining.
+	if t.pager.isSecureDelete() {
+		clear(freePage)
+	}
+	t.freed[pgno] = struct{}{}
+	t.freelistCount++
 
 	if oldCount != 0 {
-		trunkPage, err := t.dirtyPageLocked(ctx, PageNo(t.freelistTrunk))
-		if err != nil {
-			return err
-		}
 		nLeaf := binary.BigEndian.Uint32(trunkPage[4:8])
 		if nLeaf < t.maxFreelistTrunkLeaves() {
 			// Append the freed page as a leaf of the first trunk.
 			binary.BigEndian.PutUint32(trunkPage[4:8], nLeaf+1)
 			binary.BigEndian.PutUint32(trunkPage[8+nLeaf*4:12+nLeaf*4], uint32(pgno))
+			setHeaderFreelist(page1, t.freelistTrunk, t.freelistCount)
 			return nil
 		}
 		// Trunk full: the freed page becomes the new first trunk pointing
@@ -146,12 +148,9 @@ func (t *Tx) popFreePage(ctx context.Context) (PageNo, bool, error) {
 		return 0, false, err
 	}
 	iTrunk := t.freelistTrunk
-	if iTrunk == 0 {
+	if iTrunk <= 1 {
 		return 0, false, errFreelistCorrupt
 	}
-	t.freelistCount--
-	setHeaderFreelist(page1, t.freelistTrunk, t.freelistCount)
-
 	trunkPage, err := t.dirtyPageLocked(ctx, PageNo(iTrunk))
 	if err != nil {
 		return 0, false, err
@@ -159,16 +158,25 @@ func (t *Tx) popFreePage(ctx context.Context) (PageNo, bool, error) {
 	k := binary.BigEndian.Uint32(trunkPage[4:8])
 	if k == 0 {
 		// The trunk itself is the allocated page; the next trunk takes over.
+		t.freelistCount--
 		t.freelistTrunk = binary.BigEndian.Uint32(trunkPage[0:4])
 		setHeaderFreelist(page1, t.freelistTrunk, t.freelistCount)
+		delete(t.freed, PageNo(iTrunk))
 		return PageNo(iTrunk), true, nil
 	}
-	if k > t.maxFreelistTrunkLeaves()+6 {
+	maxLeaves := uint32((t.pager.UsableSize() - 8) / 4)
+	if k > maxLeaves {
 		return 0, false, errFreelistCorrupt
 	}
 	// Pop the last leaf.
 	pgno := binary.BigEndian.Uint32(trunkPage[8+(k-1)*4 : 12+(k-1)*4])
+	if pgno <= 1 {
+		return 0, false, errFreelistCorrupt
+	}
+	t.freelistCount--
+	setHeaderFreelist(page1, t.freelistTrunk, t.freelistCount)
 	binary.BigEndian.PutUint32(trunkPage[4:8], k-1)
+	delete(t.freed, PageNo(pgno))
 	return PageNo(pgno), true, nil
 }
 
@@ -185,6 +193,7 @@ func (t *Tx) popFreePageExact(ctx context.Context, pgno PageNo) error {
 	// Bound the walk like SQLite's allocateBtreePage search (nSearch > n):
 	// a cyclic or corrupt trunk chain must error out, not loop forever.
 	searchBudget := t.freelistCount + 1
+	maxLeaves := uint32((t.pager.UsableSize() - 8) / 4)
 	for iTrunk != 0 {
 		if searchBudget == 0 {
 			return errFreelistCorrupt
@@ -196,7 +205,7 @@ func (t *Tx) popFreePageExact(ctx context.Context, pgno PageNo) error {
 		}
 		nextTrunk := PageNo(binary.BigEndian.Uint32(trunkPage[0:4]))
 		k := binary.BigEndian.Uint32(trunkPage[4:8])
-		if k > t.maxFreelistTrunkLeaves() {
+		if k > maxLeaves {
 			return errFreelistCorrupt
 		}
 		if iTrunk == pgno {

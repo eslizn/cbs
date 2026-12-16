@@ -130,13 +130,21 @@ func buildPlan(mainPgr pager.Pager, attached map[string]*attachedDB, a *analyzer
 		if a.HasAggregate || len(a.GroupBy) > 0 {
 			// Aggregate over the implicit single row (e.g.
 			// SELECT count(*), json_group_array(NULL)).
-			built, err := buildAggPipeline(&singleRowIter{}, a, params)
+			var src exec.Iterator = &singleRowIter{}
+			if a.Stmt.Where != nil {
+				pred, err := exec.Compile(a.Stmt.Where)
+				if err != nil {
+					return nil, err
+				}
+				src = &exec.Filter{Child: src, Pred: pred, Params: params}
+			}
+			built, err := buildAggPipeline(src, a, params)
 			if err != nil {
 				return nil, err
 			}
 			return applyLimit(built, a, params)
 		}
-		return &constRowIter{a: a, params: params}, nil
+		return applyLimit(&constRowIter{a: a, params: params}, a, params)
 	}
 
 	// Multi-source: JOIN pipeline with optional index lookups and CTE scans.
@@ -241,11 +249,11 @@ func buildPlan(mainPgr pager.Pager, attached map[string]*attachedDB, a *analyzer
 			if co, ok := vt.(vtab.ConstrainedOpener); ok && useConstraints {
 				info := vtabInfo
 				scan.OpenCursor = func() (vtab.Cursor, error) {
-					return co.OpenWithConstraints(context.Background(), &info)
+					return co.OpenWithConstraints(evalContextOrBackground(params), &info)
 				}
 			} else {
 				scan.OpenCursor = func() (vtab.Cursor, error) {
-					return vt.Open(context.Background())
+					return vt.Open(evalContextOrBackground(params))
 				}
 			}
 			if analyzer.HasRowID(tbl) {
@@ -399,8 +407,8 @@ vtabDone:
 		}
 	}
 
-	if a.Stmt.Distinct && !a.HasAggregate && len(a.GroupBy) == 0 && !a.HasWindow {
-		it = &exec.Distinct{Child: it}
+	if a.Stmt.Distinct {
+		it = exec.NewDistinct(it)
 	}
 
 	if len(a.Stmt.OrderBy) == 0 && params != nil && params.Runtime != nil {
@@ -486,6 +494,7 @@ type eqPred struct {
 	conjIdx int // position in conjuncts
 	colIdx  int // table column index
 	rhs     ast.Expr
+	coll    string // effective comparison collation (uppercase, default BINARY)
 }
 
 // buildFromItem builds the plan for a FROM tree. Recursion is
@@ -577,6 +586,13 @@ func columnNames(tbl *analyzer.Table) []string {
 	return names
 }
 
+func evalContextOrBackground(params *exec.EvalContext) context.Context {
+	if params != nil && params.Context != nil {
+		return params.Context
+	}
+	return context.Background()
+}
+
 // buildVtabIterator builds a VtabScan for a virtual-table source: either a
 // CREATE VIRTUAL TABLE instance (vtab.Table) or a table-valued function
 // reference (vtab.FuncTable). Table-function arguments are evaluated once
@@ -610,11 +626,11 @@ func buildVtabIterator(tbl *analyzer.Table, params *exec.EvalContext, sourceInde
 			// Pragma table functions resolve their argument against the
 			// statement's catalog, captured at analysis time.
 			scan.OpenCursor = func() (vtab.Cursor, error) {
-				return pft.OpenFuncIn(context.Background(), args, tbl.FuncCatalog)
+				return pft.OpenFuncIn(evalContextOrBackground(params), args, tbl.FuncCatalog)
 			}
 		} else {
 			scan.OpenCursor = func() (vtab.Cursor, error) {
-				return ft.OpenFunc(context.Background(), args)
+				return ft.OpenFunc(evalContextOrBackground(params), args)
 			}
 		}
 	} else {
@@ -623,7 +639,7 @@ func buildVtabIterator(tbl *analyzer.Table, params *exec.EvalContext, sourceInde
 			return nil, fmt.Errorf("driver: virtual table %s has no module", tbl.Name)
 		}
 		scan.OpenCursor = func() (vtab.Cursor, error) {
-			return vt.Open(context.Background())
+			return vt.Open(evalContextOrBackground(params))
 		}
 	}
 	if analyzer.HasRowID(tbl) {
@@ -745,7 +761,13 @@ func buildCompoundPlan(mainPgr pager.Pager, attached map[string]*attachedDB, a *
 			if err != nil {
 				return nil, err
 			}
-			keys[i] = exec.SortKey{Eval: ev, Desc: ot.Desc, NullsFirst: ot.NullsFirst, NullsSet: ot.NullsSet}
+			keys[i] = exec.SortKey{
+				Eval:       ev,
+				Desc:       ot.Desc,
+				NullsFirst: ot.NullsFirst,
+				NullsSet:   ot.NullsSet,
+				Collation:  resolveCompoundOrderCollation(ot.Expr, slot, a.UnionMembers),
+			}
 		}
 		it = &exec.Sort{Child: it, Keys: keys, Params: params}
 	}
@@ -1015,6 +1037,84 @@ func isMainTableRef(table *ast.TableRef) bool {
 // The full ON expression is still evaluated as the join predicate over
 // the concatenated row, so any residual (non-equality) part of ON keeps
 // working; there's no correctness hazard from a partial-prefix hit.
+type innerEq struct {
+	rhs  ast.Expr
+	coll string
+}
+
+func effectiveCollation(c string) string {
+	if c == "" {
+		return "BINARY"
+	}
+	return strings.ToUpper(c)
+}
+
+func indexKeyCollation(tbl *analyzer.Table, idx *analyzer.Index, pos int) string {
+	if pos < len(idx.Keys) && idx.Keys[pos].Collate != "" {
+		return effectiveCollation(idx.Keys[pos].Collate)
+	}
+	if pos < len(idx.Columns) {
+		if col := idx.Columns[pos]; col >= 0 && col < len(tbl.Columns) {
+			return effectiveCollation(tbl.Columns[col].Collation)
+		}
+	}
+	return "BINARY"
+}
+
+func exprAffinityAndCollation(e ast.Expr) (analyzer.Affinity, string) {
+	for {
+		if p, ok := e.(*ast.ParenExpr); ok {
+			e = p.Expr
+			continue
+		}
+		if c, ok := e.(*ast.CollateExpr); ok {
+			aff, _ := exprAffinityAndCollation(c.Expr)
+			return aff, c.Name
+		}
+		break
+	}
+	if cr, ok := e.(*ast.ColumnRef); ok && cr.Resolved != nil {
+		return analyzer.Affinity(cr.Resolved.Affinity), cr.Resolved.Collation
+	}
+	return analyzer.AffinityNone, ""
+}
+
+func comparisonCollation(l, r ast.Expr) string {
+	_, lc := exprAffinityAndCollation(l)
+	_, rc := exprAffinityAndCollation(r)
+	if lc != "" {
+		return effectiveCollation(lc)
+	}
+	return effectiveCollation(rc)
+}
+
+func isNumericAff(a analyzer.Affinity) bool {
+	return a == analyzer.AffinityInteger || a == analyzer.AffinityReal || a == analyzer.AffinityNumeric
+}
+
+func indexJoinAffinityCompatible(innerAff, outerAff analyzer.Affinity) bool {
+	if isNumericAff(outerAff) && !isNumericAff(innerAff) {
+		return false
+	}
+	if outerAff == analyzer.AffinityText && innerAff != analyzer.AffinityText && !isNumericAff(innerAff) {
+		return false
+	}
+	return true
+}
+
+func applyColumnAffinityEval(ev exec.Eval, aff analyzer.Affinity) exec.Eval {
+	if aff == analyzer.AffinityNone || aff == analyzer.AffinityBlob {
+		return ev
+	}
+	return func(row *exec.Row, params *exec.EvalContext) (format.Value, error) {
+		v, err := ev(row, params)
+		if err != nil {
+			return format.Value{}, err
+		}
+		return value.ApplyAffinity(v, aff), nil
+	}
+}
+
 func chooseInnerIndexJoin(mainPgr pager.Pager, attached map[string]*attachedDB, innerTbl *analyzer.Table, innerIdx int, offsets []int, on ast.Expr, params *exec.EvalContext) (*exec.IndexLookup, error) {
 	if len(innerTbl.Indexes) == 0 || on == nil {
 		return nil, nil
@@ -1024,18 +1124,22 @@ func chooseInnerIndexJoin(mainPgr pager.Pager, attached map[string]*attachedDB, 
 
 	// Extract equalities from ON where one side is a bare inner column
 	// and the other side has no references INTO the inner slot range.
-	// eqByCol maps innerColIdx → outerExpr.
-	eqByCol := map[int]ast.Expr{}
+	// eqByCol maps innerColIdx → innerEq{rhs, coll}.
+	eqByCol := map[int]innerEq{}
 	for _, conj := range splitAnd(on) {
 		bo, ok := conj.(*ast.BinaryOp)
 		if !ok || bo.Op != "=" {
 			continue
 		}
 		if col, rhs, ok := matchInnerOuterEq(bo, innerBase, innerEnd); ok {
+			outerAff, _ := exprAffinityAndCollation(rhs)
+			if !indexJoinAffinityCompatible(innerTbl.Columns[col].Affinity, outerAff) {
+				continue
+			}
 			// If multiple equalities pin the same column, the earlier one
 			// wins (both must hold anyway; picking one is fine).
 			if _, seen := eqByCol[col]; !seen {
-				eqByCol[col] = rhs
+				eqByCol[col] = innerEq{rhs: rhs, coll: comparisonCollation(bo.Left, bo.Right)}
 			}
 		}
 	}
@@ -1051,8 +1155,9 @@ func chooseInnerIndexJoin(mainPgr pager.Pager, attached map[string]*attachedDB, 
 			continue
 		}
 		n := 0
-		for _, col := range idx.Columns {
-			if _, ok := eqByCol[col]; !ok {
+		for pos, col := range idx.Columns {
+			eq, ok := eqByCol[col]
+			if !ok || indexKeyCollation(innerTbl, idx, pos) != eq.coll {
 				break
 			}
 			n++
@@ -1072,11 +1177,12 @@ func chooseInnerIndexJoin(mainPgr pager.Pager, attached map[string]*attachedDB, 
 	// left row via SetOuterRow before each Open.
 	prefixEvals := make([]exec.Eval, bestPrefix)
 	for i := 0; i < bestPrefix; i++ {
-		ev, err := exec.Compile(eqByCol[bestIdx.Columns[i]])
+		col := bestIdx.Columns[i]
+		ev, err := exec.Compile(eqByCol[col].rhs)
 		if err != nil {
 			return nil, err
 		}
-		prefixEvals[i] = ev
+		prefixEvals[i] = applyColumnAffinityEval(ev, innerTbl.Columns[col].Affinity)
 	}
 
 	colNames := make([]string, len(innerTbl.Columns))
@@ -1104,7 +1210,7 @@ func chooseInnerIndexJoin(mainPgr pager.Pager, attached map[string]*attachedDB, 
 func matchInnerOuterEq(bo *ast.BinaryOp, innerBase, innerEnd int) (int, ast.Expr, bool) {
 	tryPair := func(l, r ast.Expr) (int, ast.Expr, bool) {
 		cr, ok := l.(*ast.ColumnRef)
-		if !ok || cr.Resolved == nil {
+		if !ok || cr.Resolved == nil || cr.Resolved.Outer || cr.Resolved.ColIndex < 0 {
 			return 0, nil, false
 		}
 		slot := cr.Resolved.SlotIndex
@@ -1126,14 +1232,14 @@ func matchInnerOuterEq(bo *ast.BinaryOp, innerBase, innerEnd int) (int, ast.Expr
 }
 
 // exprSlotBelow reports whether every ColumnRef in e has SlotIndex < base.
-// Non-column exprs (literals / params / function calls with only such
-// leaves) trivially satisfy the predicate.
+// Non-column exprs (literals / params / deterministic function calls with only
+// such leaves) trivially satisfy the predicate.
 func exprSlotBelow(e ast.Expr, base int) bool {
 	switch v := e.(type) {
 	case nil, *ast.Literal, *ast.Param:
 		return true
 	case *ast.ColumnRef:
-		return v.Resolved != nil && v.Resolved.SlotIndex < base
+		return v.Resolved != nil && !v.Resolved.Outer && v.Resolved.SlotIndex >= 0 && v.Resolved.SlotIndex < base
 	case *ast.UnaryOp:
 		return exprSlotBelow(v.Expr, base)
 	case *ast.BinaryOp:
@@ -1151,10 +1257,13 @@ func exprSlotBelow(e ast.Expr, base int) bool {
 		}
 		return true
 	case *ast.LikeExpr:
-		return exprSlotBelow(v.Expr, base) && exprSlotBelow(v.Pattern, base)
+		return exprSlotBelow(v.Expr, base) && exprSlotBelow(v.Pattern, base) && exprSlotBelow(v.Escape, base)
 	case *ast.ParenExpr:
 		return exprSlotBelow(v.Expr, base)
 	case *ast.FuncCall:
+		if v.Star || v.Over != nil || v.Filter != nil || (v.Name != "" && !exec.IsDeterministicScalar(v.Name)) {
+			return false
+		}
 		for _, a := range v.Args {
 			if !exprSlotBelow(a, base) {
 				return false
@@ -1173,37 +1282,34 @@ func chooseIndexLookup(tbl *analyzer.Table, where ast.Expr, params *exec.EvalCon
 	conjuncts := splitAnd(where)
 	var eqs []eqPred
 	for i, c := range conjuncts {
-		colIdx, rhs, ok := matchColumnEquality(c)
+		colIdx, rhs, coll, ok := matchColumnEquality(c)
 		if !ok {
 			continue
 		}
-		eqs = append(eqs, eqPred{conjIdx: i, colIdx: colIdx, rhs: rhs})
+		eqs = append(eqs, eqPred{conjIdx: i, colIdx: colIdx, rhs: rhs, coll: coll})
 	}
 	if len(eqs) == 0 {
 		return nil, nil, where, nil
 	}
 
 	// Pick the index whose leftmost N columns are all covered by an
-	// equality predicate. Maximise N; ties broken by index order.
+	// equality predicate with matching collation. Maximise N; ties broken
+	// by index order.
 	var bestIdx *analyzer.Index
 	var bestPrefix []eqPred
 	for _, idx := range tbl.Indexes {
-		// The physical index b-tree currently uses SQLite record's native
-		// BINARY ascending comparison. Until the btree comparator carries an
-		// index key program, a DESC or non-BINARY COLLATE key cannot safely be
-		// probed with SeekGE using a raw equality prefix. Fall back to a table
-		// scan: plan choice may become slower, but must never change results.
 		if !indexSupportsEqualityLookup(idx, tbl, where) {
 			continue
 		}
 		var prefix []eqPred
-		for _, idxCol := range idx.Columns {
+		for pos, idxCol := range idx.Columns {
+			keyColl := indexKeyCollation(tbl, idx, pos)
 			match := -1
 			for k, eq := range eqs {
 				if usedConjunct(prefix, eq.conjIdx) {
 					continue
 				}
-				if eq.colIdx == idxCol {
+				if eq.colIdx == idxCol && eq.coll == keyColl {
 					match = k
 					break
 				}
@@ -1227,6 +1333,9 @@ func chooseIndexLookup(tbl *analyzer.Table, where ast.Expr, params *exec.EvalCon
 		ev, err := exec.Compile(p.rhs)
 		if err != nil {
 			return nil, nil, nil, err
+		}
+		if p.colIdx >= 0 && p.colIdx < len(tbl.Columns) {
+			ev = applyColumnAffinityEval(ev, tbl.Columns[p.colIdx].Affinity)
 		}
 		prefixEvals[i] = ev
 	}
@@ -1365,25 +1474,27 @@ func andCombine(a, b ast.Expr) ast.Expr {
 }
 
 // matchColumnEquality recognises `col = const-like` (or its mirror) and
-// returns the column ordinal + the RHS expression. const-like means
-// "doesn't reference a column" (literal / param / arithmetic over those).
-func matchColumnEquality(e ast.Expr) (colIdx int, rhs ast.Expr, ok bool) {
+// returns the column ordinal, RHS expression, and effective comparison
+// collation. const-like means "doesn't reference a column and is deterministic"
+// (literal / param / deterministic arithmetic over those).
+func matchColumnEquality(e ast.Expr) (colIdx int, rhs ast.Expr, coll string, ok bool) {
 	if p, ok := e.(*ast.ParenExpr); ok {
 		return matchColumnEquality(p.Expr)
 	}
 	b, isBinary := e.(*ast.BinaryOp)
 	if !isBinary || b.Op != "=" {
-		return 0, nil, false
+		return 0, nil, "", false
 	}
+	coll = comparisonCollation(b.Left, b.Right)
 	lc, lOk := bareColumn(b.Left)
 	if lOk && noColumnRefs(b.Right) {
-		return lc, b.Right, true
+		return lc, b.Right, coll, true
 	}
 	rc, rOk := bareColumn(b.Right)
 	if rOk && noColumnRefs(b.Left) {
-		return rc, b.Left, true
+		return rc, b.Left, coll, true
 	}
-	return 0, nil, false
+	return 0, nil, "", false
 }
 
 func bareColumn(e ast.Expr) (int, bool) {
@@ -1391,14 +1502,14 @@ func bareColumn(e ast.Expr) (int, bool) {
 		return bareColumn(p.Expr)
 	}
 	cr, ok := e.(*ast.ColumnRef)
-	if !ok || cr.Resolved == nil {
+	if !ok || cr.Resolved == nil || cr.Resolved.Outer || cr.Resolved.ColIndex < 0 {
 		return 0, false
 	}
 	return cr.Resolved.ColIndex, true
 }
 
-// noColumnRefs reports whether e references no ColumnRef anywhere; safe
-// to evaluate at index-prefix build time (Open).
+// noColumnRefs reports whether e references no ColumnRef anywhere and calls
+// only deterministic functions; safe to evaluate at index-prefix build time.
 func noColumnRefs(e ast.Expr) bool {
 	switch v := e.(type) {
 	case nil, *ast.Literal, *ast.Param:
@@ -1422,10 +1533,13 @@ func noColumnRefs(e ast.Expr) bool {
 		}
 		return true
 	case *ast.LikeExpr:
-		return noColumnRefs(v.Expr) && noColumnRefs(v.Pattern)
+		return noColumnRefs(v.Expr) && noColumnRefs(v.Pattern) && noColumnRefs(v.Escape)
 	case *ast.ParenExpr:
 		return noColumnRefs(v.Expr)
 	case *ast.FuncCall:
+		if v.Star || v.Over != nil || v.Filter != nil || !exec.IsDeterministicScalar(v.Name) {
+			return false
+		}
 		for _, a := range v.Args {
 			if !noColumnRefs(a) {
 				return false
@@ -1472,6 +1586,14 @@ func buildAggPipeline(child exec.Iterator, a *analyzer.Analyzed, params *exec.Ev
 	}
 	// First pass: walk every project expr + HAVING to gather aggregates.
 	var walk func(ast.Expr) error
+	walkAll := func(es ...ast.Expr) error {
+		for _, item := range es {
+			if err := walk(item); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 	walk = func(e ast.Expr) error {
 		switch v := e.(type) {
 		case nil:
@@ -1486,36 +1608,40 @@ func buildAggPipeline(child exec.Iterator, a *analyzer.Analyzed, params *exec.Ev
 				_, err := collect(v)
 				return err
 			}
-			for _, a := range v.Args {
-				if err := walk(a); err != nil {
-					return err
-				}
-			}
-			return nil
+			return walkAll(v.Args...)
 		case *ast.UnaryOp:
 			return walk(v.Expr)
 		case *ast.BinaryOp:
-			if err := walk(v.Left); err != nil {
-				return err
-			}
-			return walk(v.Right)
+			return walkAll(v.Left, v.Right)
 		case *ast.IsNullExpr:
 			return walk(v.Expr)
+		case *ast.IsDistinctFromExpr:
+			return walkAll(v.Left, v.Right)
 		case *ast.InListExpr:
 			if err := walk(v.Expr); err != nil {
 				return err
 			}
-			for _, x := range v.Values {
-				if err := walk(x); err != nil {
+			return walkAll(v.Values...)
+		case *ast.BetweenExpr:
+			return walkAll(v.Expr, v.Lower, v.Upper)
+		case *ast.LikeExpr:
+			return walkAll(v.Expr, v.Pattern, v.Escape)
+		case *ast.MatchExpr:
+			return walkAll(v.Expr, v.Pattern)
+		case *ast.CaseExpr:
+			if err := walk(v.CaseExpr); err != nil {
+				return err
+			}
+			for i := range v.Whens {
+				if err := walkAll(v.Whens[i].When, v.Whens[i].Then); err != nil {
 					return err
 				}
 			}
-			return nil
-		case *ast.LikeExpr:
-			if err := walk(v.Expr); err != nil {
-				return err
-			}
-			return walk(v.Pattern)
+			return walk(v.Else)
+		case *ast.CollateExpr:
+			return walk(v.Expr)
+		case *ast.RowExpr:
+			return walkAll(v.Values...)
 		case *ast.ParenExpr:
 			return walk(v.Expr)
 		}
@@ -1539,21 +1665,14 @@ func buildAggPipeline(child exec.Iterator, a *analyzer.Analyzed, params *exec.Ev
 		}
 	}
 
-	// Window functions in an aggregate query are computed over the input
-	// rows BEFORE aggregation; the aggregate collapse keeps the first
-	// row's window values (SQLite semantics).
+	// Window functions in an aggregate query are computed over the already
+	// WHERE-filtered input rows BEFORE aggregation; the aggregate collapse
+	// keeps the first row's window values (SQLite semantics).
 	winSlot := map[*ast.FuncCall]int{}
 	preAgg := child
-	if a.Stmt.Where != nil {
-		pred, err := exec.Compile(a.Stmt.Where)
-		if err != nil {
-			return nil, err
-		}
-		preAgg = &exec.Filter{Child: preAgg, Pred: pred, Params: params}
-	}
 	if hasWindowCalls(a) {
 		var err error
-		preAgg, winSlot, err = buildWindowChains(child, a, params)
+		preAgg, winSlot, err = buildWindowChains(preAgg, a, params)
 		if err != nil {
 			return nil, err
 		}
@@ -1594,7 +1713,13 @@ func buildAggPipeline(child exec.Iterator, a *analyzer.Analyzed, params *exec.Ev
 			if err != nil {
 				return nil, err
 			}
-			keys[i] = exec.SortKey{Eval: ev, Desc: ot.Desc, NullsFirst: ot.NullsFirst, NullsSet: ot.NullsSet}
+			keys[i] = exec.SortKey{
+				Eval:       ev,
+				Desc:       ot.Desc,
+				NullsFirst: ot.NullsFirst,
+				NullsSet:   ot.NullsSet,
+				Collation:  resolveCollation(ot.Expr, a.Sources),
+			}
 		}
 		post = &exec.Sort{Child: post, Keys: keys, Params: params}
 	}
@@ -1709,166 +1834,233 @@ func compileOverAgg(e ast.Expr, groupBy []ast.Expr, aggIndex map[ast.Expr]int, n
 	if e == nil {
 		return nil, nil
 	}
-	// Whole-tree shortcut: if e *is* a GROUP BY entry, just read its slot.
+	rewritten, err := rewriteOverAgg(e, groupBy, aggIndex, nGroup, firstBase, winSlot)
+	if err != nil {
+		return nil, err
+	}
+	return exec.Compile(rewritten)
+}
+
+// rewriteOverAgg clones an expression tree while remapping GROUP BY matches,
+// aggregate calls, window calls, and bare column references to their slots in
+// the HashAggregate output row, then delegates full expression compilation to
+// exec.Compile.
+func rewriteOverAgg(e ast.Expr, groupBy []ast.Expr, aggIndex map[ast.Expr]int, nGroup, firstBase int, winSlot map[*ast.FuncCall]int) (ast.Expr, error) {
+	if e == nil {
+		return nil, nil
+	}
+	if ce, ok := e.(*ast.CollateExpr); ok {
+		inner, err := rewriteOverAgg(ce.Expr, groupBy, aggIndex, nGroup, firstBase, winSlot)
+		if err != nil {
+			return nil, err
+		}
+		return &ast.CollateExpr{Expr: inner, Name: ce.Name}, nil
+	}
 	for i, g := range groupBy {
 		if exprIdentEq(e, g) {
-			i := i
-			return func(row *exec.Row, _ *exec.EvalContext) (format.Value, error) {
-				return row.Values[i], nil
-			}, nil
+			rc := &ast.ResolvedColumn{SlotIndex: i}
+			cur := e
+			for {
+				p, ok := cur.(*ast.ParenExpr)
+				if !ok {
+					break
+				}
+				cur = p.Expr
+			}
+			if cr, ok := cur.(*ast.ColumnRef); ok && cr.Resolved != nil {
+				rc.Affinity = cr.Resolved.Affinity
+				rc.Collation = cr.Resolved.Collation
+			}
+			return &ast.ColumnRef{Column: "group", Resolved: rc}, nil
 		}
 	}
 	switch v := e.(type) {
-	case *ast.Literal, *ast.Param:
-		return exec.Compile(v) // no row dependency
-	case *ast.ExistsExpr:
-		if v.Eval != nil {
-			return v.Eval.(exec.Eval), nil
-		}
-		return nil, fmt.Errorf("driver: ExistsExpr must be planned")
-	case *ast.InSubqueryExpr:
-		if v.Eval != nil {
-			return v.Eval.(exec.Eval), nil
-		}
-		return nil, fmt.Errorf("driver: InSubqueryExpr must be planned")
+	case *ast.Literal, *ast.Param, *ast.ExistsExpr, *ast.InSubqueryExpr, *ast.SubqueryExpr:
+		return v, nil
 	case *ast.ParenExpr:
-		return compileOverAgg(v.Expr, groupBy, aggIndex, nGroup, firstBase, winSlot)
+		return rewriteOverAgg(v.Expr, groupBy, aggIndex, nGroup, firstBase, winSlot)
 	case *ast.FuncCall:
 		if v.Over != nil {
-			// Window result: read the hidden first-row slot captured by
-			// HashAggregate (the aggregate collapse keeps the first
-			// row's window values).
 			slot, ok := winSlot[v]
 			if !ok {
 				return nil, fmt.Errorf("driver: window %s missing from window chain", v.Name)
 			}
-			hid := firstBase + slot
-			return func(row *exec.Row, _ *exec.EvalContext) (format.Value, error) {
-				if row == nil || hid >= len(row.Values) {
-					return format.Value{Kind: format.ValueNull}, nil
-				}
-				return row.Values[hid], nil
-			}, nil
+			return &ast.ColumnRef{Column: v.Name, Resolved: &ast.ResolvedColumn{SlotIndex: firstBase + slot}}, nil
 		}
 		if analyzer.IsAggregateFunc(v.Name) && !analyzer.IsScalarMinMax(v.Name, len(v.Args)) {
 			idx, ok := aggIndex[v]
 			if !ok {
 				return nil, fmt.Errorf("driver: aggregate %s missing from spec list", v.Name)
 			}
-			slot := nGroup + idx
-			return func(row *exec.Row, _ *exec.EvalContext) (format.Value, error) {
-				return row.Values[slot], nil
-			}, nil
+			return &ast.ColumnRef{Column: v.Name, Resolved: &ast.ResolvedColumn{SlotIndex: nGroup + idx}}, nil
 		}
-		// Scalar min/max over aggregated / grouped rows: evaluate all
-		// arguments; NULL if any is NULL.
-		if analyzer.IsScalarMinMax(v.Name, len(v.Args)) {
-			isMin := strings.EqualFold(v.Name, "MIN")
-			argEvals := make([]exec.Eval, len(v.Args))
-			for i, a := range v.Args {
-				ev, err := compileOverAgg(a, groupBy, aggIndex, nGroup, firstBase, winSlot)
-				if err != nil {
-					return nil, err
-				}
-				argEvals[i] = ev
-			}
-			return func(row *exec.Row, params *exec.EvalContext) (format.Value, error) {
-				best := format.Value{Kind: format.ValueNull}
-				have := false
-				for _, ev := range argEvals {
-					val, err := ev(row, params)
-					if err != nil {
-						return format.Value{}, err
-					}
-					if val.Kind == format.ValueNull {
-						return format.Value{Kind: format.ValueNull}, nil
-					}
-					if !have {
-						best = val
-						have = true
-						continue
-					}
-					cmp := exec.CompareValues(val, best)
-					if (isMin && cmp < 0) || (!isMin && cmp > 0) {
-						best = val
-					}
-				}
-				if !have {
-					return format.Value{Kind: format.ValueNull}, nil
-				}
-				return best, nil
-			}, nil
-		}
-		// Scalar function over aggregated / grouped rows: compile args
-		// through this same rewriter so nested aggregates or GROUP BY
-		// column refs see their post-agg row layout.
-		spec := exec.LookupScalar(v.Name)
-		if spec == nil {
-			return nil, fmt.Errorf("driver: unknown function %s", v.Name)
-		}
-		if err := exec.ValidateScalarCall(v.Name, len(v.Args)); err != nil {
-			return nil, err
-		}
-		argEvals := make([]exec.Eval, len(v.Args))
+		clone := *v
+		clone.Args = make([]ast.Expr, len(v.Args))
 		for i, a := range v.Args {
-			ev, err := compileOverAgg(a, groupBy, aggIndex, nGroup, firstBase, winSlot)
+			rw, err := rewriteOverAgg(a, groupBy, aggIndex, nGroup, firstBase, winSlot)
 			if err != nil {
 				return nil, err
 			}
-			argEvals[i] = ev
+			clone.Args[i] = rw
 		}
-		fn := spec.Fn
-		return func(row *exec.Row, params *exec.EvalContext) (format.Value, error) {
-			vals := make([]format.Value, len(argEvals))
-			for i, ev := range argEvals {
-				val, err := ev(row, params)
-				if err != nil {
-					return format.Value{}, err
-				}
-				vals[i] = val
-			}
-			return fn(vals)
-		}, nil
+		return &clone, nil
 	case *ast.UnaryOp:
-		inner, err := compileOverAgg(v.Expr, groupBy, aggIndex, nGroup, firstBase, winSlot)
+		inner, err := rewriteOverAgg(v.Expr, groupBy, aggIndex, nGroup, firstBase, winSlot)
 		if err != nil {
 			return nil, err
 		}
-		return execUnaryAt(v.Op, inner)
+		clone := *v
+		clone.Expr = inner
+		return &clone, nil
 	case *ast.BinaryOp:
-		left, err := compileOverAgg(v.Left, groupBy, aggIndex, nGroup, firstBase, winSlot)
+		left, err := rewriteOverAgg(v.Left, groupBy, aggIndex, nGroup, firstBase, winSlot)
 		if err != nil {
 			return nil, err
 		}
-		right, err := compileOverAgg(v.Right, groupBy, aggIndex, nGroup, firstBase, winSlot)
+		right, err := rewriteOverAgg(v.Right, groupBy, aggIndex, nGroup, firstBase, winSlot)
 		if err != nil {
 			return nil, err
 		}
-		return execBinaryAt(v.Op, left, right)
+		clone := *v
+		clone.Left = left
+		clone.Right = right
+		return &clone, nil
 	case *ast.IsNullExpr:
-		inner, err := compileOverAgg(v.Expr, groupBy, aggIndex, nGroup, firstBase, winSlot)
+		inner, err := rewriteOverAgg(v.Expr, groupBy, aggIndex, nGroup, firstBase, winSlot)
 		if err != nil {
 			return nil, err
 		}
-		return execIsNullAt(inner, v.Not), nil
-	case *ast.CollateExpr:
-		// The collation is consumed by the sort/group key machinery; the
-		// value itself is the inner expression's.
-		return compileOverAgg(v.Expr, groupBy, aggIndex, nGroup, firstBase, winSlot)
-	case *ast.ColumnRef:
-		// A bare column outside an aggregate: SQLite 3.47+ takes its
-		// value from the first row of each group, which HashAggregate
-		// stores in hidden trailing slots.
-		slot := firstBase
-		if v.Resolved != nil {
-			slot = firstBase + v.Resolved.SlotIndex
+		clone := *v
+		clone.Expr = inner
+		return &clone, nil
+	case *ast.IsDistinctFromExpr:
+		left, err := rewriteOverAgg(v.Left, groupBy, aggIndex, nGroup, firstBase, winSlot)
+		if err != nil {
+			return nil, err
 		}
-		return func(row *exec.Row, _ *exec.EvalContext) (format.Value, error) {
-			if row == nil || slot >= len(row.Values) {
-				return format.Value{Kind: format.ValueNull}, nil
+		right, err := rewriteOverAgg(v.Right, groupBy, aggIndex, nGroup, firstBase, winSlot)
+		if err != nil {
+			return nil, err
+		}
+		clone := *v
+		clone.Left = left
+		clone.Right = right
+		return &clone, nil
+	case *ast.InListExpr:
+		expr, err := rewriteOverAgg(v.Expr, groupBy, aggIndex, nGroup, firstBase, winSlot)
+		if err != nil {
+			return nil, err
+		}
+		vals := make([]ast.Expr, len(v.Values))
+		for i, x := range v.Values {
+			rw, err := rewriteOverAgg(x, groupBy, aggIndex, nGroup, firstBase, winSlot)
+			if err != nil {
+				return nil, err
 			}
-			return row.Values[slot], nil
-		}, nil
+			vals[i] = rw
+		}
+		clone := *v
+		clone.Expr = expr
+		clone.Values = vals
+		return &clone, nil
+	case *ast.BetweenExpr:
+		expr, err := rewriteOverAgg(v.Expr, groupBy, aggIndex, nGroup, firstBase, winSlot)
+		if err != nil {
+			return nil, err
+		}
+		lower, err := rewriteOverAgg(v.Lower, groupBy, aggIndex, nGroup, firstBase, winSlot)
+		if err != nil {
+			return nil, err
+		}
+		upper, err := rewriteOverAgg(v.Upper, groupBy, aggIndex, nGroup, firstBase, winSlot)
+		if err != nil {
+			return nil, err
+		}
+		clone := *v
+		clone.Expr = expr
+		clone.Lower = lower
+		clone.Upper = upper
+		return &clone, nil
+	case *ast.LikeExpr:
+		expr, err := rewriteOverAgg(v.Expr, groupBy, aggIndex, nGroup, firstBase, winSlot)
+		if err != nil {
+			return nil, err
+		}
+		pat, err := rewriteOverAgg(v.Pattern, groupBy, aggIndex, nGroup, firstBase, winSlot)
+		if err != nil {
+			return nil, err
+		}
+		esc, err := rewriteOverAgg(v.Escape, groupBy, aggIndex, nGroup, firstBase, winSlot)
+		if err != nil {
+			return nil, err
+		}
+		clone := *v
+		clone.Expr = expr
+		clone.Pattern = pat
+		clone.Escape = esc
+		return &clone, nil
+	case *ast.MatchExpr:
+		expr, err := rewriteOverAgg(v.Expr, groupBy, aggIndex, nGroup, firstBase, winSlot)
+		if err != nil {
+			return nil, err
+		}
+		pat, err := rewriteOverAgg(v.Pattern, groupBy, aggIndex, nGroup, firstBase, winSlot)
+		if err != nil {
+			return nil, err
+		}
+		clone := *v
+		clone.Expr = expr
+		clone.Pattern = pat
+		return &clone, nil
+	case *ast.CaseExpr:
+		ce, err := rewriteOverAgg(v.CaseExpr, groupBy, aggIndex, nGroup, firstBase, winSlot)
+		if err != nil {
+			return nil, err
+		}
+		whens := make([]ast.CaseWhen, len(v.Whens))
+		for i, w := range v.Whens {
+			we, err := rewriteOverAgg(w.When, groupBy, aggIndex, nGroup, firstBase, winSlot)
+			if err != nil {
+				return nil, err
+			}
+			te, err := rewriteOverAgg(w.Then, groupBy, aggIndex, nGroup, firstBase, winSlot)
+			if err != nil {
+				return nil, err
+			}
+			whens[i] = ast.CaseWhen{When: we, Then: te}
+		}
+		el, err := rewriteOverAgg(v.Else, groupBy, aggIndex, nGroup, firstBase, winSlot)
+		if err != nil {
+			return nil, err
+		}
+		clone := *v
+		clone.CaseExpr = ce
+		clone.Whens = whens
+		clone.Else = el
+		return &clone, nil
+	case *ast.RowExpr:
+		vals := make([]ast.Expr, len(v.Values))
+		for i, x := range v.Values {
+			rw, err := rewriteOverAgg(x, groupBy, aggIndex, nGroup, firstBase, winSlot)
+			if err != nil {
+				return nil, err
+			}
+			vals[i] = rw
+		}
+		clone := *v
+		clone.Values = vals
+		return &clone, nil
+	case *ast.ColumnRef:
+		if v.Resolved != nil && v.Resolved.Outer {
+			return v, nil
+		}
+		rc := &ast.ResolvedColumn{SlotIndex: firstBase}
+		if v.Resolved != nil {
+			rc.SlotIndex = firstBase + v.Resolved.SlotIndex
+			rc.Affinity = v.Resolved.Affinity
+			rc.Collation = v.Resolved.Collation
+		}
+		return &ast.ColumnRef{Table: v.Table, Column: v.Column, Resolved: rc}, nil
 	}
 	return nil, fmt.Errorf("driver: unsupported aggregate-context expr %T", e)
 }
@@ -1909,36 +2101,6 @@ func exprIdentEq(a, b ast.Expr) bool {
 	return analyzer.ExprsIdentical(a, b)
 }
 
-// execUnaryAt / execBinaryAt / execIsNullAt are tiny helpers that build
-// an Eval from operand Evals, mirroring exec.compileUnary / compileBinary
-// without re-importing them. We only need a small subset for HAVING /
-// projection over aggregates (most useful: NOT, comparison ops, AND/OR).
-func execUnaryAt(op string, inner exec.Eval) (exec.Eval, error) {
-	return exec.CompileUnaryFromEvals(op, inner)
-}
-
-func execBinaryAt(op string, left, right exec.Eval) (exec.Eval, error) {
-	return exec.CompileBinaryFromEvals(op, left, right)
-}
-
-func execIsNullAt(inner exec.Eval, negated bool) exec.Eval {
-	return func(row *exec.Row, params *exec.EvalContext) (format.Value, error) {
-		v, err := inner(row, params)
-		if err != nil {
-			return format.Value{}, err
-		}
-		isNull := v.Kind == format.ValueNull
-		out := isNull
-		if negated {
-			out = !out
-		}
-		if out {
-			return format.Value{Kind: format.ValueInt, Int: 1}, nil
-		}
-		return format.Value{Kind: format.ValueInt, Int: 0}, nil
-	}
-}
-
 // resolveOrderCollations looks up the collation for each ORDER BY term from
 // source column definitions. If the term is a ColumnRef pointing to a source
 // column with a collation, that collation is used. Otherwise empty string
@@ -1951,9 +2113,36 @@ func resolveOrderCollations(orderBy []ast.OrderTerm, sources []*analyzer.Table) 
 	return colls
 }
 
+// resolveCompoundOrderCollation resolves the collation for an ORDER BY term on
+// a compound SELECT: an explicit COLLATE clause on the ORDER BY term wins,
+// otherwise the leftmost compound member's output expression collation applies.
+func resolveCompoundOrderCollation(e ast.Expr, slot int, members []*analyzer.Analyzed) string {
+	for {
+		p, ok := e.(*ast.ParenExpr)
+		if !ok {
+			break
+		}
+		e = p.Expr
+	}
+	if ce, ok := e.(*ast.CollateExpr); ok {
+		return ce.Name
+	}
+	if len(members) > 0 && slot >= 0 && slot < len(members[0].OutputCols) {
+		return resolveCollation(members[0].OutputCols[slot].Expr, members[0].Sources)
+	}
+	return ""
+}
+
 // resolveCollation returns the collation string for an expression from source
 // columns. Only ColumnRef expressions resolve to a column's collation.
 func resolveCollation(e ast.Expr, sources []*analyzer.Table) string {
+	for {
+		p, ok := e.(*ast.ParenExpr)
+		if !ok {
+			break
+		}
+		e = p.Expr
+	}
 	// An explicit COLLATE clause wins over the column's declared collation.
 	if ce, ok := e.(*ast.CollateExpr); ok {
 		return ce.Name
@@ -2072,6 +2261,17 @@ func prepareExistsSubqueriesVisited(cat *analyzer.Catalog, mainPgr pager.Pager, 
 				return err
 			}
 		}
+		for _, ot := range a.Union.OrderBy {
+			if err := walkPrepareExists(ot.Expr, cat, mainPgr, attached, params, nil); err != nil {
+				return err
+			}
+		}
+		if err := walkPrepareExists(a.Union.Limit, cat, mainPgr, attached, params, nil); err != nil {
+			return err
+		}
+		if err := walkPrepareExists(a.Union.Offset, cat, mainPgr, attached, params, nil); err != nil {
+			return err
+		}
 		return nil
 	}
 	outer := &analyzer.OuterScope{Sources: a.Sources, Aliases: a.Aliases, Offsets: a.ColumnOffsets}
@@ -2102,6 +2302,12 @@ func prepareExistsSubqueriesVisited(cat *analyzer.Catalog, mainPgr pager.Pager, 
 		if err := walkPrepareExists(ot.Expr, cat, mainPgr, attached, params, outer); err != nil {
 			return err
 		}
+	}
+	if err := walkPrepareExists(a.Stmt.Limit, cat, mainPgr, attached, params, outer); err != nil {
+		return err
+	}
+	if err := walkPrepareExists(a.Stmt.Offset, cat, mainPgr, attached, params, outer); err != nil {
+		return err
 	}
 	// Walk FROM-clause VALUES rows; subqueries inside them get no outer
 	// scope (SQLite rejects correlated references there).
@@ -2139,39 +2345,42 @@ func prepareExistsSubqueriesVisited(cat *analyzer.Catalog, mainPgr pager.Pager, 
 	return nil
 }
 
+func prepareSubqueryPlan(query ast.Query, analyzed *any, kind string, cat *analyzer.Catalog, mainPgr pager.Pager, attached map[string]*attachedDB, params *exec.EvalContext, outer *analyzer.OuterScope) (exec.Iterator, error) {
+	if *analyzed == nil || outer != nil {
+		subAnalyzed, err := analyzer.AnalyzeQueryOuter(query, cat, outer)
+		if err != nil {
+			return nil, fmt.Errorf("driver: in %s subquery: %w", kind, err)
+		}
+		*analyzed = subAnalyzed
+	}
+	subA := (*analyzed).(*analyzer.Analyzed)
+	if err := prepareExistsSubqueries(cat, mainPgr, attached, subA, params); err != nil {
+		return nil, err
+	}
+	subPlan, err := buildPlan(mainPgr, attached, subA, params, nil)
+	if err != nil {
+		return nil, fmt.Errorf("driver: building %s sub-plan: %w", kind, err)
+	}
+	return subPlan, nil
+}
+
 func walkPrepareExists(e ast.Expr, cat *analyzer.Catalog, mainPgr pager.Pager, attached map[string]*attachedDB, params *exec.EvalContext, outer *analyzer.OuterScope) error {
 	switch v := e.(type) {
 	case nil, *ast.Literal, *ast.Param, *ast.ColumnRef:
 		return nil
 	case *ast.ExistsExpr:
-		if v.Analyzed == nil || outer != nil {
-			subAnalyzed, err := analyzer.AnalyzeQueryOuter(v.Query, cat, outer)
-			if err != nil {
-				return fmt.Errorf("driver: in EXISTS subquery: %w", err)
-			}
-			v.Analyzed = subAnalyzed
-		}
-		subA := v.Analyzed.(*analyzer.Analyzed)
-		subPlan, err := buildPlan(mainPgr, attached, subA, params, nil)
+		subPlan, err := prepareSubqueryPlan(v.Query, &v.Analyzed, "EXISTS", cat, mainPgr, attached, params, outer)
 		if err != nil {
-			return fmt.Errorf("driver: building EXISTS sub-plan: %w", err)
+			return err
 		}
 		v.Eval = exec.CompileExistsEval(subPlan, v.Not)
 		return nil
 	case *ast.SubqueryExpr:
 		// Scalar subquery: plan it and evaluate the first column of the
 		// first row at runtime (NULL for empty results).
-		if v.Analyzed == nil || outer != nil {
-			subAnalyzed, err := analyzer.AnalyzeQueryOuter(v.Query, cat, outer)
-			if err != nil {
-				return fmt.Errorf("driver: in scalar subquery: %w", err)
-			}
-			v.Analyzed = subAnalyzed
-		}
-		subA := v.Analyzed.(*analyzer.Analyzed)
-		subPlan, err := buildPlan(mainPgr, attached, subA, params, nil)
+		subPlan, err := prepareSubqueryPlan(v.Query, &v.Analyzed, "scalar", cat, mainPgr, attached, params, outer)
 		if err != nil {
-			return fmt.Errorf("driver: building scalar sub-plan: %w", err)
+			return err
 		}
 		if subPlan.Schema() == nil || len(subPlan.Schema().Names) != 1 {
 			return fmt.Errorf("sub-select returns %d columns - expected 1", subPlanSchemaLen(subPlan))
@@ -2179,19 +2388,12 @@ func walkPrepareExists(e ast.Expr, cat *analyzer.Catalog, mainPgr pager.Pager, a
 		v.Eval = exec.CompileScalarSubqueryEval(subPlan)
 		return nil
 	case *ast.InSubqueryExpr:
-		if v.Analyzed == nil || outer != nil {
-			subAnalyzed, err := analyzer.AnalyzeQueryOuter(v.Query, cat, outer)
-			_ = subAnalyzed
-			_ = err
-			if err != nil {
-				return fmt.Errorf("driver: in IN subquery: %w", err)
-			}
-			v.Analyzed = subAnalyzed
+		if err := walkPrepareExists(v.Expr, cat, mainPgr, attached, params, outer); err != nil {
+			return err
 		}
-		subA := v.Analyzed.(*analyzer.Analyzed)
-		subPlan, err := buildPlan(mainPgr, attached, subA, params, nil)
+		subPlan, err := prepareSubqueryPlan(v.Query, &v.Analyzed, "IN", cat, mainPgr, attached, params, outer)
 		if err != nil {
-			return fmt.Errorf("driver: building IN sub-plan: %w", err)
+			return err
 		}
 		if subPlan.Schema() == nil || len(subPlan.Schema().Names) != 1 {
 			return fmt.Errorf("sub-select returns %d columns - expected 1", subPlanSchemaLen(subPlan))
@@ -2222,6 +2424,14 @@ func walkPrepareExists(e ast.Expr, cat *analyzer.Catalog, mainPgr pager.Pager, a
 			}
 		}
 		return nil
+	case *ast.BetweenExpr:
+		if err := walkPrepareExists(v.Expr, cat, mainPgr, attached, params, outer); err != nil {
+			return err
+		}
+		if err := walkPrepareExists(v.Lower, cat, mainPgr, attached, params, outer); err != nil {
+			return err
+		}
+		return walkPrepareExists(v.Upper, cat, mainPgr, attached, params, outer)
 	case *ast.LikeExpr:
 		if err := walkPrepareExists(v.Expr, cat, mainPgr, attached, params, outer); err != nil {
 			return err
@@ -2230,9 +2440,26 @@ func walkPrepareExists(e ast.Expr, cat *analyzer.Catalog, mainPgr pager.Pager, a
 			return err
 		}
 		return walkPrepareExists(v.Escape, cat, mainPgr, attached, params, outer)
+	case *ast.MatchExpr:
+		if err := walkPrepareExists(v.Expr, cat, mainPgr, attached, params, outer); err != nil {
+			return err
+		}
+		return walkPrepareExists(v.Pattern, cat, mainPgr, attached, params, outer)
 	case *ast.ParenExpr:
 		return walkPrepareExists(v.Expr, cat, mainPgr, attached, params, outer)
+	case *ast.CollateExpr:
+		return walkPrepareExists(v.Expr, cat, mainPgr, attached, params, outer)
+	case *ast.RowExpr:
+		for _, x := range v.Values {
+			if err := walkPrepareExists(x, cat, mainPgr, attached, params, outer); err != nil {
+				return err
+			}
+		}
+		return nil
 	case *ast.CaseExpr:
+		if err := walkPrepareExists(v.CaseExpr, cat, mainPgr, attached, params, outer); err != nil {
+			return err
+		}
 		for i := range v.Whens {
 			if err := walkPrepareExists(v.Whens[i].When, cat, mainPgr, attached, params, outer); err != nil {
 				return err
@@ -2241,14 +2468,31 @@ func walkPrepareExists(e ast.Expr, cat *analyzer.Catalog, mainPgr pager.Pager, a
 				return err
 			}
 		}
-		if v.Else != nil {
-			return walkPrepareExists(v.Else, cat, mainPgr, attached, params, outer)
-		}
-		return nil
+		return walkPrepareExists(v.Else, cat, mainPgr, attached, params, outer)
 	case *ast.FuncCall:
 		for _, a := range v.Args {
 			if err := walkPrepareExists(a, cat, mainPgr, attached, params, outer); err != nil {
 				return err
+			}
+		}
+		if err := walkPrepareExists(v.Filter, cat, mainPgr, attached, params, outer); err != nil {
+			return err
+		}
+		for _, ot := range v.OrderBy {
+			if err := walkPrepareExists(ot.Expr, cat, mainPgr, attached, params, outer); err != nil {
+				return err
+			}
+		}
+		if v.Over != nil {
+			for _, p := range v.Over.PartitionBy {
+				if err := walkPrepareExists(p, cat, mainPgr, attached, params, outer); err != nil {
+					return err
+				}
+			}
+			for _, ot := range v.Over.OrderBy {
+				if err := walkPrepareExists(ot.Expr, cat, mainPgr, attached, params, outer); err != nil {
+					return err
+				}
 			}
 		}
 		return nil
@@ -2282,6 +2526,8 @@ func walkJoinOnExists(fi ast.FromItem, cat *analyzer.Catalog, mainPgr pager.Page
 		if v.Right != nil {
 			return walkJoinOnExists(v.Right, cat, mainPgr, attached, params, outer)
 		}
+	case *ast.ParenJoinRef:
+		return walkJoinOnExists(v.Inner, cat, mainPgr, attached, params, outer)
 	}
 	return nil
 }

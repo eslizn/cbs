@@ -56,15 +56,19 @@ func (m *jsonEachModule) OpenFunc(ctx context.Context, args []format.Value) (vta
 		return nil, errors.New("malformed JSON")
 	}
 	rootPath := "$"
-	if len(args) >= 2 && args[1].Kind != format.ValueNull {
-		rootPath = string(args[1].Bytes)
+	var elems []jsonbPathElem
+	if len(args) >= 2 {
+		if args[1].Kind == format.ValueNull {
+			return &jsonEachCursor{}, nil // zero rows
+		}
+		rootPath = valueToText(args[1])
 	}
 	root := 0
 	if rootPath != "$" {
 		if len(rootPath) == 0 || rootPath[0] != '$' {
 			return nil, fmt.Errorf("bad JSON path: '%s'", rootPath)
 		}
-		elems, err := jsonbParsePath(rootPath[1:])
+		elems, err = jsonbParsePath(rootPath[1:])
 		if err != nil {
 			return nil, fmt.Errorf("bad JSON path: '%s'", rootPath)
 		}
@@ -80,25 +84,8 @@ func (m *jsonEachModule) OpenFunc(ctx context.Context, args []format.Value) (vta
 
 	cur := &jsonEachCursor{blob: blob, blobMode: m.blob, rootPath: rootPath, root: root}
 	if m.tree {
-		// The root row's key is the path tail ("$.a[1]" -> "a[1]"), or
-		// NULL without a path.
-		rootKey := format.Value{Kind: format.ValueNull}
-		if rootPath != "$" {
-			tail := rootPath[1:]
-			if len(tail) > 0 && tail[0] == '.' {
-				tail = tail[1:]
-			}
-			if len(tail) > 0 && tail[0] == '[' && tail[len(tail)-1] == ']' {
-				if idx, err := strconv.ParseInt(tail[1:len(tail)-1], 10, 64); err == nil {
-					rootKey = format.Value{Kind: format.ValueInt, Int: idx}
-				} else {
-					rootKey = format.Value{Kind: format.ValueText, Bytes: []byte(tail)}
-				}
-			} else {
-				rootKey = format.Value{Kind: format.ValueText, Bytes: []byte(tail)}
-			}
-		}
-		cur.rows = cur.walkTree(root, int64(root), rootPath, "$", -1, rootKey)
+		rootKey, rootParent := jsonTreeRootKeyAndParent(rootPath, elems)
+		cur.rows = cur.walkTree(root, int64(root), rootPath, rootParent, -1, rootKey)
 	} else {
 		cur.rows = cur.walkEach(root, rootPath)
 	}
@@ -307,15 +294,112 @@ func (c *jsonEachCursor) walkTree(node int, id int64, fullkey, path string, pare
 	return rows
 }
 
+// jsonTreeRootKeyAndParent returns the (key, path) pair for the root row of
+// json_tree(doc, rootPath), matching SQLite's jsonEachOpenTree rules.
+func jsonTreeRootKeyAndParent(rootPath string, elems []jsonbPathElem) (format.Value, string) {
+	if rootPath == "$" || len(elems) == 0 {
+		return format.Value{Kind: format.ValueNull}, "$"
+	}
+	last := elems[len(elems)-1]
+	if last.kind == jsonbPathKey {
+		// Split at the '.' introducing the final key component.
+		dotPos := jsonPathLastKeyDot(rootPath)
+		parent := "$"
+		if dotPos > 0 {
+			parent = rootPath[:dotPos]
+		}
+		keyBytes := last.key
+		if !last.rawKey {
+			keyBytes = jsonbUnescapeBytes(last.key)
+		}
+		return format.Value{Kind: format.ValueText, Bytes: keyBytes}, parent
+	}
+	tail := rootPath[1:]
+	if len(tail) > 0 && tail[0] == '.' {
+		return format.Value{Kind: format.ValueText, Bytes: []byte(tail[1:])}, "$"
+	}
+	if len(tail) > 0 && tail[0] == '[' {
+		end := 1
+		for end < len(tail) && tail[end] >= '0' && tail[end] <= '9' {
+			end++
+		}
+		if end > 1 {
+			if idx, err := strconv.ParseInt(tail[1:end], 10, 64); err == nil {
+				return format.Value{Kind: format.ValueInt, Int: idx}, "$"
+			}
+		}
+	}
+	return format.Value{Kind: format.ValueText, Bytes: []byte(tail)}, "$"
+}
+
+// jsonPathLastKeyDot returns the index of the '.' starting the final key
+// component in a validated JSON path, respecting quoted keys.
+func jsonPathLastKeyDot(path string) int {
+	lastDot := -1
+	pos := 1 // skip '$'
+	for pos < len(path) {
+		switch path[pos] {
+		case '.':
+			lastDot = pos
+			pos++
+			if pos < len(path) && path[pos] == '"' {
+				pos++
+				for pos < len(path) && path[pos] != '"' {
+					if path[pos] == '\\' && pos+1 < len(path) {
+						pos += 2
+						continue
+					}
+					pos++
+				}
+				if pos < len(path) {
+					pos++
+				}
+			} else {
+				for pos < len(path) && path[pos] != '.' && path[pos] != '[' {
+					pos++
+				}
+			}
+		case '[':
+			for pos < len(path) && path[pos] != ']' {
+				pos++
+			}
+			if pos < len(path) {
+				pos++
+			}
+		default:
+			pos++
+		}
+	}
+	return lastDot
+}
+
+func jsonbUnescapeBytes(src []byte) []byte {
+	out := make([]byte, 0, len(src))
+	for i := 0; i < len(src); {
+		if src[i] == '\\' {
+			r, n := jsonUnescapeOneChar(src, i, len(src))
+			out = append(out, string(rune(r))...)
+			i += n
+			continue
+		}
+		out = append(out, src[i])
+		i++
+	}
+	return out
+}
+
 // jsonbPathName renders the path element for an object label node
 // (mirrors jsonAppendPathName: quoted when the label is not a plain
 // identifier).
 func jsonbPathName(blob []byte, labelIdx int) string {
-	_, lsz, ok := jsonbPayloadSize(blob, labelIdx)
-	if !ok {
+	ln, lsz, ok := jsonbPayloadSize(blob, labelIdx)
+	if !ok || labelIdx+ln+lsz > len(blob) {
 		return ""
 	}
-	label := blob[labelIdx+1 : labelIdx+1+lsz]
+	label := blob[labelIdx+ln : labelIdx+ln+lsz]
+	if op := blob[labelIdx] & 0x0f; op == jsonbTextJ || op == jsonbText5 {
+		label = jsonbUnescapeBytes(label)
+	}
 	needQuote := len(label) == 0 || !isAsciiAlpha(label[0])
 	if !needQuote {
 		for _, c := range label {

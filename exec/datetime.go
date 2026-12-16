@@ -533,6 +533,9 @@ func (p *sqliteDateTime) toLocaltime() {
 
 // parseModifier applies one modifier; returns ok.
 func (p *sqliteDateTime) parseModifier(z string, idx int) bool {
+	if len(z) == 0 {
+		return false
+	}
 	lower := strings.ToLower(z)
 	switch lower[0] {
 	case 'a':

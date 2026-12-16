@@ -885,12 +885,22 @@ func TestDml_ReturningWithWhere(t *testing.T) {
 	got2 := rowsToStrings(t, rows2)
 	require.Equal(t, [][]string{{"1", "updated"}}, got2)
 
-	// Row that didn't match the WHERE should return a single NULL-typed row.
+	// 0-row UPDATE / DELETE / INSERT ... RETURNING must return 0 rows (SQLite semantics).
 	rows3, err := db.QueryContext(ctx, "UPDATE t SET v='x' WHERE id=99 RETURNING id")
 	require.NoError(t, err)
 	defer rows3.Close()
 	got3 := rowsToStrings(t, rows3)
-	require.Equal(t, [][]string{{"<NULL>"}}, got3) // no rows matched → single NULL row (sqlite3 semantics)
+	require.Empty(t, got3)
+
+	rows4, err := db.QueryContext(ctx, "DELETE FROM t WHERE id=99 RETURNING id")
+	require.NoError(t, err)
+	defer rows4.Close()
+	require.Empty(t, rowsToStrings(t, rows4))
+
+	rows5, err := db.QueryContext(ctx, "INSERT INTO t(id, v) SELECT id, v FROM t WHERE id=99 RETURNING id")
+	require.NoError(t, err)
+	defer rows5.Close()
+	require.Empty(t, rowsToStrings(t, rows5))
 }
 
 // TestDml_ReturningNoWhere exercises DELETE/UPDATE RETURNING without WHERE,

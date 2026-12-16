@@ -167,11 +167,11 @@ type fts5QNode interface {
 // fts5QPhrase is one phrase: one or more tokenized terms that must
 // appear consecutively (detail=full), or just co-occur otherwise.
 type fts5QPhrase struct {
-	terms      []string
-	prefixLast bool // '*' on the last term
-	first      bool // '^' caret: anchor must be at position 0
-	cols       []int
-	query      *fts5Query
+	terms    []string
+	prefixes []bool // per-term '*' prefix flag, parallel to terms
+	first    bool   // '^' caret: anchor must be at position 0
+	cols     []int  // nil = unrestricted; non-nil empty = matches nothing
+	query    *fts5Query
 	// evaluation results
 	docs map[int64]*fts5PhraseRow
 }
@@ -224,20 +224,17 @@ type fts5QueryEval struct {
 func (p *fts5QPhrase) eval(ctx context.Context, qe *fts5QueryEval) (map[int64]struct{}, error) {
 	termPos := make([]map[int64][]uint64, len(p.terms))
 	for i, term := range p.terms {
-		positions, err := qe.loadTermPositions(ctx, term, i == len(p.terms)-1 && p.prefixLast)
+		isPrefix := i < len(p.prefixes) && p.prefixes[i]
+		positions, err := qe.loadTermPositions(ctx, term, isPrefix)
 		if err != nil {
 			return nil, err
 		}
 		termPos[i] = positions
 	}
 	docs := make(map[int64]*fts5PhraseRow)
-	if len(termPos) == 0 {
+	if len(termPos) == 0 || (p.cols != nil && len(p.cols) == 0) {
 		p.docs = docs
-		result := make(map[int64]struct{}, len(docs))
-		for rowID := range docs {
-			result[rowID] = struct{}{}
-		}
-		return result, nil
+		return make(map[int64]struct{}), nil
 	}
 	fullDetail := qe.t.detail == fts5DetailFull
 	if !fullDetail {
@@ -245,7 +242,10 @@ func (p *fts5QPhrase) eval(ctx context.Context, qe *fts5QueryEval) (map[int64]st
 		// when every term occurs in it (AND semantics), and column
 		// filters cannot be applied (documented deviation: the reference
 		// stores column info for detail=column).
-		rows := termPos[0]
+		rows := make(map[int64][]uint64, len(termPos[0]))
+		for rowID, pos := range termPos[0] {
+			rows[rowID] = pos
+		}
 		for i := 1; i < len(termPos); i++ {
 			for rowID := range rows {
 				if _, ok := termPos[i][rowID]; !ok {
@@ -326,8 +326,11 @@ func (p *fts5QPhrase) eval(ctx context.Context, qe *fts5QueryEval) (map[int64]st
 }
 
 func filterPositionsByCols(pos []uint64, cols []int) []uint64 {
-	if len(cols) == 0 {
+	if cols == nil {
 		return pos
+	}
+	if len(cols) == 0 {
+		return nil
 	}
 	var out []uint64
 	for _, p := range pos {
@@ -437,13 +440,13 @@ func applyColsetToTree(node fts5QNode, cols []int) {
 }
 
 func intersectCols(a, b []int) []int {
-	if len(a) == 0 {
+	if a == nil {
 		return b
 	}
-	if len(b) == 0 {
+	if b == nil {
 		return a
 	}
-	var out []int
+	out := make([]int, 0)
 	for _, x := range a {
 		for _, y := range b {
 			if x == y {
@@ -707,13 +710,13 @@ func (p *fts5QParser) parseNot() (fts5QNode, error) {
 	if err != nil {
 		return nil, err
 	}
-	if p.tok.kind == fts5TokNOT {
+	for p.tok.kind == fts5TokNOT {
 		if left == nil {
 			// NOT is strictly infix in the FTS5 grammar (expr NOT expr).
 			return nil, p.syntaxErr()
 		}
 		p.advance()
-		right, err := p.parseNot()
+		right, err := p.parseExprlist()
 		if err != nil {
 			return nil, err
 		}
@@ -760,7 +763,7 @@ func (p *fts5QParser) parseExprlist() (fts5QNode, error) {
 }
 
 // parseCnearset parses an optional colset COLON prefix followed by a
-// nearset (phrase, caret-phrase or NEAR cluster).
+// nearset (phrase, caret-phrase, parenthesized expr, or NEAR cluster).
 func (p *fts5QParser) parseCnearset() (fts5QNode, error) {
 	cols, hasColset, err := p.tryParseColset()
 	if err != nil {
@@ -891,7 +894,7 @@ func invertColset(cols []int, nCol int) []int {
 	for _, c := range cols {
 		in[c] = true
 	}
-	var out []int
+	out := make([]int, 0)
 	for i := 0; i < nCol; i++ {
 		if !in[i] {
 			out = append(out, i)
@@ -912,8 +915,24 @@ func dedupeCols(cols []int) []int {
 	return out
 }
 
-// parseNearset parses a phrase, a caret-phrase, or NEAR(...).
+// parseNearset parses a parenthesized expression, a phrase, a caret-phrase,
+// or NEAR(...).
 func (p *fts5QParser) parseNearset() (fts5QNode, error) {
+	if p.tok.kind == fts5TokLP {
+		p.advance()
+		child, err := p.parseExpr()
+		if err != nil {
+			return nil, err
+		}
+		if child == nil {
+			return nil, p.syntaxErr()
+		}
+		if p.tok.kind != fts5TokRP {
+			return nil, p.syntaxErr()
+		}
+		p.advance()
+		return child, nil
+	}
 	if p.tok.kind == fts5TokCaret {
 		p.advance()
 		ph, err := p.parsePhrase()
@@ -922,6 +941,7 @@ func (p *fts5QParser) parseNearset() (fts5QNode, error) {
 		}
 		if ph != nil {
 			ph.first = true
+			p.query.phrases = append(p.query.phrases, ph)
 		}
 		return ph, nil
 	}
@@ -1007,13 +1027,13 @@ func allDigits(s string) bool {
 }
 
 // parsePhrase parses STRING star_opt (PLUS STRING star_opt)*. Every
-// STRING is tokenized; the resulting tokens become phrase terms.
+// STRING is tokenized; the resulting tokens become phrase terms, with
+// per-term prefix flags for any trailing '*'.
 func (p *fts5QParser) parsePhrase() (*fts5QPhrase, error) {
 	if p.tok.kind != fts5TokString {
 		return nil, p.syntaxErr()
 	}
 	ph := &fts5QPhrase{}
-	first := true
 	for {
 		text := fts5Dequote(p.tok.text)
 		p.advance()
@@ -1023,14 +1043,9 @@ func (p *fts5QParser) parsePhrase() (*fts5QPhrase, error) {
 			p.advance()
 		}
 		toks := p.tokTok.tokenize(text, 0)
-		for _, tk := range toks {
+		for i, tk := range toks {
 			ph.terms = append(ph.terms, tk.text)
-		}
-		if star {
-			ph.prefixLast = true
-		}
-		if !first && ph.prefixLast {
-			// star applies to the last term of the phrase; keep it.
+			ph.prefixes = append(ph.prefixes, star && i == len(toks)-1)
 		}
 		if p.tok.kind != fts5TokPlus {
 			break
@@ -1039,7 +1054,6 @@ func (p *fts5QParser) parsePhrase() (*fts5QPhrase, error) {
 		if p.tok.kind != fts5TokString {
 			return nil, p.syntaxErr()
 		}
-		first = false
 	}
 	return ph, nil
 }
@@ -1244,14 +1258,19 @@ func (s *FTSMatchState) rowText(ctx context.Context, rowID int64, col int) (stri
 	if s.t == nil || col < 0 || col >= len(s.Cols) {
 		return "", false, nil
 	}
-	if s.t.content != fts5ContentNormal && s.t.content != fts5ContentUnindexed {
+	s.t.mu.Lock()
+	contentMode := s.t.content
+	store := s.t.store
+	name := s.t.name
+	s.t.mu.Unlock()
+	if (contentMode != fts5ContentNormal && contentMode != fts5ContentUnindexed) || store == nil {
 		return "", false, nil
 	}
-	root, ok := s.t.store.ShadowRoot(s.t.name + "_content")
+	root, ok := store.ShadowRoot(name + "_content")
 	if !ok {
 		return "", false, nil
 	}
-	rec, found, err := readFTS5ContentRow(ctx, s.t.store.ReadHandle(), root, rowID)
+	rec, found, err := readFTS5ContentRow(ctx, store.ReadHandle(), root, rowID)
 	if err != nil || !found {
 		return "", false, err
 	}
@@ -1410,6 +1429,7 @@ func (s *FTSMatchState) Snippet(ctx context.Context, rowID int64, col int, open,
 	bestStart := 0
 	bestCol := iBestCol
 	bestSize := 0
+	doc := s.Docs[rowID]
 	for c := 0; c < nCol; c++ {
 		if col >= 0 && col != c {
 			continue
@@ -1422,30 +1442,20 @@ func (s *FTSMatchState) Snippet(ctx context.Context, rowID int64, col int, open,
 			continue
 		}
 		tokens := s.tok.tokenize(text, c)
-		doc := s.Docs[rowID]
-		nDocsize := 0
-		if doc != nil && doc.D > 0 {
-			// Per-column size is not tracked in FTSMatchDoc; the window
-			// clamp uses the total row size when the column size is
-			// unknown. The per-column size is re-tokenized below.
-			_ = nDocsize
-		}
-		nDocsize = len(tokens)
+		nDocsize := len(tokens)
 		starts := sentenceStarts(text, tokens)
 		// Score a window around every instance in this column, plus each
 		// sentence start, exactly like the reference.
 		var candidates []int
-		for pi, phrase := range s.phrases {
-			size := len(phrase.terms)
-			if size == 0 {
-				size = 1
-			}
-			if pi >= len(doc.Phrases) {
-				continue
-			}
-			for _, anchor := range doc.Phrases[pi] {
-				if int(anchor>>32) == c {
-					candidates = append(candidates, int(anchor&0xffffffff))
+		if doc != nil {
+			for pi := range s.phrases {
+				if pi >= len(doc.Phrases) {
+					continue
+				}
+				for _, anchor := range doc.Phrases[pi] {
+					if int(anchor>>32) == c {
+						candidates = append(candidates, int(anchor&0xffffffff))
+					}
 				}
 			}
 		}
@@ -1494,7 +1504,7 @@ func (s *FTSMatchState) Snippet(ctx context.Context, rowID int64, col int, open,
 	if bestSize == 0 {
 		bestSize = len(tokens)
 	}
-	if bestStart > bestSize {
+	if bestStart < 0 || bestStart > bestSize {
 		bestStart = 0
 	}
 	rangeEnd := bestStart + nToken - 1
@@ -1513,7 +1523,12 @@ func (s *FTSMatchState) Snippet(ctx context.Context, rowID int64, col int, open,
 		if tok.pos > rangeEnd {
 			break
 		}
-		inRange = true
+		if !inRange {
+			inRange = true
+			if bestStart > 0 {
+				prevEnd = tok.start
+			}
+		}
 		for si < len(spans) && tok.pos > spans[si].end {
 			si++
 		}
@@ -1546,6 +1561,7 @@ func (s *FTSMatchState) Snippet(ctx context.Context, rowID int64, col int, open,
 // ---- query eval helpers ----
 
 // loadAverages fills nRow and avgdl from the _data averages record.
+// Callers must hold t.mu.
 func (t *FTS5Table) loadAverages(ctx context.Context, s *FTSMatchState) error {
 	root, ok := t.store.ShadowRoot(t.name + "_data")
 	if !ok {
@@ -1576,6 +1592,7 @@ func (t *FTS5Table) loadAverages(ctx context.Context, s *FTSMatchState) error {
 // then behave like the reference without a MATCH predicate (bm25()
 // scores 0, highlight()/snippet() return the stored text unchanged)
 // while the rank hidden column stays NULL because Query is empty.
+// Callers must hold t.mu.
 func (t *FTS5Table) newFTSMatchStateEmpty(ctx context.Context) (*FTSMatchState, error) {
 	s := &FTSMatchState{
 		TableName: t.name,
@@ -1598,8 +1615,13 @@ func (t *FTS5Table) newFTSMatchStateEmpty(ctx context.Context) (*FTSMatchState, 
 // returning the parsed query, the final rowid set and the per-phrase
 // doclists. iCol is the implicit column filter (-1 for none).
 func (t *FTS5Table) evalMatchQuery(ctx context.Context, pattern string, iCol int) (*fts5Query, map[int64]struct{}, error) {
-	tok := newFTS5Tokenizer(t.tokenizer)
-	q, err := parseFTS5Query(pattern, t.cols, iCol, tok, t.detail)
+	t.mu.Lock()
+	tokenizerSpec := t.tokenizer
+	cols := append([]string(nil), t.cols...)
+	detail := t.detail
+	t.mu.Unlock()
+	tok := newFTS5Tokenizer(tokenizerSpec)
+	q, err := parseFTS5Query(pattern, cols, iCol, tok, detail)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1615,6 +1637,8 @@ func (t *FTS5Table) evalMatchQuery(ctx context.Context, pattern string, iCol int
 // newFTSMatchState evaluates pattern (already parsed) and builds the
 // shared per-statement match state.
 func (t *FTS5Table) newFTSMatchState(ctx context.Context, q *fts5Query) (*FTSMatchState, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	tok := newFTS5Tokenizer(t.tokenizer)
 	s := &FTSMatchState{
 		TableName: t.name,

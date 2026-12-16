@@ -26,9 +26,9 @@ func fts5PorterStem(token string) string {
 
 	// Step 1b.
 	if fts5PorterStep1B(buf[:n], &n) {
-		if !fts5PorterStep1B2(buf[:n], &n) {
+		if !fts5PorterStep1B2(buf[:n], &n) && n > 0 {
 			c := buf[n-1]
-			if !fts5PorterIsVowel(c, false) && c != 'l' && c != 's' && c != 'z' && c == buf[n-2] {
+			if n >= 2 && !fts5PorterIsVowel(c, false) && c != 'l' && c != 's' && c != 'z' && c == buf[n-2] {
 				n--
 			} else if fts5Porter_MEq1(buf[:n], n) && fts5Porter_Ostar(buf[:n], n) {
 				buf[n] = 'e'
@@ -38,7 +38,7 @@ func fts5PorterStem(token string) string {
 	}
 
 	// Step 1c.
-	if buf[n-1] == 'y' && fts5Porter_Vowel(buf[:n-1], n-1) {
+	if n > 0 && buf[n-1] == 'y' && fts5Porter_Vowel(buf[:n-1], n-1) {
 		buf[n-1] = 'i'
 	}
 
@@ -48,7 +48,7 @@ func fts5PorterStem(token string) string {
 	fts5PorterStep4(buf[:n], &n)
 
 	// Step 5a.
-	if buf[n-1] == 'e' {
+	if n > 0 && buf[n-1] == 'e' {
 		if fts5Porter_MGt1(buf[:n-1], n-1) || (fts5Porter_MEq1(buf[:n-1], n-1) && !fts5Porter_Ostar(buf[:n-1], n-1)) {
 			n--
 		}
@@ -109,7 +109,7 @@ func fts5Porter_MEq1(z []byte, n int) bool {
 // porter rule condition: (*o) — ends in consonant-vowel-consonant with a
 // final consonant other than w, x or y.
 func fts5Porter_Ostar(z []byte, n int) bool {
-	if z[n-1] == 'w' || z[n-1] == 'x' || z[n-1] == 'y' {
+	if n < 3 || z[n-1] == 'w' || z[n-1] == 'x' || z[n-1] == 'y' {
 		return false
 	}
 	mask := 0
@@ -126,7 +126,7 @@ func fts5Porter_Ostar(z []byte, n int) bool {
 
 // porter rule condition: (m > 1 and (*S or *T))
 func fts5Porter_MGt1_and_S_or_T(z []byte, n int) bool {
-	return (z[n-1] == 's' || z[n-1] == 't') && fts5Porter_MGt1(z, n)
+	return n > 0 && (z[n-1] == 's' || z[n-1] == 't') && fts5Porter_MGt1(z, n)
 }
 
 // porter rule condition: (*v*)
@@ -143,6 +143,9 @@ func fts5Porter_Vowel(z []byte, n int) bool {
 // Returns true when a substitution removed a suffix (step 1b2 follows).
 func fts5PorterStep1B(buf []byte, pn *int) bool {
 	n := *pn
+	if n < 2 {
+		return false
+	}
 	switch buf[n-2] {
 	case 'e':
 		if n > 3 && string(buf[n-3:n]) == "eed" {
@@ -170,6 +173,9 @@ func fts5PorterStep1B(buf []byte, pn *int) bool {
 // fts5PorterStep1B2: AT -> ATE, BL -> BLE, IZ -> IZE.
 func fts5PorterStep1B2(buf []byte, pn *int) bool {
 	n := *pn
+	if n < 2 {
+		return false
+	}
 	switch buf[n-2] {
 	case 'a':
 		if n > 2 && string(buf[n-2:n]) == "at" {
@@ -196,6 +202,9 @@ func fts5PorterStep1B2(buf []byte, pn *int) bool {
 // fts5PorterStep2 replaces step-2 suffixes when (m > 0).
 func fts5PorterStep2(buf []byte, pn *int) {
 	n := *pn
+	if n < 2 {
+		return
+	}
 	switch buf[n-2] {
 	case 'a':
 		if n > 7 && string(buf[n-7:n]) == "ational" {
@@ -321,6 +330,9 @@ func fts5PorterStep2(buf []byte, pn *int) {
 // fts5PorterStep3 replaces step-3 suffixes when (m > 0).
 func fts5PorterStep3(buf []byte, pn *int) {
 	n := *pn
+	if n < 2 {
+		return
+	}
 	switch buf[n-2] {
 	case 'a':
 		if n > 4 && string(buf[n-4:n]) == "ical" {
@@ -372,6 +384,9 @@ func fts5PorterStep3(buf []byte, pn *int) {
 // fts5PorterStep4 removes step-4 suffixes when (m > 1).
 func fts5PorterStep4(buf []byte, pn *int) {
 	n := *pn
+	if n < 2 {
+		return
+	}
 	switch buf[n-2] {
 	case 'a':
 		if n > 2 && string(buf[n-2:n]) == "al" {

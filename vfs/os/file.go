@@ -72,7 +72,7 @@ func (v *VFS) Open(ctx context.Context, name string, flags vfs.OpenFlags) (vfs.F
 	f := &File{
 		path:          path,
 		writeFd:       writeFd,
-		osFlags:       osFlags,
+		osFlags:       osFlags &^ os.O_EXCL,
 		readOnly:      flags&vfs.OpenReadOnly != 0 && flags&vfs.OpenReadWrite == 0,
 		maxFD:         v.maxFDs(),
 		deleteOnClose: flags&vfs.OpenDeleteOnClose != 0,
@@ -135,15 +135,15 @@ func (v *VFS) CurrentTimeNanos() int64 {
 // File is the per-file handle.
 type File struct {
 	path string
-	// osFlags is the flags the writer fd was opened with, kept so the file
-	// can be transparently reopened when another process replaces it (e.g.
-	// a WAL checkpoint that deletes and recreates the log).
+	// osFlags is the flags the writer fd was opened with (minus O_EXCL), kept so
+	// the file can be transparently reopened when another process replaces it.
 	osFlags int
 
-	poolMu sync.Mutex
-	pool   []*os.File // idle reader fds
-	nOut   int32      // currently borrowed reader fds (atomic for cheap reads)
-	maxFD  int
+	poolMu  sync.Mutex
+	pool    []*os.File // idle reader fds
+	poolGen uint64     // incremented on Reopen so stale-inode fds are not re-pooled
+	nOut    int32      // currently borrowed reader fds (atomic for cheap reads)
+	maxFD   int
 
 	writeMu  sync.Mutex
 	writeFd  *os.File
@@ -151,14 +151,18 @@ type File struct {
 
 	lockMu    sync.Mutex
 	lockLevel vfs.LockLevel
+	lockKey   [2]uint64
+	lockEnt   *lockEntry
 
 	closed        atomic.Bool
+	cleaned       atomic.Bool
 	deleteOnClose bool
 }
 
 // Close releases all fds and (if requested) deletes the file.
 func (f *File) Close() error {
-	if !f.closed.CompareAndSwap(false, true) {
+	f.closed.Store(true)
+	if !f.cleaned.CompareAndSwap(false, true) {
 		return nil
 	}
 
@@ -192,25 +196,26 @@ func (f *File) Close() error {
 	return firstErr
 }
 
-// borrowReader returns an idle fd from the pool, opening a new one if the
-// pool is empty and the cap allows. Otherwise blocks until one is returned
-// or ctx is cancelled.
-func (f *File) borrowReader(ctx context.Context) (*os.File, error) {
+// borrowReader returns an idle fd from the pool (with its pool generation),
+// opening a new one if the pool is empty and the cap allows. Otherwise blocks
+// until one is returned or ctx is cancelled.
+func (f *File) borrowReader(ctx context.Context) (*os.File, uint64, error) {
 	for {
 		if f.closed.Load() {
-			return nil, vfs.ErrFileClosed
+			return nil, 0, vfs.ErrFileClosed
 		}
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 
 		f.poolMu.Lock()
+		gen := f.poolGen
 		if n := len(f.pool); n > 0 {
 			fd := f.pool[n-1]
 			f.pool = f.pool[:n-1]
 			atomic.AddInt32(&f.nOut, 1)
 			f.poolMu.Unlock()
-			return fd, nil
+			return fd, gen, nil
 		}
 		out := atomic.LoadInt32(&f.nOut)
 		if int(out) < f.maxFD {
@@ -219,9 +224,9 @@ func (f *File) borrowReader(ctx context.Context) (*os.File, error) {
 			fd, err := os.OpenFile(f.path, os.O_RDONLY, 0)
 			if err != nil {
 				atomic.AddInt32(&f.nOut, -1)
-				return nil, err
+				return nil, 0, err
 			}
-			return fd, nil
+			return fd, gen, nil
 		}
 		f.poolMu.Unlock()
 
@@ -229,18 +234,19 @@ func (f *File) borrowReader(ctx context.Context) (*os.File, error) {
 		// simple; under sustained pressure callers should raise MaxOpenFDs.
 		select {
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return nil, 0, ctx.Err()
 		case <-time.After(time.Millisecond):
 		}
 	}
 }
 
-// returnReader puts a healthy fd back in the pool.
-func (f *File) returnReader(fd *os.File) {
+// returnReader puts a healthy fd back in the pool if it still belongs to the
+// current inode generation and the file is open.
+func (f *File) returnReader(fd *os.File, gen uint64) {
 	f.poolMu.Lock()
 	defer f.poolMu.Unlock()
 	atomic.AddInt32(&f.nOut, -1)
-	if f.closed.Load() {
+	if f.closed.Load() || gen != f.poolGen {
 		_ = fd.Close()
 		return
 	}

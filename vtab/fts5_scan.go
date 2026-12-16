@@ -2,6 +2,7 @@ package vtab
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/eslizn/cbs/engine/btree"
 	"github.com/eslizn/cbs/engine/format"
@@ -14,7 +15,7 @@ func (t *FTS5Table) Open(ctx context.Context) (Cursor, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.store == nil {
-		return nil, nil
+		return nil, fmt.Errorf("vtab: fts5 %q: no store", t.name)
 	}
 	if err := t.ensureLoadedLocked(ctx); err != nil {
 		return nil, err
@@ -30,13 +31,13 @@ func (t *FTS5Table) Open(ctx context.Context) (Cursor, error) {
 	if t.content == fts5ContentNormal || t.content == fts5ContentUnindexed {
 		root, ok := t.store.ShadowRoot(t.name + "_content")
 		if !ok {
-			return nil, nil
+			return nil, fmt.Errorf("vtab: fts5 %q: %s_content shadow table not found", t.name, t.name)
 		}
 		c.contentRoot = root
 	} else if t.columnsize {
 		root, ok := t.store.ShadowRoot(t.name + "_docsize")
 		if !ok {
-			return nil, nil
+			return nil, fmt.Errorf("vtab: fts5 %q: %s_docsize shadow table not found", t.name, t.name)
 		}
 		c.docsizeRoot = root
 	}

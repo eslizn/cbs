@@ -95,35 +95,15 @@ func (b *Backend) CallCount(method string) int {
 	return b.callNums[method]
 }
 
-func (b *Backend) nextCall(method string) int {
+func (b *Backend) maybeInject(method string) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.callNums[method]++
 	n := b.callNums[method]
-	// Check all matching rules.
 	for _, r := range b.rules {
 		if r.method == method && r.callN == n {
-			return -1 // signal fault
-		}
-	}
-	return n
-}
-
-func (b *Backend) injectError(method string) error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	for _, r := range b.rules {
-		if r.method == method && r.callN == b.callNums[method] {
-			// Wrap so callers can use errors.Is.
 			return r.err
 		}
-	}
-	return nil
-}
-
-func (b *Backend) maybeInject(method string) error {
-	if b.nextCall(method) == -1 {
-		return b.injectError(method)
 	}
 	return nil
 }
@@ -158,11 +138,11 @@ func (b *Backend) GetIfNoneMatch(ctx context.Context, key string, ifNoneMatch ba
 // Put with optional fault injection.
 func (b *Backend) Put(ctx context.Context, key string, body io.Reader, opts backend.PutOptions) (backend.ETag, error) {
 	if err := b.maybeInject("Put"); err != nil {
+		// Ensure body is consumed on inject path (caller may rely on it).
+		if body != nil {
+			_, _ = io.Copy(io.Discard, body)
+		}
 		return "", err
-	}
-	// Ensure body is consumed on inject path (caller may rely on it).
-	if body != nil {
-		_, _ = io.Copy(io.Discard, body)
 	}
 	return b.inner.Put(ctx, key, body, opts)
 }

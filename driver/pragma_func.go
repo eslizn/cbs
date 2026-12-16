@@ -187,11 +187,6 @@ func pragmaIndexListRows(table *analyzer.Table) [][]driver.Value {
 	if table == nil {
 		return rows
 	}
-	// WITHOUT ROWID tables always declare a primary key and expose its
-	// autoindex.
-	if table.WithoutRowID {
-		rows = append(rows, []driver.Value{int64(0), "sqlite_autoindex_" + table.Name + "_1", int64(1), "pk", int64(0)})
-	}
 	// SQLite exposes the most recently created index first, including
 	// implicit indexes that predate later explicit ones.
 	for i := len(table.Indexes) - 1; i >= 0; i-- {
@@ -204,7 +199,12 @@ func pragmaIndexListRows(table *analyzer.Table) [][]driver.Value {
 		if index.Where != nil {
 			partial = 1
 		}
-		rows = append(rows, []driver.Value{int64(len(table.Indexes) - 1 - i), index.Name, boolToInt64(index.Unique), origin, partial})
+		rows = append(rows, []driver.Value{int64(len(rows)), index.Name, boolToInt64(index.Unique), origin, partial})
+	}
+	// WITHOUT ROWID tables always declare a primary key and expose its
+	// autoindex after explicit indexes with sequential seq numbering.
+	if table.WithoutRowID {
+		rows = append(rows, []driver.Value{int64(len(rows)), "sqlite_autoindex_" + table.Name + "_1", int64(1), "pk", int64(0)})
 	}
 	return rows
 }
@@ -222,12 +222,16 @@ func pragmaForeignKeyListRows(cat *analyzer.Catalog, table *analyzer.Table) [][]
 			continue
 		}
 		parentColumns := constraint.FCols
-		if len(parentColumns) == 0 {
+		if len(parentColumns) == 0 && cat != nil {
 			parent := cat.Lookup(constraint.FTable)
 			if parent != nil {
-				for _, column := range parent.Columns {
-					if column.PrimaryKey {
-						parentColumns = append(parentColumns, column.Name)
+				ordinals := tablePrimaryKeyOrdinals(parent)
+				for pos := 1; pos <= len(ordinals); pos++ {
+					for i, ordinal := range ordinals {
+						if int(ordinal) == pos && i < len(parent.Columns) {
+							parentColumns = append(parentColumns, parent.Columns[i].Name)
+							break
+						}
 					}
 				}
 			}
@@ -252,6 +256,9 @@ func pragmaForeignKeyListRows(cat *analyzer.Catalog, table *analyzer.Table) [][]
 // an index found by name anywhere in the catalog.
 func pragmaIndexInfoRows(cat *analyzer.Catalog, name string, xinfo bool) [][]driver.Value {
 	var index *analyzer.Index
+	if cat == nil {
+		return make([][]driver.Value, 0)
+	}
 	for _, table := range cat.Tables() {
 		for _, candidate := range table.Indexes {
 			if strings.EqualFold(candidate.Name, name) {
@@ -283,6 +290,10 @@ func pragmaIndexInfoRows(cat *analyzer.Catalog, name string, xinfo bool) [][]dri
 		if index != nil {
 			table := cat.Lookup(index.Table)
 			for seq, ordinal := range index.Columns {
+				if seq < len(index.Keys) && index.Keys[seq].Column == "" && index.Keys[seq].Expr != nil {
+					rows = append(rows, []driver.Value{int64(seq), int64(-2), nil})
+					continue
+				}
 				if table != nil && ordinal >= 0 && ordinal < len(table.Columns) {
 					rows = append(rows, []driver.Value{int64(seq), int64(ordinal), table.Columns[ordinal].Name})
 				}

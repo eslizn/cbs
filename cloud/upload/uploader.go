@@ -249,6 +249,7 @@ func (u *Uploader) Commit(ctx context.Context, in *CommitInput) (*CommitOutput, 
 	}
 	tdb.BlocksOrig = cur
 	tdb.Version++
+	appendRetiredBlocks(newM, db.BlocksOrig, time.Now())
 
 	// Encode + PutIfMatch + tombstone. On 412 we reload + rebase up to
 	// RetryConfig.MaxAttempts.
@@ -371,11 +372,15 @@ func (u *Uploader) putManifestWithRebase(ctx context.Context, m0, m1 *manifest.M
 func (u *Uploader) sleepBackoff(ctx context.Context, attempt int) error {
 	base := u.Retry.base()
 	max := u.Retry.maxBackoff()
-	delay := base << attempt
-	if delay > max {
-		delay = max
+	delay := base
+	for i := 0; i < attempt && delay < max; i++ {
+		if delay > max/2 {
+			delay = max
+			break
+		}
+		delay *= 2
 	}
-	jitter := delay
+	var jitter time.Duration
 	if u.Retry.rng != nil {
 		jitter = time.Duration(u.Retry.rng.Int63n(int64(base)))
 	} else {
@@ -447,7 +452,7 @@ func chooseOrGenerateID(content []byte, existing *contentIndex, nameBytes int) (
 }
 
 // contentIndex is a tiny in-memory map of MD5(content)->BlockID built from
-// the manifest's existing blocks.
+// the manifest's existing live blocks.
 type contentIndex struct {
 	byMD5 map[[16]byte]manifest.BlockID
 	byKey map[string]struct{}
@@ -457,16 +462,31 @@ func buildContentIndex(m *manifest.Manifest) *contentIndex {
 	// We don't actually have the block contents here -- only their IDs. The
 	// MD5 prefix of an ID *is* MD5(content) for nameBytes>=24, so we can map
 	// id[:16] -> id directly without fetching from backend.
+	// Exclude Deleted DBs and blocks scheduled in DelBlocks so new writes
+	// never deduplicate against blocks cleanup may delete.
+	pendingDel := make(map[string]struct{}, len(m.DelBlocks))
+	for _, gc := range m.DelBlocks {
+		if gc.BlockID != nil {
+			pendingDel[gc.BlockID.String()] = struct{}{}
+		}
+	}
 	idx := &contentIndex{
 		byMD5: make(map[[16]byte]manifest.BlockID),
 		byKey: make(map[string]struct{}),
 	}
 	for di := range m.DBs {
+		if m.DBs[di].Deleted {
+			continue
+		}
 		for _, id := range m.DBs[di].BlocksOrig {
 			if id == nil {
 				continue
 			}
-			idx.byKey[id.String()] = struct{}{}
+			key := id.String()
+			if _, deleting := pendingDel[key]; deleting {
+				continue
+			}
+			idx.byKey[key] = struct{}{}
 			if len(id) >= 16 {
 				var k [16]byte
 				copy(k[:], id[:16])
@@ -477,6 +497,48 @@ func buildContentIndex(m *manifest.Manifest) *contentIndex {
 		}
 	}
 	return idx
+}
+
+// appendRetiredBlocks adds any block IDs from oldBlocks that are no longer
+// referenced by any live (non-deleted) database in m and not already queued in
+// m.DelBlocks, stamping them with now for two-phase GC grace-period handling.
+func appendRetiredBlocks(m *manifest.Manifest, oldBlocks []manifest.BlockID, now time.Time) {
+	if len(oldBlocks) == 0 {
+		return
+	}
+	live := make(map[string]struct{})
+	for di := range m.DBs {
+		if m.DBs[di].Deleted {
+			continue
+		}
+		for _, id := range m.DBs[di].BlocksOrig {
+			if len(id) > 0 {
+				live[id.String()] = struct{}{}
+			}
+		}
+	}
+	pending := make(map[string]struct{}, len(m.DelBlocks))
+	for _, gc := range m.DelBlocks {
+		pending[gc.BlockID.String()] = struct{}{}
+	}
+	nowMs := uint64(now.UnixMilli())
+	for _, oldID := range oldBlocks {
+		if len(oldID) == 0 {
+			continue
+		}
+		key := oldID.String()
+		if _, alive := live[key]; alive {
+			continue
+		}
+		if _, queued := pending[key]; queued {
+			continue
+		}
+		m.DelBlocks = append(m.DelBlocks, manifest.GCEntry{
+			BlockID: append(manifest.BlockID(nil), oldID...),
+			Time:    nowMs,
+		})
+		pending[key] = struct{}{}
+	}
 }
 
 func (c *contentIndex) has(id manifest.BlockID) bool {

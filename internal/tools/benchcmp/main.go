@@ -13,6 +13,7 @@ import (
 
 type benchmark struct {
 	name string
+	dir  string
 	pkg  string
 	args []string
 }
@@ -30,8 +31,8 @@ func main() {
 	}
 	benchmarks := []benchmark{
 		{name: "cbs", pkg: "./driver/", args: []string{"-tags", "cbs", "-bench", "BenchmarkCBS"}},
-		{name: "modernc", pkg: "./benchcmp/modernc/", args: []string{"-bench", "BenchmarkModernc"}},
-		{name: "ncruces", pkg: "./benchcmp/ncruces/", args: []string{"-bench", "BenchmarkNcruces"}},
+		{name: "modernc", dir: "benchcmp", pkg: "./modernc/", args: []string{"-bench", "BenchmarkModernc"}},
+		{name: "ncruces", dir: "benchcmp", pkg: "./ncruces/", args: []string{"-bench", "BenchmarkNcruces"}},
 	}
 	for _, bench := range benchmarks {
 		path := filepath.Join(*output, bench.name+".txt")
@@ -43,6 +44,9 @@ func main() {
 		args = append(args, bench.args...)
 		args = append(args, "-benchtime="+*benchtime, fmt.Sprintf("-count=%d", *count), bench.pkg)
 		cmd := exec.Command("go", args...)
+		if bench.dir != "" {
+			cmd.Dir = bench.dir
+		}
 		cmd.Stdout = io.MultiWriter(os.Stdout, file)
 		cmd.Stderr = io.MultiWriter(os.Stderr, file)
 		fmt.Printf("=== %s (%s, %d sample(s)) ===\n", bench.name, *benchtime, *count)

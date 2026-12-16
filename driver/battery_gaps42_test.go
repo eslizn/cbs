@@ -226,7 +226,7 @@ func TestBattery42_WithoutRowIDReindexAnalyze(t *testing.T) {
 		"ANALYZE w_b",
 	)
 	batteryVal(t, db, "SELECT a FROM w WHERE b = 'q'", int64(2))
-	batteryVal(t, db, "SELECT count(*) FROM sqlite_stat1 WHERE tbl = 'w'", int64(1))
+	batteryVal(t, db, "SELECT count(*) FROM sqlite_stat1 WHERE tbl = 'w'", int64(2))
 	batteryVal(t, db, "SELECT count(*) FROM w", int64(3))
 }
 

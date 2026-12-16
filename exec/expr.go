@@ -3,6 +3,7 @@ package exec
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 
@@ -53,7 +54,7 @@ func Compile(e ast.Expr) (Eval, error) {
 	case *ast.Param:
 		i := v.Index
 		return func(_ *Row, eval *EvalContext) (format.Value, error) {
-			if i <= 0 || i > len(eval.Params) {
+			if eval == nil || i <= 0 || i > len(eval.Params) {
 				return format.Value{Kind: format.ValueNull}, nil
 			}
 			return eval.Params[i-1], nil
@@ -176,27 +177,31 @@ func Compile(e ast.Expr) (Eval, error) {
 				}
 				equal := false
 				if x.Kind == format.ValueRow || y.Kind == format.ValueRow {
-					// Row-value IN: element-wise equality with NULL
-					// propagation (SQLite's row IN semantics).
+					// Row-value IN: element-wise equality with SQLite 3VL NULL
+					// propagation — any definite inequality proves non-equal,
+					// otherwise any NULL element makes the row match unknown.
 					if x.Kind == format.ValueRow && y.Kind == format.ValueRow && len(x.Row) == len(y.Row) {
 						equal = true
 						rowNull := false
 						for e := range x.Row {
 							l, r := x.Row[e], y.Row[e]
 							if l.Kind == format.ValueNull || r.Kind == format.ValueNull {
-								if l.Kind != r.Kind {
-									equal = false
-									rowNull = true
-									break
-								}
+								equal = false
+								rowNull = true
 								continue
 							}
-							if valuecmp.CompareCollated(l, r, valuecmp.Binary) != 0 {
+							_, _, aff, coll := rowElementComparison(v.Expr, v.Values[i], e)
+							if aff != valuecmp.AffinityNone && aff != valuecmp.AffinityBlob {
+								l = valuecmp.ApplyAffinity(l, aff)
+								r = valuecmp.ApplyAffinity(r, aff)
+							}
+							if valuecmp.CompareCollated(l, r, coll) != 0 {
 								equal = false
+								rowNull = false
 								break
 							}
 						}
-						if !equal && rowNull {
+						if rowNull {
 							hadNull = true
 							continue
 						}
@@ -313,7 +318,8 @@ func Compile(e ast.Expr) (Eval, error) {
 			if v.Glob {
 				match = globMatch(s, pp)
 			} else {
-				esc := rune('\\')
+				var esc rune
+				hasEsc := false
 				if escape != nil {
 					escapeValue, err := escape(row, params)
 					if err != nil {
@@ -327,17 +333,14 @@ func Compile(e ast.Expr) (Eval, error) {
 						return format.Value{}, fmt.Errorf("ESCAPE expression must be a single character")
 					}
 					esc = escapeRunes[0]
+					hasEsc = true
 				}
 				caseSensitive := false
 				if params != nil && params.Runtime != nil {
 					value, _ := params.Runtime.Pragma("case_sensitive_like")
 					caseSensitive = value.Int != 0
 				}
-				if caseSensitive {
-					match = likeMatchEsc(s, pp, esc)
-				} else {
-					match = likeMatchEsc(asciiLower(s), asciiLower(pp), esc)
-				}
+				match = likeMatchOpt(s, pp, esc, hasEsc, caseSensitive)
 			}
 			if not || v.Not {
 				match = !match
@@ -657,6 +660,8 @@ func compileSimpleCase(ce *ast.CaseExpr) (Eval, error) {
 
 func compileUnary(op string, inner Eval) (Eval, error) {
 	switch op {
+	case "+":
+		return inner, nil
 	case "NOT":
 		return func(row *Row, p *EvalContext) (format.Value, error) {
 			x, err := inner(row, p)
@@ -1143,7 +1148,7 @@ func numericPair(v format.Value) (i int64, f float64, isInt bool) {
 		if n, err := strconv.ParseInt(s, 10, 64); err == nil {
 			return n, float64(n), true
 		}
-		if x, err := strconv.ParseFloat(s, 64); err == nil {
+		if x, err := strconv.ParseFloat(s, 64); err == nil && !math.IsNaN(x) && !math.IsInf(x, 0) {
 			return int64(x), x, false
 		}
 		return 0, 0, true
@@ -1228,7 +1233,7 @@ func toFloat(v format.Value) (float64, bool) {
 		return v.Float, true
 	case format.ValueText, format.ValueBlob:
 		x, err := strconv.ParseFloat(strings.TrimSpace(string(v.Bytes)), 64)
-		if err == nil {
+		if err == nil && !math.IsNaN(x) && !math.IsInf(x, 0) {
 			return x, true
 		}
 	}
@@ -1262,24 +1267,38 @@ func valueToText(v format.Value) string {
 	return ""
 }
 
+func asciiLowerRune(r rune) rune {
+	if r >= 'A' && r <= 'Z' {
+		return r + ('a' - 'A')
+	}
+	return r
+}
+
+func likeRuneEqual(a, b rune, caseSensitive bool) bool {
+	if caseSensitive {
+		return a == b
+	}
+	return asciiLowerRune(a) == asciiLowerRune(b)
+}
+
 // likeMatch implements SQL LIKE: '%' = any number of chars, '_' = exactly
-// one char. Case folding (ASCII-only, default LIKE behaviour) is the
-// caller's responsibility -- we receive already-lower-cased strings.
-func likeMatch(s, p string) bool { return likeMatchEsc(s, p, '\\') }
-func likeMatchEsc(s, p string, esc rune) bool {
+// one char.
+func likeMatch(s, p string) bool              { return likeMatchOpt(s, p, 0, false, true) }
+func likeMatchEsc(s, p string, esc rune) bool { return likeMatchOpt(s, p, esc, true, true) }
+func likeMatchOpt(s, p string, esc rune, hasEsc, caseSensitive bool) bool {
 	input, pattern := []rune(s), []rune(p)
 	si, pi := 0, 0
 	star := -1
 	starS := 0
 	for si < len(input) {
-		// Escape char: the next pattern char is matched literally. A
-		// dangling escape (nothing after it) never matches, mirroring
-		// SQLite's patternCompare (c==0 after the escape => NOMATCH).
-		if pi < len(pattern) && pattern[pi] == esc {
+		// Escape char: matched case-sensitively against the pattern, then the
+		// following pattern char is matched literally (with case folding if
+		// caseSensitive is false). A dangling escape never matches.
+		if hasEsc && pi < len(pattern) && pattern[pi] == esc {
 			if pi+1 >= len(pattern) {
 				return false
 			}
-			if pattern[pi+1] == input[si] {
+			if likeRuneEqual(pattern[pi+1], input[si], caseSensitive) {
 				si++
 				pi += 2
 				continue
@@ -1292,7 +1311,7 @@ func likeMatchEsc(s, p string, esc rune) bool {
 			}
 			return false
 		}
-		if pi < len(pattern) && (pattern[pi] == '_' || pattern[pi] == input[si]) {
+		if pi < len(pattern) && (pattern[pi] == '_' || likeRuneEqual(pattern[pi], input[si], caseSensitive)) {
 			si++
 			pi++
 		} else if pi < len(pattern) && pattern[pi] == '%' {
@@ -1312,19 +1331,20 @@ func likeMatchEsc(s, p string, esc rune) bool {
 	for pi < len(pattern) && pattern[pi] == '%' {
 		pi++
 	}
-	if pi < len(pattern) && pattern[pi] == esc {
+	if hasEsc && pi < len(pattern) && pattern[pi] == esc {
 		return false
 	}
 	return pi == len(pattern)
 }
 
-// globMatch implements SQLite GLOB: * matches any sequence, ? matches one char.
-// Case-sensitive, no escaping. Returns true if s matches pattern p.
+// globMatch implements SQLite GLOB: * matches any sequence, ? matches one
+// UTF-8 character, [...] matches a UTF-8 character class. Case-sensitive, no
+// escaping. Returns true if s matches pattern p.
 // globClassMatch evaluates a GLOB character class starting at p[pi]=='['
-// against the byte ch. Returns (matched, nextPatternIndex); the class
-// consumes through the closing ']'. An unterminated class matches nothing
-// (SQLite consumes to the end of the pattern).
-func globClassMatch(p string, pi int, ch byte) (bool, int) {
+// against rune ch. Returns (matched, nextPatternIndex); the class consumes
+// through the closing ']'. A leading ']' right after '[' or '[^' is treated
+// as a literal member of the class, matching SQLite's patternCompare.
+func globClassMatch(p []rune, pi int, ch rune) (bool, int) {
 	i := pi + 1
 	negate := false
 	if i < len(p) && p[i] == '^' {
@@ -1332,16 +1352,18 @@ func globClassMatch(p string, pi int, ch byte) (bool, int) {
 		i++
 	}
 	seen := false
-	prior := -1
+	prior := rune(0)
 	havePrior := false
-	for i < len(p) && p[i] != ']' {
+	first := true
+	for i < len(p) && (first || p[i] != ']') {
+		first = false
 		c := p[i]
 		if c == '-' && havePrior && i+1 < len(p) && p[i+1] != ']' {
 			hi := p[i+1]
-			if ch >= byte(prior) && ch <= hi {
+			if ch >= prior && ch <= hi {
 				seen = true
 			}
-			prior = -1
+			prior = 0
 			havePrior = false
 			i += 2
 			continue
@@ -1349,7 +1371,7 @@ func globClassMatch(p string, pi int, ch byte) (bool, int) {
 		if c == ch {
 			seen = true
 		}
-		prior = int(c)
+		prior = c
 		havePrior = true
 		i++
 	}
@@ -1361,23 +1383,24 @@ func globClassMatch(p string, pi int, ch byte) (bool, int) {
 }
 
 func globMatch(s, p string) bool {
+	input, pattern := []rune(s), []rune(p)
 	si, pi := 0, 0
 	star, match := -1, 0
-	for si < len(s) {
+	for si < len(input) {
 		matched := false
 		next := pi
-		if pi < len(p) && p[pi] == '[' {
+		if pi < len(pattern) && pattern[pi] == '[' {
 			var consumed int
-			matched, consumed = globClassMatch(p, pi, s[si])
+			matched, consumed = globClassMatch(pattern, pi, input[si])
 			next = consumed
-		} else if pi < len(p) && (p[pi] == '?' || p[pi] == s[si]) {
+		} else if pi < len(pattern) && (pattern[pi] == '?' || pattern[pi] == input[si]) {
 			matched = true
 			next = pi + 1
 		}
 		if matched {
 			si++
 			pi = next
-		} else if pi < len(p) && p[pi] == '*' {
+		} else if pi < len(pattern) && pattern[pi] == '*' {
 			star = pi
 			match = si
 			pi++
@@ -1389,10 +1412,10 @@ func globMatch(s, p string) bool {
 			return false
 		}
 	}
-	for pi < len(p) && p[pi] == '*' {
+	for pi < len(pattern) && pattern[pi] == '*' {
 		pi++
 	}
-	return pi == len(p)
+	return pi == len(pattern)
 }
 
 // bindOuterRow exposes row as the enclosing query's current row to any
@@ -1499,10 +1522,12 @@ func CompileInSubqueryEval(expr ast.Expr, subPlan Iterator, not bool) Eval {
 		if err != nil {
 			return format.Value{}, err
 		}
+		ctx := params.Context
+		bindOuterRow(params, row)
+		defer restoreOuterRow(params)
 		if x.Kind == format.ValueNull {
 			// SQLite: NULL IN (empty set) is false (and NULL NOT IN
 			// (empty set) is true); NULL IN (non-empty set) is NULL.
-			ctx := params.Context
 			if err := subPlan.Open(ctx); err != nil {
 				return format.Value{}, err
 			}
@@ -1520,9 +1545,6 @@ func CompileInSubqueryEval(expr ast.Expr, subPlan Iterator, not bool) Eval {
 			return format.Value{Kind: format.ValueNull}, nil
 		}
 
-		ctx := params.Context
-		bindOuterRow(params, row)
-		defer restoreOuterRow(params)
 		if err := subPlan.Open(ctx); err != nil {
 			return format.Value{}, err
 		}
@@ -1673,6 +1695,10 @@ func compileRowComparison(op string, left, right ast.Expr) (Eval, error) {
 						return boolValue(negate), nil
 					}
 					continue
+				}
+				switch op {
+				case "<", "<=", ">", ">=":
+					return format.Value{Kind: format.ValueNull}, nil
 				}
 				hadNull = true
 				continue

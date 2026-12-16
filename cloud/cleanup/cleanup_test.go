@@ -158,7 +158,7 @@ func TestCleanup_HonoursGracePeriod(t *testing.T) {
 	require.NoError(t, err)
 }
 
-func TestCleanup_FindsAndDeletesStrayBlocks(t *testing.T) {
+func TestCleanup_FindsSchedulesAndDeletesStrayBlocksTwoPhase(t *testing.T) {
 	dir := t.TempDir()
 	b, _ := fsbk.New(dir)
 
@@ -176,11 +176,36 @@ func TestCleanup_FindsAndDeletesStrayBlocks(t *testing.T) {
 	}
 	putManifest(t, b, m)
 
-	stats, err := cleanup.Run(context.Background(), b, cleanup.Options{})
+	t0 := time.Unix(1_700_000_000, 0)
+	// Phase 1: discover stray and schedule it into DelBlocks without deleting body.
+	stats1, err := cleanup.Run(context.Background(), b, cleanup.Options{
+		GracePeriod: 60 * time.Second,
+		Now:         func() time.Time { return t0 },
+	})
 	require.NoError(t, err)
-	require.Equal(t, 1, stats.StrayBlocksFound)
-	require.Equal(t, 1, stats.StrayBlocksDeleted)
+	require.Equal(t, 1, stats1.StrayBlocksFound)
+	require.Equal(t, 0, stats1.DelEntriesCleared)
+	_, err = b.Get(context.Background(), stray.Filename())
+	require.NoError(t, err, "phase 1 must NOT delete stray before grace period")
 
+	// Still inside grace period: nothing cleared yet.
+	statsMid, err := cleanup.Run(context.Background(), b, cleanup.Options{
+		GracePeriod: 60 * time.Second,
+		Now:         func() time.Time { return t0.Add(30 * time.Second) },
+	})
+	require.NoError(t, err)
+	require.Equal(t, 0, statsMid.StrayBlocksFound)
+	require.Equal(t, 0, statsMid.DelEntriesCleared)
+	_, err = b.Get(context.Background(), stray.Filename())
+	require.NoError(t, err)
+
+	// Phase 2: after grace period elapses, stray is deleted from manifest and backend.
+	stats2, err := cleanup.Run(context.Background(), b, cleanup.Options{
+		GracePeriod: 60 * time.Second,
+		Now:         func() time.Time { return t0.Add(61 * time.Second) },
+	})
+	require.NoError(t, err)
+	require.Equal(t, 1, stats2.DelEntriesCleared)
 	_, err = b.Get(context.Background(), stray.Filename())
 	require.ErrorIs(t, err, backend.ErrNotFound)
 	_, err = b.Get(context.Background(), live.Filename())
@@ -201,7 +226,7 @@ func TestCleanup_DryRun(t *testing.T) {
 	stats, err := cleanup.Run(context.Background(), b, cleanup.Options{DryRun: true})
 	require.NoError(t, err)
 	require.Equal(t, 1, stats.StrayBlocksFound)
-	require.Equal(t, 1, stats.StrayBlocksDeleted, "DryRun still reports counts")
+	require.Equal(t, 0, stats.DelEntriesCleared)
 
 	_, err = b.Get(context.Background(), stray.Filename())
 	require.NoError(t, err, "DryRun must not actually delete")
@@ -266,18 +291,32 @@ func TestCleanup_BatchSize_Splits(t *testing.T) {
 	}
 	putManifest(t, b, m)
 
+	t0 := time.Unix(1_700_000_000, 0)
 	var batchCount int
 	stats, err := cleanup.Run(context.Background(), b, cleanup.Options{
 		BatchSize:        2,
 		MaxObjectsPerRun: 0, // default 1024
 		BatchPause:       1 * time.Millisecond,
+		GracePeriod:      60 * time.Second,
+		Now:              func() time.Time { return t0 },
 		Progress: func(s *cleanup.Stats) {
 			batchCount = s.BatchesProcessed
 		},
 	})
 	require.NoError(t, err)
-	require.Equal(t, 5, stats.StrayBlocksDeleted)
+	require.Equal(t, 5, stats.StrayBlocksFound)
 	require.GreaterOrEqual(t, batchCount, 3, "at least 3 batches for 5 strays at BatchSize=2")
+
+	// Phase 2 after grace period deletes all 5 scheduled entries in batches.
+	stats2, err := cleanup.Run(context.Background(), b, cleanup.Options{
+		BatchSize:        2,
+		MaxObjectsPerRun: 0,
+		BatchPause:       1 * time.Millisecond,
+		GracePeriod:      60 * time.Second,
+		Now:              func() time.Time { return t0.Add(61 * time.Second) },
+	})
+	require.NoError(t, err)
+	require.Equal(t, 5, stats2.DelEntriesCleared)
 }
 
 func TestCleanup_Idempotent_NothingToDo(t *testing.T) {

@@ -13,6 +13,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/eslizn/cbs/cloud/backend"
 	"github.com/eslizn/cbs/cloud/backend/backendtest"
 	"github.com/eslizn/cbs/cloud/backend/s3"
 )
@@ -112,4 +113,88 @@ func TestS3_GetPreservesHTTPMetadataHeaders(t *testing.T) {
 	defer obj.Body.Close()
 	require.Equal(t, dateHeader, obj.HTTPDate)
 	require.Equal(t, modifiedHeader, obj.HTTPLastModified)
+
+	obj2, err := bk.GetIfNoneMatch(context.Background(), "object", "other-etag")
+	require.NoError(t, err)
+	defer obj2.Body.Close()
+	require.Equal(t, dateHeader, obj2.HTTPDate)
+	require.Equal(t, int64(1994), int64(obj2.Date.Year()))
+}
+
+func TestS3_MapErr409ConflictToPreconditionFailed(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusConflict)
+		_, _ = io.WriteString(w, `<Error><Code>ConditionalRequestConflict</Code></Error>`)
+	}))
+	defer server.Close()
+
+	bk, err := s3.New(context.Background(), s3.Config{
+		Region:         "us-east-1",
+		Bucket:         "fixture",
+		Endpoint:       server.URL,
+		UsePathStyle:   true,
+		AWSAccessKeyID: "test",
+		AWSSecretKey:   "test",
+	})
+	require.NoError(t, err)
+	_, err = bk.PutIfMatch(context.Background(), "manifest.bcv", io.NopCloser(http.NoBody), backend.PutOptions{}, backend.ETagAny)
+	require.ErrorIs(t, err, backend.ErrPreconditionFailed)
+}
+
+func TestS3_DisableSSLTimeoutAndDeleteIfMatchHeader(t *testing.T) {
+	var deleteIfMatch string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodHead:
+			w.Header().Set("ETag", `"e1"`)
+			w.WriteHeader(http.StatusOK)
+		case http.MethodDelete:
+			deleteIfMatch = r.Header.Get("If-Match")
+			w.WriteHeader(http.StatusPreconditionFailed)
+		}
+	}))
+	defer server.Close()
+
+	// DisableSSL rewrites https:// and scheme-less endpoints to http:// while keeping http:// intact.
+	httpsEndpoint := "https://" + server.Listener.Addr().String()
+	bk, err := s3.New(context.Background(), s3.Config{
+		Region:         "us-east-1",
+		Bucket:         "fixture",
+		Endpoint:       httpsEndpoint,
+		DisableSSL:     true,
+		UsePathStyle:   true,
+		HTTPTimeout:    2 * time.Second,
+		AWSAccessKeyID: "test",
+		AWSSecretKey:   "test",
+	})
+	require.NoError(t, err)
+	err = bk.DeleteIfMatch(context.Background(), "cleanup-lock.bcv", "e1")
+	require.ErrorIs(t, err, backend.ErrPreconditionFailed)
+	require.Equal(t, `"e1"`, deleteIfMatch)
+
+	// Scheme-less endpoint with DisableSSL also resolves to http://.
+	bkBare, err := s3.New(context.Background(), s3.Config{
+		Region:         "us-east-1",
+		Bucket:         "fixture",
+		Endpoint:       server.Listener.Addr().String(),
+		DisableSSL:     true,
+		UsePathStyle:   true,
+		AWSAccessKeyID: "test",
+		AWSSecretKey:   "test",
+	})
+	require.NoError(t, err)
+	require.ErrorIs(t, bkBare.DeleteIfMatch(context.Background(), "cleanup-lock.bcv", "e1"), backend.ErrPreconditionFailed)
+
+	// Explicit http:// endpoint with DisableSSL stays http://.
+	bkHTTP, err := s3.New(context.Background(), s3.Config{
+		Region:         "us-east-1",
+		Bucket:         "fixture",
+		Endpoint:       server.URL,
+		DisableSSL:     true,
+		UsePathStyle:   true,
+		AWSAccessKeyID: "test",
+		AWSSecretKey:   "test",
+	})
+	require.NoError(t, err)
+	require.ErrorIs(t, bkHTTP.DeleteIfMatch(context.Background(), "cleanup-lock.bcv", "e1"), backend.ErrPreconditionFailed)
 }

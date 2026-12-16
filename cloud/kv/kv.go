@@ -168,10 +168,30 @@ func (s *Store) ETag() backend.ETag {
 // Get returns the value for key, or ErrKeyNotFound. Walks the kv table
 // linearly (no index lookup yet); kv is small by design. Dirty (uncommitted)
 // writes shadow the snapshot.
+func cloneDirtyMap(src map[string]dirtyEntry) map[string]dirtyEntry {
+	if len(src) == 0 {
+		return nil
+	}
+	dst := make(map[string]dirtyEntry, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
+}
+
+func cloneBytesPreserveEmpty(src []byte) []byte {
+	if src == nil {
+		return nil
+	}
+	out := make([]byte, len(src))
+	copy(out, src)
+	return out
+}
+
 func (s *Store) Get(ctx context.Context, key string) ([]byte, error) {
 	s.mu.RLock()
 	snap := s.snap
-	dirty := s.dirty
+	d, hasDirty := s.dirty[key]
 	s.mu.RUnlock()
 	if snap == nil {
 		return nil, ErrNotPresent
@@ -180,18 +200,20 @@ func (s *Store) Get(ctx context.Context, key string) ([]byte, error) {
 		return nil, err
 	}
 
-	if d, ok := dirty[key]; ok {
+	if hasDirty {
 		if d.deleted {
 			return nil, ErrKeyNotFound
 		}
-		return append([]byte(nil), d.value...), nil
+		return cloneBytesPreserveEmpty(d.value), nil
 	}
 
 	target := []byte(key)
 	var found []byte
+	matched := false
 	err := snap.scan(ctx, func(k, v []byte) (bool, error) {
 		if bytes.Equal(k, target) {
-			found = append([]byte(nil), v...)
+			found = cloneBytesPreserveEmpty(v)
+			matched = true
 			return false, nil
 		}
 		return true, nil
@@ -199,7 +221,7 @@ func (s *Store) Get(ctx context.Context, key string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if found == nil {
+	if !matched {
 		return nil, ErrKeyNotFound
 	}
 	return found, nil
@@ -216,7 +238,7 @@ func (s *Store) Get(ctx context.Context, key string) ([]byte, error) {
 func (s *Store) Range(ctx context.Context, prefix string, fn func(k, v []byte) error) error {
 	s.mu.RLock()
 	snap := s.snap
-	dirty := s.dirty
+	dirty := cloneDirtyMap(s.dirty)
 	s.mu.RUnlock()
 	if snap == nil {
 		return ErrNotPresent
@@ -237,7 +259,7 @@ func (s *Store) Range(ctx context.Context, prefix string, fn func(k, v []byte) e
 	sort.Strings(dirtyKeys)
 	yielded := make(map[string]bool, len(dirtyKeys))
 	for _, k := range dirtyKeys {
-		if err := fn([]byte(k), append([]byte(nil), dirty[k].value...)); err != nil {
+		if err := fn([]byte(k), cloneBytesPreserveEmpty(dirty[k].value)); err != nil {
 			return err
 		}
 		yielded[k] = true
@@ -249,8 +271,7 @@ func (s *Store) Range(ctx context.Context, prefix string, fn func(k, v []byte) e
 			return true, nil
 		}
 		ks := string(k)
-		if e, ok := dirty[ks]; ok {
-			_ = e // dirty already handled (or deleted/skipped)
+		if _, ok := dirty[ks]; ok {
 			return true, nil
 		}
 		if yielded[ks] {
@@ -268,7 +289,7 @@ func (s *Store) Range(ctx context.Context, prefix string, fn func(k, v []byte) e
 func (s *Store) Len(ctx context.Context) (int, error) {
 	s.mu.RLock()
 	snap := s.snap
-	dirty := s.dirty
+	dirty := cloneDirtyMap(s.dirty)
 	s.mu.RUnlock()
 	if snap == nil {
 		return 0, ErrNotPresent
@@ -311,7 +332,7 @@ func (s *Store) Put(_ context.Context, key string, value []byte) error {
 	if s.dirty == nil {
 		s.dirty = make(map[string]dirtyEntry)
 	}
-	s.dirty[key] = dirtyEntry{value: append([]byte(nil), value...)}
+	s.dirty[key] = dirtyEntry{value: cloneBytesPreserveEmpty(value)}
 	return nil
 }
 
@@ -358,7 +379,7 @@ func (s *Store) Commit(ctx context.Context) error {
 	// because Commit is the only place that mutates dirty.
 	merged := make(map[string][]byte)
 	if err := s.snap.scan(ctx, func(k, v []byte) (bool, error) {
-		merged[string(k)] = append([]byte(nil), v...)
+		merged[string(k)] = cloneBytesPreserveEmpty(v)
 		return true, nil
 	}); err != nil {
 		return err
@@ -391,9 +412,9 @@ func (s *Store) Commit(ctx context.Context) error {
 		return err
 	}
 
-	// Rebuild snapshot from the bytes we just uploaded so subsequent
-	// reads see the post-commit view without an extra GET.
-	newSnap, err := buildSnapshot(ctx, data, etag)
+	// Rebuild snapshot from the in-memory bytes we just uploaded. Use
+	// context.Background() because the cloud commit already succeeded.
+	newSnap, err := buildSnapshot(context.Background(), data, etag)
 	if err != nil {
 		return err
 	}

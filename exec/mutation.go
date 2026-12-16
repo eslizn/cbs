@@ -9,7 +9,6 @@ import (
 	"github.com/eslizn/cbs/engine/btree"
 	"github.com/eslizn/cbs/engine/format"
 	"github.com/eslizn/cbs/engine/pager"
-	valuecmp "github.com/eslizn/cbs/engine/value"
 	"github.com/eslizn/cbs/errs"
 	"github.com/eslizn/cbs/sql/analyzer"
 	"github.com/eslizn/cbs/sql/ast"
@@ -74,6 +73,7 @@ func ConflictDetails(err error) (*ConflictError, bool) {
 type rowConstraintResult struct {
 	Err               *ConflictError
 	ConflictingRowIDs []int64
+	ConflictingPKs    [][]format.Value
 	Index             *analyzer.Index
 }
 
@@ -157,13 +157,17 @@ func validateRowConstraintsEx(ctx context.Context, tx *pager.Tx, table *analyzer
 	}
 
 	conflicts := make(map[int64]struct{})
+	var conflictingPKs [][]format.Value
 	var firstIndex *analyzer.Index
 	for _, index := range table.Indexes {
+		if !index.Unique {
+			continue
+		}
 		includes, err := indexIncludesRow(table, index, values, evalContext)
 		if err != nil {
 			return rowConstraintResult{Err: newConflictError(ConflictAbort, errs.ConstraintUnique, err.Error())}
 		}
-		if !includes || !index.Unique {
+		if !includes {
 			continue
 		}
 		keyValues, err := indexKeyValues(table, index, values, evalContext)
@@ -180,7 +184,29 @@ func validateRowConstraintsEx(ctx context.Context, tx *pager.Tx, table *analyzer
 		if hasNull {
 			continue
 		}
-		rowIDs, err := findUniqueConflicts(ctx, tx, table, index, values, excludeRowID, excludePK)
+		if table.WithoutRowID {
+			pks, err := findUniqueConflictsWithoutRowID(ctx, tx, table, index, keyValues, excludePK)
+			if err != nil {
+				return rowConstraintResult{Err: newConflictError(ConflictAbort, errs.ConstraintUnique, err.Error())}
+			}
+			if len(pks) > 0 && firstIndex == nil {
+				firstIndex = index
+			}
+			for _, pk := range pks {
+				dup := false
+				for _, seen := range conflictingPKs {
+					if len(seen) == len(pk) && compareValuesPrefix(seen, pk) == 0 {
+						dup = true
+						break
+					}
+				}
+				if !dup {
+					conflictingPKs = append(conflictingPKs, pk)
+				}
+			}
+			continue
+		}
+		rowIDs, err := findUniqueConflicts(ctx, tx, table, index, keyValues, excludeRowID)
 		if err != nil {
 			return rowConstraintResult{Err: newConflictError(ConflictAbort, errs.ConstraintUnique, err.Error())}
 		}
@@ -191,7 +217,7 @@ func validateRowConstraintsEx(ctx context.Context, tx *pager.Tx, table *analyzer
 			conflicts[rowID] = struct{}{}
 		}
 	}
-	if len(conflicts) == 0 {
+	if len(conflicts) == 0 && len(conflictingPKs) == 0 {
 		return rowConstraintResult{}
 	}
 	rowIDs := make([]int64, 0, len(conflicts))
@@ -212,6 +238,7 @@ func validateRowConstraintsEx(ctx context.Context, tx *pager.Tx, table *analyzer
 	return rowConstraintResult{
 		Err:               newConflictError(action, code, "UNIQUE constraint failed: "+strings.Join(columns, ", ")),
 		ConflictingRowIDs: rowIDs,
+		ConflictingPKs:    conflictingPKs,
 		Index:             firstIndex,
 	}
 }
@@ -317,6 +344,18 @@ func resolveConstraintColumns(expression ast.Expr, table *analyzer.Table) error 
 		return nil
 	case *ast.CollateExpr:
 		return resolveConstraintColumns(node.Expr, table)
+	case *ast.RowExpr:
+		for _, item := range node.Values {
+			if err := resolveConstraintColumns(item, table); err != nil {
+				return err
+			}
+		}
+		return nil
+	case *ast.MatchExpr:
+		if err := resolveConstraintColumns(node.Expr, table); err != nil {
+			return err
+		}
+		return resolveConstraintColumns(node.Pattern, table)
 	case *ast.UnaryOp:
 		return resolveConstraintColumns(node.Expr, table)
 	case *ast.ParenExpr:
@@ -324,6 +363,16 @@ func resolveConstraintColumns(expression ast.Expr, table *analyzer.Table) error 
 	case *ast.FuncCall:
 		for _, arg := range node.Args {
 			if err := resolveConstraintColumns(arg, table); err != nil {
+				return err
+			}
+		}
+		for _, term := range node.OrderBy {
+			if err := resolveConstraintColumns(term.Expr, table); err != nil {
+				return err
+			}
+		}
+		if node.Filter != nil {
+			if err := resolveConstraintColumns(node.Filter, table); err != nil {
 				return err
 			}
 		}
@@ -344,65 +393,22 @@ func resolveConstraintColumns(expression ast.Expr, table *analyzer.Table) error 
 	return nil
 }
 
-func findUniqueConflicts(ctx context.Context, tx *pager.Tx, table *analyzer.Table, index *analyzer.Index, values []format.Value, excludeRowID int64, excludePK []format.Value) ([]int64, error) {
-	if table.WithoutRowID {
-		return findUniqueConflictsWithoutRowID(ctx, tx, table, index, values, excludePK)
-	}
-	cursor := btree.NewTableCursor(tx.AsReader(), pager.PageNo(table.RootPage))
+func findUniqueConflicts(ctx context.Context, tx *pager.Tx, table *analyzer.Table, index *analyzer.Index, keyValues []format.Value, excludeRowID int64) ([]int64, error) {
+	cursor := btree.NewIndexCursor(tx.AsReader(), pager.PageNo(index.RootPage))
+	cursor.KeySpecs = indexKeySpecs(table, index)
 	defer cursor.Close()
-	if err := cursor.First(ctx); err != nil {
+	if err := cursor.SeekGE(ctx, keyValues); err != nil {
 		return nil, err
 	}
 	var conflicts []int64
 	for cursor.Valid() {
+		rec := cursor.Key()
+		if btree.CompareRecordPrefix(rec, keyValues, cursor.KeySpecs) != 0 {
+			break
+		}
 		rowID := cursor.RowID()
 		if rowID != excludeRowID {
-			row, err := decodeTableRow(cursor.Payload(), table, rowID)
-			if err != nil {
-				return nil, err
-			}
-			includes, err := indexIncludesRow(table, index, row.Values, nil)
-			if err != nil {
-				return nil, err
-			}
-			if !includes {
-				if err := cursor.Next(ctx); err != nil {
-					return nil, err
-				}
-				continue
-			}
-			matches := true
-			want, err := indexKeyValues(table, index, values, nil)
-			if err != nil {
-				return nil, err
-			}
-			have, err := indexKeyValues(table, index, row.Values, nil)
-			if err != nil {
-				return nil, err
-			}
-			if len(want) != len(have) {
-				matches = false
-			} else {
-				for keyPosition := range want {
-					collation := ""
-					if keyPosition < len(index.Columns) {
-						ordinal := index.Columns[keyPosition]
-						if ordinal >= 0 && ordinal < len(table.Columns) {
-							collation = table.Columns[ordinal].Collation
-						}
-					}
-					if keyPosition < len(index.Keys) && index.Keys[keyPosition].Collate != "" {
-						collation = index.Keys[keyPosition].Collate
-					}
-					if valuecmp.CompareCollated(have[keyPosition], want[keyPosition], valuecmp.Collation(strings.ToUpper(collation))) != 0 {
-						matches = false
-						break
-					}
-				}
-			}
-			if matches {
-				conflicts = append(conflicts, rowID)
-			}
+			conflicts = append(conflicts, rowID)
 		}
 		if err := cursor.Next(ctx); err != nil {
 			return nil, err
@@ -411,68 +417,43 @@ func findUniqueConflicts(ctx context.Context, tx *pager.Tx, table *analyzer.Tabl
 	return conflicts, nil
 }
 
-func findUniqueConflictsWithoutRowID(ctx context.Context, tx *pager.Tx, table *analyzer.Table, index *analyzer.Index, values, excludePK []format.Value) ([]int64, error) {
-	cursor := btree.NewIndexCursor(tx.AsReader(), pager.PageNo(table.RootPage))
-	defer cursor.Close()
-	if err := cursor.First(ctx); err != nil {
+func findUniqueConflictsWithoutRowID(ctx context.Context, tx *pager.Tx, table *analyzer.Table, index *analyzer.Index, keyValues, excludePK []format.Value) ([][]format.Value, error) {
+	root := index.RootPage
+	isPK := index.PrimaryKey || root == table.RootPage
+	if root == 0 && index.PrimaryKey {
+		root = table.RootPage
+	}
+	pkOrdinals, err := withoutRowIDPrimaryKeyOrdinals(table)
+	if err != nil {
 		return nil, err
 	}
-	var conflicts []int64
+	cursor := btree.NewIndexCursor(tx.AsReader(), pager.PageNo(root))
+	if isPK {
+		cursor.KeySpecs = withoutRowIDKeySpecs(table)
+	} else {
+		cursor.KeySpecs = indexKeySpecs(table, index)
+	}
+	defer cursor.Close()
+	if err := cursor.SeekGE(ctx, keyValues); err != nil {
+		return nil, err
+	}
+	var conflicts [][]format.Value
+	nPK := len(pkOrdinals)
 	for cursor.Valid() {
-		rowVals, err := decodeWithoutRowIDRecord(table, cursor.Key())
-		if err != nil {
-			return nil, err
+		rec := cursor.Key()
+		if btree.CompareRecordPrefix(rec, keyValues, cursor.KeySpecs) != 0 {
+			break
 		}
-		if len(excludePK) > 0 {
-			pk, err := primaryKeyValues(table, rowVals)
-			if err != nil {
-				return nil, err
+		var pk []format.Value
+		if isPK {
+			if len(rec.Values) >= nPK {
+				pk = rec.Values[:nPK]
 			}
-			if compareValuesPrefix(pk, excludePK) == 0 && len(pk) == len(excludePK) {
-				if err := cursor.Next(ctx); err != nil {
-					return nil, err
-				}
-				continue
-			}
+		} else if len(rec.Values) >= len(keyValues)+nPK {
+			pk = rec.Values[len(keyValues) : len(keyValues)+nPK]
 		}
-		includes, err := indexIncludesRow(table, index, rowVals, nil)
-		if err != nil {
-			return nil, err
-		}
-		if includes {
-			matches := true
-			want, err := indexKeyValues(table, index, values, nil)
-			if err != nil {
-				return nil, err
-			}
-			have, err := indexKeyValues(table, index, rowVals, nil)
-			if err != nil {
-				return nil, err
-			}
-			if len(want) != len(have) {
-				matches = false
-			} else {
-				for keyPosition := range want {
-					collation := ""
-					if keyPosition < len(index.Columns) {
-						ordinal := index.Columns[keyPosition]
-						if ordinal >= 0 && ordinal < len(table.Columns) {
-							collation = table.Columns[ordinal].Collation
-						}
-					}
-					if keyPosition < len(index.Keys) && index.Keys[keyPosition].Collate != "" {
-						collation = index.Keys[keyPosition].Collate
-					}
-					if valuecmp.CompareCollated(have[keyPosition], want[keyPosition], valuecmp.Collation(strings.ToUpper(collation))) != 0 {
-						matches = false
-						break
-					}
-				}
-			}
-			if matches {
-				conflicts = append(conflicts, 1)
-				break
-			}
+		if len(pk) == nPK && !(len(excludePK) > 0 && len(pk) == len(excludePK) && compareValuesPrefix(pk, excludePK) == 0) {
+			conflicts = append(conflicts, CloneValues(pk))
 		}
 		if err := cursor.Next(ctx); err != nil {
 			return nil, err
@@ -566,6 +547,8 @@ func decodeTableRowInto(payload []byte, table *analyzer.Table, rowID int64, deco
 		}
 		if field < len(decoded.Values) {
 			values[i] = decoded.Values[field]
+		} else {
+			values[i] = format.Value{Kind: format.ValueNull}
 		}
 		field++
 	}

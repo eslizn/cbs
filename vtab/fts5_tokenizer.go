@@ -86,12 +86,21 @@ func newFTS5Tokenizer(spec string) *fts5Tokenizer {
 // trigram is a documented deviation: the reference supports it, CBS
 // reports "no such tokenizer" instead.
 func checkFTS5TokenizerSpec(spec string) error {
-	name := strings.ToLower(strings.TrimSpace(spec))
-	if i := strings.IndexByte(name, ' '); i >= 0 {
-		name = name[:i]
+	parts := strings.Fields(spec)
+	if len(parts) == 0 {
+		return fmt.Errorf("no such tokenizer: ")
 	}
+	name := strings.ToLower(parts[0])
 	switch name {
-	case "unicode61", "ascii", "porter":
+	case "unicode61", "ascii":
+		return nil
+	case "porter":
+		if len(parts) > 1 {
+			base := strings.ToLower(parts[1])
+			if base != "unicode61" && base != "ascii" {
+				return fmt.Errorf("no such tokenizer: %s", base)
+			}
+		}
 		return nil
 	}
 	return fmt.Errorf("no such tokenizer: %s", name)

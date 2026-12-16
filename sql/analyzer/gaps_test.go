@@ -123,7 +123,7 @@ func TestAnalyzeGaps_SchemaQualifiedTable(t *testing.T) {
 	_, err := analyzeSelect(t, "SELECT a FROM main.t1")
 	require.NoError(t, err)
 
-	// Unknown schema qualifier falls back to the main catalog lookup.
+	// Unknown schema qualifier must error with no such table (matching SQLite).
 	_, err = analyzeSelect(t, "SELECT a FROM nosuch.t1")
-	require.NoError(t, err)
+	require.ErrorIs(t, err, ErrTableNotFound)
 }

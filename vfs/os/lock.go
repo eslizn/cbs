@@ -59,12 +59,12 @@ func (f *File) Lock(ctx context.Context, level vfs.LockLevel) error {
 }
 
 // Unlock downgrades the lock to level. level must be ≤ current level.
-func (f *File) Unlock(ctx context.Context, level vfs.LockLevel) error {
+// Unlock ignores context cancellation so deferred cleanup reliably releases
+// held locks even after a request times out, and is a no-op when already at
+// the target level.
+func (f *File) Unlock(_ context.Context, level vfs.LockLevel) error {
 	if f.closed.Load() {
 		return vfs.ErrFileClosed
-	}
-	if err := ctx.Err(); err != nil {
-		return err
 	}
 
 	f.lockMu.Lock()
@@ -72,6 +72,9 @@ func (f *File) Unlock(ctx context.Context, level vfs.LockLevel) error {
 
 	if level > f.lockLevel {
 		return vfs.ErrInvalidLockTrans
+	}
+	if level == f.lockLevel {
+		return nil
 	}
 	f.writeMu.Lock()
 	defer f.writeMu.Unlock()

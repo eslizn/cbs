@@ -24,15 +24,16 @@ type fileReplacementCheck interface {
 func (f *File) Replaced() bool {
 	f.writeMu.Lock()
 	fd := f.writeFd
-	f.writeMu.Unlock()
 	if fd == nil {
-		return false
-	}
-	pathInfo, err := os.Stat(f.path)
-	if err != nil {
+		f.writeMu.Unlock()
 		return false
 	}
 	fdInfo, err := fd.Stat()
+	f.writeMu.Unlock()
+	if err != nil {
+		return false
+	}
+	pathInfo, err := os.Stat(f.path)
 	if err != nil {
 		return false
 	}
@@ -48,17 +49,18 @@ func (f *File) Replaced() bool {
 func (f *File) Reopen() error {
 	f.writeMu.Lock()
 	defer f.writeMu.Unlock()
-	if f.writeFd != nil {
-		_ = f.writeFd.Close()
-		f.writeFd = nil
-	}
 	fd, err := os.OpenFile(f.path, f.osFlags, 0o644)
 	if err != nil {
 		return err
 	}
+	if f.writeFd != nil {
+		_ = f.writeFd.Close()
+	}
 	f.writeFd = fd
-	// Reader-pool fds point at the old inode; drop them (re-opened lazily).
+	// Reader-pool fds point at the old inode; drop idle ones and bump poolGen
+	// so any currently borrowed reader fds close on return instead of re-pooling.
 	f.poolMu.Lock()
+	f.poolGen++
 	for _, old := range f.pool {
 		_ = old.Close()
 	}

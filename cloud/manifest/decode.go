@@ -36,6 +36,9 @@ func Decode(buf []byte) (*Manifest, error) {
 		return nil, fmt.Errorf("%w: got %d, want %d",
 			ErrUnsupportedVersion, m.Version, Version)
 	}
+	if m.BlockSize == 0 {
+		return nil, fmt.Errorf("%w: block_size must be > 0", ErrBlockSizePageSize)
+	}
 	if m.NameBytes < MinNameBytes || m.NameBytes > MaxNameBytes {
 		return nil, fmt.Errorf("%w: got %d", ErrInvalidNameBytes, m.NameBytes)
 	}
@@ -63,9 +66,17 @@ func Decode(buf []byte) (*Manifest, error) {
 		}
 	}
 
-	// Decode each db header. Block-name data regions follow at iOff offsets,
-	// possibly out-of-order; we accept any order as long as iOff is in range
-	// and the slice fits within the buffer.
+	// Decode each db header. Complete DBs (ParentID == 0) are materialized in
+	// pass 1; differential DBs (ParentID != 0) are resolved in pass 2 so
+	// child entries may appear before their parent in any order.
+	type diffSpec struct {
+		idx      int
+		iOff     uint32
+		nBlkOrig uint32
+		nEntry   uint32
+		resolved bool
+	}
+	var diffs []diffSpec
 	if nDb > 0 {
 		m.DBs = make([]DB, nDb)
 	}
@@ -103,42 +114,12 @@ func Decode(buf []byte) (*Manifest, error) {
 
 		if nBlkOrig > 0 {
 			if parentID != 0 {
-				// Differential: nEntry overrides at known indexes layered
-				// over the parent's BlocksOrig.
-				parent := m.FindDBByID(parentID)
-				if parent == nil {
-					return nil, fmt.Errorf("%w: db %d parent %d", ErrParentNotFound, dbID, parentID)
-				}
-				if uint64(iOff) > uint64(len(buf)) {
-					return nil, ErrManifestOffsetOOB
-				}
-				expectedSize := uint64(nEntry) * (4 + uint64(m.NameBytes))
-				if uint64(iOff)+expectedSize > uint64(len(buf)) {
-					return nil, ErrManifestSizeMismatch
-				}
-				blocks := make([]BlockID, nBlkOrig)
-				// Start from a copy of the parent's array (truncated/extended).
-				nCopy := uint32(len(parent.BlocksOrig))
-				if nCopy > nBlkOrig {
-					nCopy = nBlkOrig
-				}
-				for j := uint32(0); j < nCopy; j++ {
-					id := make(BlockID, m.NameBytes)
-					copy(id, parent.BlocksOrig[j])
-					blocks[j] = id
-				}
-				// Overlay nEntry differential records.
-				for j := uint32(0); j < nEntry; j++ {
-					off := uint64(iOff) + uint64(j)*(4+uint64(m.NameBytes))
-					blkIdx := binary.BigEndian.Uint32(buf[off : off+4])
-					if blkIdx >= nBlkOrig {
-						return nil, ErrManifestSizeMismatch
-					}
-					id := make(BlockID, m.NameBytes)
-					copy(id, buf[off+4:off+4+uint64(m.NameBytes)])
-					blocks[blkIdx] = id
-				}
-				db.BlocksOrig = blocks
+				diffs = append(diffs, diffSpec{
+					idx:      int(i),
+					iOff:     iOff,
+					nBlkOrig: nBlkOrig,
+					nEntry:   nEntry,
+				})
 			} else {
 				// Complete: data is nBlkOrig × NameBytes contiguous bytes.
 				if uint64(iOff) > uint64(len(buf)) {
@@ -159,6 +140,85 @@ func Decode(buf []byte) (*Manifest, error) {
 		}
 
 		m.DBs[i] = db
+	}
+
+	if len(diffs) > 0 {
+		resolvedByID := make(map[uint32]int, len(m.DBs))
+		pendingByID := make(map[uint32]bool, len(diffs))
+		for _, d := range diffs {
+			pendingByID[m.DBs[d.idx].DbID] = true
+		}
+		for i := range m.DBs {
+			if !pendingByID[m.DBs[i].DbID] {
+				resolvedByID[m.DBs[i].DbID] = i
+			}
+		}
+		remaining := len(diffs)
+		for remaining > 0 {
+			progressed := false
+			for di := range diffs {
+				spec := &diffs[di]
+				if spec.resolved {
+					continue
+				}
+				db := &m.DBs[spec.idx]
+				parentIdx, ok := resolvedByID[db.ParentID]
+				if !ok {
+					continue
+				}
+				parent := &m.DBs[parentIdx]
+				if uint64(spec.iOff) > uint64(len(buf)) {
+					return nil, ErrManifestOffsetOOB
+				}
+				expectedSize := uint64(spec.nEntry) * (4 + uint64(m.NameBytes))
+				if uint64(spec.iOff)+expectedSize > uint64(len(buf)) {
+					return nil, ErrManifestSizeMismatch
+				}
+				// Guard against crafted nBlkOrig causing huge allocations: any block
+				// beyond len(parent.BlocksOrig) must be supplied by a differential entry.
+				if uint64(spec.nBlkOrig) > uint64(len(parent.BlocksOrig))+uint64(spec.nEntry) {
+					return nil, ErrManifestSizeMismatch
+				}
+				blocks := make([]BlockID, spec.nBlkOrig)
+				nCopy := uint32(len(parent.BlocksOrig))
+				if nCopy > spec.nBlkOrig {
+					nCopy = spec.nBlkOrig
+				}
+				for j := uint32(0); j < nCopy; j++ {
+					id := make(BlockID, m.NameBytes)
+					copy(id, parent.BlocksOrig[j])
+					blocks[j] = id
+				}
+				for j := uint32(0); j < spec.nEntry; j++ {
+					off := uint64(spec.iOff) + uint64(j)*(4+uint64(m.NameBytes))
+					blkIdx := binary.BigEndian.Uint32(buf[off : off+4])
+					if blkIdx >= spec.nBlkOrig {
+						return nil, ErrManifestSizeMismatch
+					}
+					id := make(BlockID, m.NameBytes)
+					copy(id, buf[off+4:off+4+uint64(m.NameBytes)])
+					blocks[blkIdx] = id
+				}
+				for j := nCopy; j < spec.nBlkOrig; j++ {
+					if blocks[j] == nil {
+						return nil, ErrManifestSizeMismatch
+					}
+				}
+				db.BlocksOrig = blocks
+				spec.resolved = true
+				resolvedByID[db.DbID] = spec.idx
+				remaining--
+				progressed = true
+			}
+			if !progressed {
+				for _, spec := range diffs {
+					if !spec.resolved {
+						db := &m.DBs[spec.idx]
+						return nil, fmt.Errorf("%w: db %d parent %d", ErrParentNotFound, db.DbID, db.ParentID)
+					}
+				}
+			}
+		}
 	}
 
 	if err := m.checkInvariants(); err != nil {

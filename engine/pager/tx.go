@@ -73,6 +73,7 @@ func NewWithWAL(file vfsFile, pageSize, reservedPerPage int, opts WriteOpts) (*W
 		wal:             opts.WAL,
 		directWrite:     opts.DirectWrite,
 		maxPageCount:    opts.MaxPageCount,
+		cacheCfg:        opts.Cache,
 		cache:           newPageCache(opts.Cache),
 	}, nil
 }
@@ -103,10 +104,14 @@ type WriteablePager struct {
 	bDoTruncate  bool
 	directWrite  bool
 	maxPageCount PageNo
+	cacheCfg     CacheConfig
 
-	cache    pageCache // read-only page buffer cache
-	mu       sync.Mutex
-	writerTx *Tx
+	cache         pageCache // clean page & parsed B-tree page cache
+	walCacheMu    sync.Mutex
+	walCacheStamp wal.StateStamp
+	walCacheInit  bool
+	mu            sync.Mutex
+	writerTx      *Tx
 }
 
 const defaultMaxPageCount = PageNo(^uint32(0) - 1)
@@ -130,7 +135,18 @@ type DirectWriter interface {
 var _ DirectWriter = (*WriteablePager)(nil)
 
 // SetSecureDelete toggles content zeroing for freed pages.
-func (p *WriteablePager) SetSecureDelete(on bool) { p.secureDelete = on }
+func (p *WriteablePager) SetSecureDelete(on bool) {
+	p.mu.Lock()
+	p.secureDelete = on
+	p.mu.Unlock()
+}
+
+func (p *WriteablePager) isSecureDelete() bool {
+	p.mu.Lock()
+	on := p.secureDelete
+	p.mu.Unlock()
+	return on
+}
 
 // SetMaxPageCount applies the SQLite maximum page number for future tail
 // allocations. Freelist reuse remains allowed below the limit.
@@ -138,7 +154,19 @@ func (p *WriteablePager) SetMaxPageCount(max PageNo) {
 	if max == 0 {
 		max = defaultMaxPageCount
 	}
+	p.mu.Lock()
 	p.maxPageCount = max
+	p.mu.Unlock()
+}
+
+func (p *WriteablePager) getMaxPageCount() PageNo {
+	p.mu.Lock()
+	max := p.maxPageCount
+	p.mu.Unlock()
+	if max == 0 {
+		return defaultMaxPageCount
+	}
+	return max
 }
 
 // IsDirectWrite reports whether this pager uses direct-write mode (no WAL).
@@ -149,25 +177,127 @@ func (p *WriteablePager) IsDirectWrite() bool { return p.directWrite }
 // transaction-pinned memory. It is safe to call concurrently with reads.
 func (p *WriteablePager) CacheMetrics() CacheMetrics { return p.cache.metrics() }
 
+// InvalidateCache drops all clean cached pages. Callers that swap the backing
+// file snapshot externally (such as CBS manifest reload) must call this so
+// subsequent reads observe the new backing view.
+func (p *WriteablePager) InvalidateCache() {
+	p.walCacheMu.Lock()
+	p.cache.clear()
+	p.walCacheInit = false
+	p.walCacheMu.Unlock()
+}
+
+func (p *WriteablePager) syncWALCache(ctx context.Context) (wal.StateStamp, error) {
+	stamp, err := p.wal.StateStamp(ctx)
+	if err != nil {
+		return wal.StateStamp{}, err
+	}
+	p.walCacheMu.Lock()
+	if !p.walCacheInit || p.walCacheStamp != stamp {
+		p.cache.clear()
+		p.walCacheStamp = stamp
+		p.walCacheInit = true
+	}
+	p.walCacheMu.Unlock()
+	return stamp, nil
+}
+
+func (p *WriteablePager) getWALCached(stamp wal.StateStamp, pgno PageNo) ([]byte, bool) {
+	p.walCacheMu.Lock()
+	defer p.walCacheMu.Unlock()
+	if !p.walCacheInit || p.walCacheStamp != stamp {
+		return nil, false
+	}
+	return p.cache.get(pgno)
+}
+
+func (p *WriteablePager) getWALParsedCached(stamp wal.StateStamp, pgno PageNo) *format.BTreePage {
+	p.walCacheMu.Lock()
+	defer p.walCacheMu.Unlock()
+	if !p.walCacheInit || p.walCacheStamp != stamp {
+		return nil
+	}
+	return p.cache.getParsed(pgno)
+}
+
+func (p *WriteablePager) putWALCached(stamp wal.StateStamp, pgno PageNo, buf []byte, parsed *format.BTreePage) {
+	p.walCacheMu.Lock()
+	if p.walCacheInit && p.walCacheStamp == stamp {
+		p.cache.putParsed(pgno, buf, parsed)
+	}
+	p.walCacheMu.Unlock()
+}
+
+func (p *WriteablePager) onWALCommit(preStamp, postStamp wal.StateStamp, pgnos []PageNo, dirty map[PageNo][]byte, truncated bool, totalCount PageNo) {
+	p.walCacheMu.Lock()
+	defer p.walCacheMu.Unlock()
+	if p.walCacheInit && p.walCacheStamp == preStamp {
+		for _, pgno := range pgnos {
+			p.cache.put(pgno, dirty[pgno])
+		}
+		if truncated {
+			p.cache.evictAbove(totalCount)
+		}
+	} else {
+		p.cache.clear()
+	}
+	p.walCacheStamp = postStamp
+	p.walCacheInit = true
+}
+
+func (p *WriteablePager) readMainFilePage(ctx context.Context, pgno PageNo) ([]byte, error) {
+	off := int64(pgno-1) * int64(p.pageSize)
+	buf := make([]byte, p.pageSize)
+	n, err := p.file.ReadAt(ctx, buf, off)
+	if err != nil {
+		return nil, err
+	}
+	if n != p.pageSize {
+		return nil, ErrPageOutOfRange
+	}
+	return buf, nil
+}
+
 // ReadBTreePage implements BTreePageCacher. It returns a cached, pre-parsed
 // B-tree page when available, avoiding re-allocation of cell pointer arrays
-// on every page access. On cache miss it falls through to ReadPage + decode.
+// on every page access. In WAL mode the cache is validated against the WAL's
+// committed StateStamp (frame count, checkpoint sequence, and header salts).
 func (p *WriteablePager) ReadBTreePage(ctx context.Context, pgno PageNo) (*format.BTreePage, error) {
 	if pgno == 0 {
 		return nil, ErrInvalidPageNo
 	}
-	// WAL path: no parsed-page cache (WAL pages are frame-buffer slices that
-	// differ per read, so caching would be incorrect).
 	if p.wal != nil {
-		raw, err := p.ReadPage(ctx, pgno)
+		stamp, err := p.syncWALCache(ctx)
 		if err != nil {
 			return nil, err
+		}
+		if bp := p.getWALParsedCached(stamp, pgno); bp != nil {
+			return bp, nil
+		}
+		raw, ok := p.getWALCached(stamp, pgno)
+		if !ok {
+			var walOK bool
+			raw, walOK, err = p.wal.Read(ctx, uint32(pgno))
+			if err != nil {
+				return nil, err
+			}
+			if !walOK {
+				raw, err = p.readMainFilePage(ctx, pgno)
+				if err != nil {
+					return nil, err
+				}
+			}
 		}
 		var hdrOff uint16
 		if pgno == 1 {
 			hdrOff = format.HeaderSize
 		}
-		return format.DecodeBTreePage(raw, uint32(pgno), hdrOff)
+		bp, err := format.DecodeBTreePage(raw, uint32(pgno), hdrOff)
+		if err != nil {
+			return nil, err
+		}
+		p.putWALCached(stamp, pgno, raw, bp)
+		return bp, nil
 	}
 	return readBTreePageCached(ctx, p.file, pgno, p.pageSize, &p.cache)
 }
@@ -223,19 +353,32 @@ func (p *WriteablePager) DataVersion(ctx context.Context) (int64, error) {
 }
 
 // ReadPage returns the latest committed bytes for pgno: WAL takes precedence
-// over the main db file, then consults the page cache.
+// over the main db file, consulting the bounded clean-page cache validated
+// against the WAL's StateStamp.
 func (p *WriteablePager) ReadPage(ctx context.Context, pgno PageNo) ([]byte, error) {
 	if pgno == 0 {
 		return nil, ErrInvalidPageNo
 	}
 	if p.wal != nil {
+		stamp, err := p.syncWALCache(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if buf, ok := p.getWALCached(stamp, pgno); ok {
+			return append([]byte(nil), buf...), nil
+		}
 		buf, ok, err := p.wal.Read(ctx, uint32(pgno))
 		if err != nil {
 			return nil, err
 		}
-		if ok {
-			return buf, nil
+		if !ok {
+			buf, err = p.readMainFilePage(ctx, pgno)
+			if err != nil {
+				return nil, err
+			}
 		}
+		p.putWALCached(stamp, pgno, buf, nil)
+		return append([]byte(nil), buf...), nil
 	}
 	if p.directWrite {
 		buf, err := readPageCached(ctx, p.file, pgno, p.pageSize, &p.cache)
@@ -244,16 +387,7 @@ func (p *WriteablePager) ReadPage(ctx context.Context, pgno PageNo) ([]byte, err
 		}
 		return append([]byte(nil), buf...), nil
 	}
-	off := int64(pgno-1) * int64(p.pageSize)
-	buf := make([]byte, p.pageSize)
-	n, err := p.file.ReadAt(ctx, buf, off)
-	if err != nil {
-		return nil, err
-	}
-	if n != p.pageSize {
-		return nil, ErrPageOutOfRange
-	}
-	return buf, nil
+	return p.readMainFilePage(ctx, pgno)
 }
 
 // Snapshot returns a read-only, statement-scoped view of the committed WAL.
@@ -269,12 +403,21 @@ func (p *WriteablePager) Snapshot(ctx context.Context) (Pager, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &snapshotPager{pager: p, wal: snapshot, cache: newPageCache(CacheConfig{})}, nil
+	stamp := snapshot.StateStamp()
+	p.walCacheMu.Lock()
+	if !p.walCacheInit || p.walCacheStamp != stamp {
+		p.cache.clear()
+		p.walCacheStamp = stamp
+		p.walCacheInit = true
+	}
+	p.walCacheMu.Unlock()
+	return &snapshotPager{pager: p, wal: snapshot, stamp: stamp, cache: newPageCache(p.cacheCfg)}, nil
 }
 
 type snapshotPager struct {
 	pager *WriteablePager
 	wal   *wal.Snapshot
+	stamp wal.StateStamp
 	cache pageCache
 }
 
@@ -300,25 +443,24 @@ func (p *snapshotPager) ReadPage(ctx context.Context, pgno PageNo) ([]byte, erro
 	if pgno == 0 {
 		return nil, ErrInvalidPageNo
 	}
+	if buf, ok := p.pager.getWALCached(p.stamp, pgno); ok {
+		return buf, nil
+	}
 	if buf, ok := p.cache.get(pgno); ok {
 		return buf, nil
 	}
-	if buf, ok, err := p.wal.Read(ctx, uint32(pgno)); err != nil {
-		return nil, err
-	} else if ok {
-		p.cache.put(pgno, buf)
-		return buf, nil
-	}
-	off := int64(pgno-1) * int64(p.pager.pageSize)
-	buf := make([]byte, p.pager.pageSize)
-	n, err := p.pager.file.ReadAt(ctx, buf, off)
+	buf, ok, err := p.wal.Read(ctx, uint32(pgno))
 	if err != nil {
 		return nil, err
 	}
-	if n != p.pager.pageSize {
-		return nil, ErrPageOutOfRange
+	if !ok {
+		buf, err = p.pager.readMainFilePage(ctx, pgno)
+		if err != nil {
+			return nil, err
+		}
 	}
 	p.cache.put(pgno, buf)
+	p.pager.putWALCached(p.stamp, pgno, buf, nil)
 	return buf, nil
 }
 
@@ -331,11 +473,14 @@ func (p *snapshotPager) DataVersion(context.Context) (int64, error) {
 func (p *snapshotPager) Close(context.Context) error { return p.wal.Close() }
 
 // ReadBTreePage preserves the optional pager cache interface used by B-tree
-// cursors.  WAL-backed pages are decoded per call because their raw buffers
-// are statement-local.
+// cursors, sharing the parent pager's warm WAL cache whenever the snapshot
+// matches the current WAL StateStamp.
 func (p *snapshotPager) ReadBTreePage(ctx context.Context, pgno PageNo) (*format.BTreePage, error) {
 	if pgno == 0 {
 		return nil, ErrInvalidPageNo
+	}
+	if page := p.pager.getWALParsedCached(p.stamp, pgno); page != nil {
+		return page, nil
 	}
 	if page := p.cache.getParsed(pgno); page != nil {
 		return page, nil
@@ -353,6 +498,7 @@ func (p *snapshotPager) ReadBTreePage(ctx context.Context, pgno PageNo) (*format
 		return nil, err
 	}
 	p.cache.putParsed(pgno, raw, page)
+	p.pager.putWALCached(p.stamp, pgno, raw, page)
 	return page, nil
 }
 
@@ -382,6 +528,7 @@ func (p *WriteablePager) Begin(ctx context.Context, mode TxMode) (*Tx, error) {
 			dirtySince: make(map[PageNo]uint64),
 			pageVer:    make(map[PageNo]uint64),
 			movedRoots: make(map[uint32]uint32),
+			freed:      make(map[PageNo]struct{}),
 		}
 		p.writerTx = t
 		return t, nil
@@ -431,6 +578,7 @@ type Tx struct {
 	freelistTrunk uint32
 	freelistCount uint32
 	freelistInit  bool
+	freed         map[PageNo]struct{}
 
 	// Auto-vacuum flags, snapshotted from the page-1 header at first use.
 	autoVacuum bool
@@ -466,6 +614,12 @@ type savepointFrame struct {
 
 	freelistTrunk uint32
 	freelistCount uint32
+	freelistInit  bool
+	autoVacuum    bool
+	incrVacuum    bool
+	truncateTo    PageNo
+	movedRoots    map[uint32]uint32
+	freed         map[PageNo]struct{}
 }
 
 // Savepoint snapshots write-transaction state under a case-insensitive name.
@@ -486,9 +640,25 @@ func (t *Tx) Savepoint(name string) error {
 		return ErrTxReadOnly
 	}
 	t.seq++
+	var movedSnap map[uint32]uint32
+	if len(t.movedRoots) > 0 {
+		movedSnap = make(map[uint32]uint32, len(t.movedRoots))
+		for k, v := range t.movedRoots {
+			movedSnap[k] = v
+		}
+	}
+	var freedSnap map[PageNo]struct{}
+	if len(t.freed) > 0 {
+		freedSnap = make(map[PageNo]struct{}, len(t.freed))
+		for k := range t.freed {
+			freedSnap[k] = struct{}{}
+		}
+	}
 	t.savepoints = append(t.savepoints, savepointFrame{
 		name: strings.ToLower(name), version: t.seq, allocated: t.allocated,
 		freelistTrunk: t.freelistTrunk, freelistCount: t.freelistCount,
+		freelistInit: t.freelistInit, autoVacuum: t.autoVacuum, incrVacuum: t.incrVacuum,
+		truncateTo: t.truncateTo, movedRoots: movedSnap, freed: freedSnap,
 	})
 	return nil
 }
@@ -525,11 +695,10 @@ func (t *Tx) RollbackTo(name string) error {
 			continue
 		}
 		if t.pageVer[pgno] > frame.version {
-			// Page was rewritten after the savepoint: restore the content
-			// captured at its first rewrite. If the capture is missing
-			// (defensive), keep the current buffer.
+			// Page was rewritten after the savepoint: restore a fresh copy of
+			// the captured content so subsequent rewrites cannot mutate frame.saved.
 			if saved, ok := frame.saved[pgno]; ok {
-				buf = saved
+				buf = append([]byte(nil), saved...)
 			}
 			t.pageVer[pgno] = frame.version
 		}
@@ -540,6 +709,18 @@ func (t *Tx) RollbackTo(name string) error {
 	t.allocated = frame.allocated
 	t.freelistTrunk = frame.freelistTrunk
 	t.freelistCount = frame.freelistCount
+	t.freelistInit = frame.freelistInit
+	t.autoVacuum = frame.autoVacuum
+	t.incrVacuum = frame.incrVacuum
+	t.truncateTo = frame.truncateTo
+	t.movedRoots = make(map[uint32]uint32, len(frame.movedRoots))
+	for k, v := range frame.movedRoots {
+		t.movedRoots[k] = v
+	}
+	t.freed = make(map[PageNo]struct{}, len(frame.freed))
+	for k := range frame.freed {
+		t.freed[k] = struct{}{}
+	}
 	t.savepoints = t.savepoints[:index+1]
 	return nil
 }
@@ -759,31 +940,43 @@ func (t *Tx) Allocate(ctx context.Context) (PageNo, []byte, error) {
 	if err != nil {
 		return 0, nil, err
 	}
-	max := t.pager.maxPageCount
-	if max == 0 {
-		max = defaultMaxPageCount
+	curSize := count + t.allocated
+	if t.truncateTo != 0 {
+		curSize = t.truncateTo
 	}
-	if uint64(count)+uint64(t.allocated)+1 > uint64(max) {
+	nextPg := curSize + 1
+	needPtrmap := t.autoVacuum && ptrmapPageno(uint32(t.pager.pageSize), uint32(t.pager.UsableSize()), nextPg) == nextPg
+	need := uint64(1)
+	if needPtrmap {
+		need = 2
+	}
+	max := t.pager.getMaxPageCount()
+	if uint64(curSize)+need > uint64(max) {
 		return 0, nil, ErrMaxPageCount
 	}
-	t.allocated++
-	pgno := count + t.allocated
+	pgno := nextPg
 	// In auto-vacuum databases the pointer-map pages are reserved: when
 	// the next page would be a ptrmap page, allocate it too so the caller
 	// gets a real data page (SQLite's allocateFromTail). The new ptrmap
 	// page itself is created zeroed in the dirty set.
-	if t.autoVacuum && ptrmapPageno(uint32(t.pager.pageSize), uint32(t.pager.UsableSize()), pgno) == pgno {
+	if needPtrmap {
 		pm := make([]byte, t.pager.pageSize)
 		t.dirty[pgno] = pm
+		delete(t.freed, pgno)
 		t.seq++
 		t.dirtySince[pgno] = t.seq
 		t.pageVer[pgno] = t.seq
 		t.pager.cache.pinDirty(pgno, len(pm))
-		t.allocated++
-		pgno = count + t.allocated
+		pgno++
+	}
+	if t.truncateTo != 0 {
+		t.truncateTo = pgno
+	} else {
+		t.allocated = pgno - count
 	}
 	buf := make([]byte, t.pager.pageSize)
 	t.dirty[pgno] = buf
+	delete(t.freed, pgno)
 	t.seq++
 	t.dirtySince[pgno] = t.seq
 	t.pageVer[pgno] = t.seq
@@ -820,6 +1013,22 @@ func (t *Tx) Commit(ctx context.Context) error {
 		t.abortCommit()
 		return err
 	}
+	totalCount, err := t.pager.PageCount(ctx)
+	if err != nil {
+		t.mu.Unlock()
+		t.abortCommit()
+		return err
+	}
+	totalCount += t.allocated
+	truncated := t.truncateTo != 0
+	if truncated {
+		totalCount = t.truncateTo
+		for pgno := range t.dirty {
+			if pgno > totalCount {
+				delete(t.dirty, pgno)
+			}
+		}
+	}
 	if err := t.defragmentDirtyBTreePagesLocked(); err != nil {
 		t.mu.Unlock()
 		t.abortCommit()
@@ -829,16 +1038,6 @@ func (t *Tx) Commit(ctx context.Context) error {
 	dirty := t.dirty
 	t.dirty = nil
 	t.clean = nil
-	totalCount, err := t.pager.PageCount(ctx)
-	if err != nil {
-		t.mu.Unlock()
-		t.abortCommit()
-		return err
-	}
-	totalCount += t.allocated
-	if t.truncateTo != 0 {
-		totalCount = t.truncateTo
-	}
 	// Keep the page-1 header's database-size field (offset 28) in sync
 	// with the committed size: readers that derive the size from the
 	// header (rather than the WAL commit records) must not see a stale
@@ -848,7 +1047,7 @@ func (t *Tx) Commit(ctx context.Context) error {
 	}
 	t.mu.Unlock()
 
-	if len(dirty) == 0 {
+	if len(dirty) == 0 && !truncated {
 		return t.finalize()
 	}
 
@@ -871,6 +1070,13 @@ func (t *Tx) Commit(ctx context.Context) error {
 			// first read to avoid up-front parse overhead at commit time.
 			t.pager.cache.put(pgno, dirty[pgno])
 		}
+		if truncated {
+			if err := t.pager.file.Truncate(ctx, int64(totalCount)*ps); err != nil {
+				t.abortCommit()
+				return err
+			}
+			t.pager.cache.evictAbove(totalCount)
+		}
 		return t.finalize()
 	}
 
@@ -880,6 +1086,7 @@ func (t *Tx) Commit(ctx context.Context) error {
 		t.abortCommit()
 		return ErrNoWAL
 	}
+	preStamp := w.CurrentStamp()
 	pgnos := make([]PageNo, 0, len(dirty))
 	for pgno := range dirty {
 		pgnos = append(pgnos, pgno)
@@ -902,6 +1109,7 @@ func (t *Tx) Commit(ctx context.Context) error {
 		t.abortCommit()
 		return err
 	}
+	t.pager.onWALCommit(preStamp, w.CurrentStamp(), pgnos, dirty, truncated, totalCount)
 	return t.finalize()
 }
 
@@ -910,6 +1118,12 @@ func (t *Tx) Commit(ctx context.Context) error {
 // iterators have closed, so compacting cells cannot invalidate an active cursor.
 func (t *Tx) defragmentDirtyBTreePagesLocked() error {
 	for pgno, raw := range t.dirty {
+		if t.IsPtrmapPage(pgno) {
+			continue
+		}
+		if _, isFreed := t.freed[pgno]; isFreed {
+			continue
+		}
 		headerOffset := uint16(0)
 		if pgno == 1 {
 			headerOffset = format.HeaderSize
@@ -1030,6 +1244,11 @@ func (r *txReader) UsableSize() int { return r.tx.pager.UsableSize() }
 func (r *txReader) PageCount(ctx context.Context) (PageNo, error) {
 	source := Pager(r.tx.pager)
 	r.tx.mu.Lock()
+	if r.tx.truncateTo != 0 {
+		cnt := r.tx.truncateTo
+		r.tx.mu.Unlock()
+		return cnt, nil
+	}
 	if r.tx.readPager != nil {
 		source = r.tx.readPager
 	}

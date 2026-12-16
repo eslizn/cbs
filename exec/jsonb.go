@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/big"
 	"strconv"
 	"strings"
 
@@ -1592,14 +1593,13 @@ func jsonbNodeToValue(blob []byte, i int, modeBlob bool) (format.Value, error) {
 // jsonbIntToValue converts an INT/INT5 payload, mirroring the INT case of
 // jsonReturnFromBlob (including hex-to-float edge cases).
 func jsonbIntToValue(payload []byte, op byte) (format.Value, error) {
-	sz := len(payload)
-	if sz == 0 {
+	if len(payload) == 0 {
 		return format.Value{}, errors.New("malformed JSON")
 	}
 	bNeg := false
 	start := 0
 	if payload[0] == '-' {
-		if sz < 2 {
+		if len(payload) < 2 {
 			return format.Value{}, errors.New("malformed JSON")
 		}
 		start = 1
@@ -1607,59 +1607,55 @@ func jsonbIntToValue(payload []byte, op byte) (format.Value, error) {
 	}
 	body := payload[start:]
 	if op == jsonbInt5 {
-		// Hex literal. Mirror sqlite3DecOrHexToI64: >16 significant hex
-		// digits overflow (rc=2 -> double); non-hex is malformed.
+		// Hex literal: up to 16 significant hex digits fit in uint64;
+		// larger magnitudes convert to float64 via big.Int.
 		u, sig, err := parseHex(body)
 		if err != nil {
 			return format.Value{}, errors.New("malformed JSON")
 		}
 		if sig > 16 {
-			f, ferr := strconv.ParseFloat(string(payload), 64)
-			if ferr != nil {
+			var bi big.Int
+			bi.SetString(string(body[2:]), 16)
+			f, _ := new(big.Float).SetInt(&bi).Float64()
+			if math.IsInf(f, 0) {
 				return format.Value{}, errors.New("malformed JSON")
+			}
+			if bNeg {
+				f = -f
 			}
 			return format.Value{Kind: format.ValueFloat, Float: f}, nil
 		}
-		iRes := int64(u) // bit pattern, may be negative for high-bit set
-		if iRes < 0 {
-			// 16 significant digits with the high bit set: positive
-			// value too large for SQLite integer -> float.
-			r := math.Float64frombits(u)
-			if bNeg {
-				r = -r
+		if u >= 1<<63 {
+			if bNeg && u == 1<<63 {
+				return format.Value{Kind: format.ValueInt, Int: math.MinInt64}, nil
 			}
-			return format.Value{Kind: format.ValueFloat, Float: r}, nil
+			f := float64(u)
+			if bNeg {
+				f = -f
+			}
+			return format.Value{Kind: format.ValueFloat, Float: f}, nil
 		}
+		iRes := int64(u)
 		if bNeg {
 			iRes = -iRes
 		}
 		return format.Value{Kind: format.ValueInt, Int: iRes}, nil
 	}
-	// Decimal.
-	s := string(body)
-	if s == "" {
-		return format.Value{}, errors.New("malformed JSON")
-	}
+	// Decimal: parse signed int64 directly so -9223372036854775808 yields
+	// MinInt64 while overflows in either direction promote to float64.
+	s := string(payload)
 	v, err := strconv.ParseInt(s, 10, 64)
-	if err != nil {
-		if ne, ok := err.(*strconv.NumError); ok && ne.Err == strconv.ErrRange {
-			// rc==3 (positive overflow) with '-' -> SMALLEST_INT64;
-			// otherwise convert via float.
-			if bNeg {
-				return format.Value{Kind: format.ValueInt, Int: math.MinInt64}, nil
-			}
-			f, ferr := strconv.ParseFloat(string(payload), 64)
-			if ferr != nil {
-				return format.Value{}, errors.New("malformed JSON")
-			}
-			return format.Value{Kind: format.ValueFloat, Float: f}, nil
+	if err == nil {
+		return format.Value{Kind: format.ValueInt, Int: v}, nil
+	}
+	if ne, ok := err.(*strconv.NumError); ok && ne.Err == strconv.ErrRange {
+		f, ferr := strconv.ParseFloat(s, 64)
+		if ferr != nil || math.IsInf(f, 0) {
+			return format.Value{}, errors.New("malformed JSON")
 		}
-		return format.Value{}, errors.New("malformed JSON")
+		return format.Value{Kind: format.ValueFloat, Float: f}, nil
 	}
-	if bNeg {
-		v = -v
-	}
-	return format.Value{Kind: format.ValueInt, Int: v}, nil
+	return format.Value{}, errors.New("malformed JSON")
 }
 
 // parseHex parses a 0x-prefixed hex integer (leading zeros skipped).
