@@ -39,9 +39,16 @@ type limitValidator struct {
 	err             error
 }
 
+// exprDepthError formats SQLite's exact SQLITE_LIMIT_EXPR_DEPTH diagnostic.
+type exprDepthError int
+
+func (limit exprDepthError) Error() string {
+	return fmt.Sprintf("Expression tree is too large (maximum depth %d)", int(limit))
+}
+
 func (v *limitValidator) failExprDepth() {
 	if v.err == nil {
-		v.err = fmt.Errorf("Expression tree is too large (maximum depth %d)", v.maxExprDepth)
+		v.err = exprDepthError(v.maxExprDepth)
 	}
 }
 

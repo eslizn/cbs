@@ -67,8 +67,8 @@ func TestValidateStmtLimits_AllASTBranches(t *testing.T) {
 	MaxExprDepth = 3
 	t.Cleanup(func() { MaxExprDepth = prevDepth })
 
-	if _, err := Parse(`SELECT ((((1))))`); err == nil {
-		t.Fatalf("expected depth error for nested parens")
+	if _, err := Parse(`SELECT ((((1))))`); err == nil || !strings.Contains(err.Error(), "Expression tree is too large (maximum depth 3)") {
+		t.Fatalf("expected depth error for nested parens, got %v", err)
 	}
 	if _, err := Parse(`SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT 1))))`); err == nil {
 		t.Fatalf("expected depth error for nested FROM subqueries")
@@ -78,8 +78,13 @@ func TestValidateStmtLimits_AllASTBranches(t *testing.T) {
 	for i := 0; i < 80; i++ {
 		deepFrom = "SELECT * FROM (" + deepFrom + ")"
 	}
-	if _, err := Parse(deepFrom); err == nil {
-		t.Fatalf("expected parseQuery depth error")
+	if _, err := Parse(deepFrom); err == nil || !strings.Contains(err.Error(), "Expression tree is too large") {
+		t.Fatalf("expected parseQuery depth error, got %v", err)
+	}
+	// Trigger parsePrefix recursion cap (MaxExprDepth + 64).
+	deepExpr := strings.Repeat("(", 80) + "1" + strings.Repeat(")", 80)
+	if _, err := Parse("SELECT " + deepExpr); err == nil || !strings.Contains(err.Error(), "Expression tree is too large") {
+		t.Fatalf("expected parsePrefix depth error, got %v", err)
 	}
 
 	// Exceeding MaxCTEs.

@@ -264,7 +264,7 @@ func (p *Parser) parseQuery() (ast.Query, error) {
 	p.parseDepth++
 	defer func() { p.parseDepth-- }()
 	if MaxExprDepth > 0 && p.parseDepth > MaxExprDepth*2+64 {
-		return nil, fmt.Errorf("Expression tree is too large (maximum depth %d)", MaxExprDepth)
+		return nil, exprDepthError(MaxExprDepth)
 	}
 	if p.peek().Kind == lexer.TokKeyword && p.peek().UpperValue() == "WITH" {
 		return p.parseWithSelect()
@@ -1348,7 +1348,7 @@ func (p *Parser) parsePrefix() (ast.Expr, error) {
 	p.parseDepth++
 	defer func() { p.parseDepth-- }()
 	if MaxExprDepth > 0 && p.parseDepth > MaxExprDepth+64 {
-		return nil, fmt.Errorf("Expression tree is too large (maximum depth %d)", MaxExprDepth)
+		return nil, exprDepthError(MaxExprDepth)
 	}
 	tk := p.peek()
 	switch tk.Kind {
