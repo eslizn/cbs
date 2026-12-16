@@ -185,22 +185,15 @@ func init() {
 				}
 				return format.Value{Kind: format.ValueInt, Int: n}, nil
 			case format.ValueFloat:
-				// r<0 → -r; -0.0 stays -0.0 (math.Abs would flip the sign).
-				r := a.Float
-				if r < 0 {
-					r = -r
-				}
-				return format.Value{Kind: format.ValueFloat, Float: r}, nil
+				// SQLite 3.54.0+: absFunc uses signbit(rVal), so abs(-0.0) → +0.0.
+				return format.Value{Kind: format.ValueFloat, Float: math.Abs(a.Float)}, nil
 			}
 			// TEXT/BLOB: coerce to double per SQLite; if unparseable → 0.0.
 			r, err := strconv.ParseFloat(strings.TrimSpace(valueToText(a)), 64)
 			if err != nil || math.IsNaN(r) || math.IsInf(r, 0) {
 				r = 0
 			}
-			if r < 0 {
-				r = -r
-			}
-			return format.Value{Kind: format.ValueFloat, Float: r}, nil
+			return format.Value{Kind: format.ValueFloat, Float: math.Abs(r)}, nil
 		},
 	})
 	registerScalar(&ScalarSpec{

@@ -11,6 +11,7 @@ import (
 	"github.com/eslizn/cbs/engine/pager"
 	"github.com/eslizn/cbs/sql/analyzer"
 	"github.com/eslizn/cbs/sql/ast"
+	sqlparser "github.com/eslizn/cbs/sql/parser"
 )
 
 // DropIndexExec removes an explicit CREATE INDEX definition. As with DROP
@@ -145,7 +146,9 @@ func (ce *CreateIndexExec) Run(ctx context.Context) (ExecResult, error) {
 		schema.Close()
 		return ExecResult{}, err
 	}
+	schemaCount := 0
 	for schema.Valid() {
+		schemaCount++
 		row, err := decodeRow(schema.Payload(), 5)
 		if err != nil {
 			schema.Close()
@@ -165,6 +168,9 @@ func (ce *CreateIndexExec) Run(ctx context.Context) (ExecResult, error) {
 		}
 	}
 	schema.Close()
+	if MaxSchemaObjects > 0 && schemaCount >= MaxSchemaObjects {
+		return ExecResult{}, fmt.Errorf("too many schema objects")
+	}
 
 	// Allocate a fresh LeafIndex root.
 	rootPgno, rawRoot, err := ce.Tx.Allocate(ctx)
@@ -343,6 +349,9 @@ type CreateTriggerExec struct {
 }
 
 func (te *CreateTriggerExec) Run(ctx context.Context) (ExecResult, error) {
+	if sqlparser.MaxTriggerSteps > 0 && len(te.Stmt.Bodies) > sqlparser.MaxTriggerSteps {
+		return ExecResult{}, fmt.Errorf("too many statements in trigger")
+	}
 	// Simplified sql text; the parser doesn't provide sourceSlice for triggers.
 	values := []format.Value{
 		{Kind: format.ValueText, Bytes: []byte("trigger")},
@@ -354,12 +363,14 @@ func (te *CreateTriggerExec) Run(ctx context.Context) (ExecResult, error) {
 	payload := encodeRecord(values)
 
 	maxRow := int64(0)
+	schemaCount := 0
 	sc := btree.NewTableCursor(te.Tx.AsReader(), te.SchemaRoot)
 	if err := sc.First(ctx); err != nil {
 		sc.Close()
 		return ExecResult{}, err
 	}
 	for sc.Valid() {
+		schemaCount++
 		row, err := decodeRow(sc.Payload(), 5)
 		if err != nil {
 			sc.Close()
@@ -381,6 +392,9 @@ func (te *CreateTriggerExec) Run(ctx context.Context) (ExecResult, error) {
 		}
 	}
 	sc.Close()
+	if MaxSchemaObjects > 0 && schemaCount >= MaxSchemaObjects {
+		return ExecResult{}, fmt.Errorf("too many schema objects")
+	}
 
 	ins := &btree.SplittingInserter{
 		Tx: te.Tx, RootPage: te.SchemaRoot,
@@ -437,12 +451,14 @@ func (ve *CreateViewExec) Run(ctx context.Context) (ExecResult, error) {
 	payload := encodeRecord(values)
 
 	maxRow := int64(0)
+	schemaCount := 0
 	sc := btree.NewTableCursor(ve.Tx.AsReader(), ve.SchemaRoot)
 	if err := sc.First(ctx); err != nil {
 		sc.Close()
 		return ExecResult{}, err
 	}
 	for sc.Valid() {
+		schemaCount++
 		row, err := decodeRow(sc.Payload(), 5)
 		if err != nil {
 			sc.Close()
@@ -464,6 +480,9 @@ func (ve *CreateViewExec) Run(ctx context.Context) (ExecResult, error) {
 		}
 	}
 	sc.Close()
+	if MaxSchemaObjects > 0 && schemaCount >= MaxSchemaObjects {
+		return ExecResult{}, fmt.Errorf("too many schema objects")
+	}
 
 	ins := &btree.SplittingInserter{
 		Tx: ve.Tx, RootPage: ve.SchemaRoot,

@@ -1,6 +1,6 @@
-# SQLite 3.53.4 compatibility status
+# SQLite 3.55.0 compatibility status
 
-Generated from `conformance/sqlite-3.53.4.json`; do not edit manually.
+Generated from `conformance/sqlite-3.55.0.json`; do not edit manually.
 
 | Category | Total | Supported | Partial | Unsupported | Out of scope |
 |---|---:|---:|---:|---:|---:|

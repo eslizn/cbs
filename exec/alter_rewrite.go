@@ -1,10 +1,13 @@
 package exec
 
 import (
+	"fmt"
 	"strings"
 
+	"github.com/eslizn/cbs/sql/analyzer"
 	"github.com/eslizn/cbs/sql/ast"
 	"github.com/eslizn/cbs/sql/lexer"
+	sqlparser "github.com/eslizn/cbs/sql/parser"
 )
 
 // This file implements token-based SQL text rewriting for ALTER TABLE.
@@ -837,3 +840,226 @@ func walkExpr(expression ast.Expr, visit func(ast.Expr)) {
 		walkExpr(node.Expr, visit)
 	}
 }
+
+// checkRenameColumnInJoin checks whether renaming oldCol on table would affect
+// a USING(...) clause or NATURAL JOIN in a view or trigger definition
+// (mirroring SQLite 3.55.0's renameColumnJoinCheck).
+func checkRenameColumnInJoin(sql, objType, objName, table, oldCol string, cat Catalog) error {
+	stmts, err := sqlparser.Parse(sql)
+	if err != nil || len(stmts) != 1 {
+		return nil
+	}
+	prepFor := func(isNat bool) string {
+		if objType == "trigger" {
+			return "within TRIGGER"
+		}
+		if isNat {
+			return "in VIEW"
+		}
+		return "of VIEW"
+	}
+	var checkErr error
+	tableHasCol := func(tblName string) bool {
+		if cat == nil {
+			return false
+		}
+		t := cat.Lookup(tblName)
+		if t == nil {
+			return false
+		}
+		for _, c := range t.Columns {
+			if strings.EqualFold(c.Name, oldCol) {
+				return true
+			}
+		}
+		return false
+	}
+
+	var walkQuery func(q ast.Query)
+	var walkExprSubqueries func(e ast.Expr)
+	var walkFromItem func(item ast.FromItem) []string
+
+	walkExprSubqueries = func(e ast.Expr) {
+		if e == nil || checkErr != nil {
+			return
+		}
+		walkExpr(e, func(node ast.Expr) {
+			if checkErr != nil {
+				return
+			}
+			switch v := node.(type) {
+			case *ast.SubqueryExpr:
+				walkQuery(v.Query)
+			case *ast.ExistsExpr:
+				walkQuery(v.Query)
+			case *ast.InSubqueryExpr:
+				walkExprSubqueries(v.Expr)
+				walkQuery(v.Query)
+			}
+		})
+	}
+
+	// walkFromItem walks a FROM tree left-to-right, validating every JoinExpr's
+	// USING / NATURAL clause and returning the base table names on the left.
+	walkFromItem = func(item ast.FromItem) []string {
+		if item == nil || checkErr != nil {
+			return nil
+		}
+		switch v := item.(type) {
+		case *ast.TableRef:
+			return []string{v.Name}
+		case *ast.SubqueryRef:
+			walkQuery(v.Query)
+		case *ast.ParenJoinRef:
+			return walkFromItem(v.Inner)
+		case *ast.JoinExpr:
+			leftTables := walkFromItem(v.Left)
+			if checkErr != nil {
+				return leftTables
+			}
+			rightTables := walkFromItem(v.Right)
+			if checkErr != nil {
+				return append(leftTables, rightTables...)
+			}
+			walkExprSubqueries(v.On)
+			if checkErr != nil {
+				return append(leftTables, rightTables...)
+			}
+
+			// Determine whether oldCol is matched by USING(...) or NATURAL JOIN.
+			matchedUsing := false
+			for _, u := range v.Using {
+				if strings.EqualFold(u, oldCol) {
+					matchedUsing = true
+					break
+				}
+			}
+			if matchedUsing || v.Natural {
+				rightMatch := ""
+				for _, rt := range rightTables {
+					if tableHasCol(rt) {
+						rightMatch = rt
+						break
+					}
+				}
+				leftMatch := ""
+				for _, lt := range leftTables {
+					if tableHasCol(lt) {
+						leftMatch = lt
+						break
+					}
+				}
+				// For NATURAL JOIN, oldCol participates only when present on both sides.
+				participates := matchedUsing || (leftMatch != "" && rightMatch != "")
+				if participates && (strings.EqualFold(rightMatch, table) || strings.EqualFold(leftMatch, table)) {
+					if v.Natural {
+						checkErr = fmt.Errorf("cannot rename %s because it participates in a NATURAL JOIN %s %s", oldCol, prepFor(true), objName)
+					} else {
+						checkErr = fmt.Errorf("cannot rename %s because it appears in a USING clause %s %s", oldCol, prepFor(false), objName)
+					}
+					return nil
+				}
+			}
+			return append(leftTables, rightTables...)
+		}
+		return nil
+	}
+
+	walkWith := func(w *ast.WithClause) {
+		if w == nil || checkErr != nil {
+			return
+		}
+		for _, cte := range w.CTEs {
+			walkQuery(cte.Query)
+			if cte.RecursiveQuery != nil {
+				walkQuery(cte.RecursiveQuery)
+			}
+		}
+	}
+
+	walkQuery = func(q ast.Query) {
+		if q == nil || checkErr != nil {
+			return
+		}
+		switch s := q.(type) {
+		case *ast.SelectStmt:
+			walkWith(s.With)
+			walkFromItem(s.From)
+			for _, c := range s.Cols {
+				walkExprSubqueries(c.Expr)
+			}
+			walkExprSubqueries(s.Where)
+			for _, g := range s.GroupBy {
+				walkExprSubqueries(g)
+			}
+			walkExprSubqueries(s.Having)
+			for _, o := range s.OrderBy {
+				walkExprSubqueries(o.Expr)
+			}
+			walkExprSubqueries(s.Limit)
+			walkExprSubqueries(s.Offset)
+		case *ast.UnionStmt:
+			walkWith(s.With)
+			if s.Left != nil {
+				walkQuery(s.Left)
+			}
+			if s.Right != nil {
+				walkQuery(s.Right)
+			}
+			for _, o := range s.OrderBy {
+				walkExprSubqueries(o.Expr)
+			}
+			walkExprSubqueries(s.Limit)
+			walkExprSubqueries(s.Offset)
+		}
+	}
+
+	walkStmt := func(st ast.Stmt) {
+		if st == nil || checkErr != nil {
+			return
+		}
+		switch s := st.(type) {
+		case *ast.SelectStmt:
+			walkQuery(s)
+		case *ast.UnionStmt:
+			walkQuery(s)
+		case *ast.InsertStmt:
+			walkWith(s.With)
+			if s.Select != nil {
+				walkQuery(s.Select)
+			}
+			for _, row := range s.Rows {
+				for _, e := range row {
+					walkExprSubqueries(e)
+				}
+			}
+		case *ast.UpdateStmt:
+			walkWith(s.With)
+			if s.From != nil {
+				// Target table is implicitly the leftmost source in UPDATE ... FROM.
+				walkFromItem(&ast.JoinExpr{Left: s.Table, Right: s.From})
+			}
+			for _, set := range s.Sets {
+				walkExprSubqueries(set.Value)
+			}
+			walkExprSubqueries(s.Where)
+		case *ast.DeleteStmt:
+			walkWith(s.With)
+			walkExprSubqueries(s.Where)
+		}
+	}
+
+	switch st := stmts[0].(type) {
+	case *ast.CreateViewStmt:
+		walkQuery(st.Query)
+	case *ast.CreateTriggerStmt:
+		walkExprSubqueries(st.When)
+		for _, b := range st.Bodies {
+			walkStmt(b)
+		}
+	}
+	return checkErr
+}
+
+// unused guard to keep analyzer referenced if catalog lookup grows.
+var _ *analyzer.Table

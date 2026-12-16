@@ -235,10 +235,41 @@ func (t *FTS5Table) Command(ctx context.Context, row []format.Value) error {
 		return t.pgszLocked(row)
 	case "delete":
 		return t.contentlessDeleteLocked(ctx, row)
+	case "secure-delete":
+		return t.secureDeleteLocked(row)
 	case "special":
 		return t.specialLocked(ctx, row)
 	}
 	return fmt.Errorf("fts5: %s: unknown command %q", t.name, string(row[0].Bytes))
+}
+
+// secureDeleteLocked handles INSERT INTO t(t, rank) VALUES('secure-delete', 0|1).
+// SQLite 3.55.0 raises an error if secure-delete is set on a contentless_delete=1 table.
+func (t *FTS5Table) secureDeleteLocked(row []format.Value) error {
+	if t.contentlessDelete {
+		return fmt.Errorf("'secure-delete' may not be used with a contentless_delete=1 table")
+	}
+	if len(row) < 2 {
+		return fmt.Errorf("fts5: %s: secure-delete requires a 0 or 1 argument", t.name)
+	}
+	var val int64
+	switch row[1].Kind {
+	case format.ValueInt:
+		val = row[1].Int
+	case format.ValueText:
+		n, err := strconv.ParseInt(strings.TrimSpace(string(row[1].Bytes)), 10, 64)
+		if err != nil {
+			return fmt.Errorf("fts5: %s: invalid secure-delete value", t.name)
+		}
+		val = n
+	default:
+		return fmt.Errorf("fts5: %s: invalid secure-delete value", t.name)
+	}
+	if val != 0 && val != 1 {
+		return fmt.Errorf("fts5: %s: secure-delete argument must be 0 or 1", t.name)
+	}
+	t.secureDelete = (val == 1)
+	return nil
 }
 
 // insertRowLocked indexes row under rowID and maintains the content

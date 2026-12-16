@@ -30,7 +30,7 @@ conformance oracle，CBS 生产包保持纯 Go。
 
 ## Conformance
 
-`conformance/` 保存机器可读的 SQLite 3.53.4 feature manifest；`internal/conformance/` 保存参考 runner、协议、差分 tracer 和固定 corpus。它们是测试输入和验证代码，不是可选的项目说明文档，因此应继续纳入版本库。
+`conformance/` 保存机器可读的 SQLite 3.55.0 feature manifest；`internal/conformance/` 保存参考 runner、协议、差分 tracer 和固定 corpus。它们是测试输入和验证代码，不是可选的项目说明文档，因此应继续纳入版本库。
 
 ## 兼容性文档
 

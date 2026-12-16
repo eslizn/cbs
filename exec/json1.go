@@ -398,17 +398,13 @@ func (p *jsonParser) parseNumber() (*jNode, error) {
 			if end == p.pos+2 {
 				return nil, p.err()
 			}
-			v, _ := strconv.ParseUint(p.s[p.pos+2:end], 16, 64)
-			raw := strconv.FormatUint(v, 10)
-			if neg {
-				raw = "-" + raw
-			}
-			i := int64(v)
-			if neg {
-				i = -i
-			}
+			ival, rval, status := jsonConvertInteger([]byte(p.s[start:end]))
 			p.pos = end
-			return &jNode{kind: jInt, raw: raw, i: i}, nil
+			if status == 0 {
+				return &jNode{kind: jInt, raw: strconv.FormatInt(ival, 10), i: ival}, nil
+			}
+			raw, _ := sqlitePrintf("%!0.17g", []format.Value{{Kind: format.ValueFloat, Float: rval}})
+			return &jNode{kind: jInt, raw: raw, i: 0, f: rval}, nil
 		}
 	}
 	isInt := true
@@ -469,27 +465,14 @@ func (p *jsonParser) parseNumber() (*jNode, error) {
 		}
 	}
 	if isInt {
-		var i int64
-		if neg {
-			if v, err := strconv.ParseInt(raw, 10, 64); err == nil {
-				i = v
-			} else if v, err := strconv.ParseFloat(raw, 64); err == nil {
-				// Integer literal out of int64 range: keep as real value
-				// but the json type remains "integer" per its spelling.
-				return &jNode{kind: jInt, raw: raw, i: 0, f: v}, nil
-			} else {
-				return nil, p.err()
-			}
-		} else {
-			if v, err := strconv.ParseInt(raw, 10, 64); err == nil {
-				i = v
-			} else if v, err := strconv.ParseFloat(raw, 64); err == nil {
-				return &jNode{kind: jInt, raw: raw, i: 0, f: v}, nil
-			} else {
-				return nil, p.err()
-			}
+		if v, err := strconv.ParseInt(raw, 10, 64); err == nil {
+			return &jNode{kind: jInt, raw: raw, i: v}, nil
 		}
-		return &jNode{kind: jInt, raw: raw, i: i}, nil
+		// Integer literal out of int64 range: treat as the nearest
+		// IEEE-754 float64 (including ±Inf on overflow) while preserving
+		// "integer" json_type per its spelling (SQLite 3.55.0).
+		v, _ := strconv.ParseFloat(raw, 64)
+		return &jNode{kind: jInt, raw: raw, i: 0, f: v}, nil
 	}
 	f, err := strconv.ParseFloat(raw, 64)
 	if err != nil {

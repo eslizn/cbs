@@ -30,9 +30,9 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
-	"github.com/eslizn/cbs/engine/btree"
 	"github.com/eslizn/cbs/engine/format"
 	"github.com/eslizn/cbs/engine/pager"
 	"github.com/eslizn/cbs/engine/wal"
@@ -655,6 +655,82 @@ type Conn struct {
 	// attachOrder records the ATTACH order of attached names, mirroring
 	// SQLite's database_list sequence numbering.
 	attachOrder []string
+
+	// inPrepare tracks active PrepareContext invocations on this connection so
+	// reentrant DDL (e.g. from a virtual table callback) is blocked (SQLite 3.55.0).
+	inPrepare atomic.Int32
+	// defensive mirrors SQLITE_DBCONFIG_DEFENSIVE (default false, matching
+	// SQLite's library default). When enabled, shadow tables are protected
+	// from direct CREATE INDEX / ALTER TABLE / DROP TABLE / CREATE TRIGGER.
+	defensive atomic.Bool
+	// activeMu guards activeWriters, tracking tables currently being written
+	// by DML statements on this connection so concurrent DDL is rejected.
+	activeMu      sync.Mutex
+	activeWriters map[string]int
+}
+
+// SetDefensive toggles SQLITE_DBCONFIG_DEFENSIVE mode on this connection.
+func (c *Conn) SetDefensive(on bool) {
+	c.defensive.Store(on)
+}
+
+// Defensive reports whether SQLITE_DBCONFIG_DEFENSIVE mode is enabled.
+func (c *Conn) Defensive() bool {
+	return c.defensive.Load()
+}
+
+func (c *Conn) beginWriteTable(name string) func() {
+	key := strings.ToLower(name)
+	c.activeMu.Lock()
+	if c.activeWriters == nil {
+		c.activeWriters = make(map[string]int)
+	}
+	c.activeWriters[key]++
+	c.activeMu.Unlock()
+	return func() {
+		c.activeMu.Lock()
+		if n := c.activeWriters[key]; n <= 1 {
+			delete(c.activeWriters, key)
+		} else {
+			c.activeWriters[key] = n - 1
+		}
+		c.activeMu.Unlock()
+	}
+}
+
+func (c *Conn) guardDDL(targetTable string) error {
+	if c.inPrepare.Load() > 0 {
+		return errs.New(errs.Locked, "database schema is locked")
+	}
+	if targetTable != "" {
+		key := strings.ToLower(targetTable)
+		c.activeMu.Lock()
+		writing := c.activeWriters[key] > 0
+		c.activeMu.Unlock()
+		if writing {
+			return errs.New(errs.Locked, fmt.Sprintf("database table is locked: %s", targetTable))
+		}
+	}
+	return nil
+}
+
+func (c *Conn) isShadowTable(name string) bool {
+	if c.catalog == nil || name == "" {
+		return false
+	}
+	for _, tbl := range c.catalog.Tables() {
+		if !tbl.Virtual || tbl.VirtualTbl == nil {
+			continue
+		}
+		if so, ok := tbl.VirtualTbl.(vtab.ShadowOwner); ok {
+			for _, sh := range so.ShadowTables() {
+				if strings.EqualFold(sh, name) {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func (c *Conn) dataVersion(ctx context.Context) (int64, error) {
@@ -1326,6 +1402,8 @@ func (c *Conn) PrepareContext(ctx context.Context, query string) (stmt driver.St
 	if c.closed {
 		return nil, ErrConnClosed
 	}
+	c.inPrepare.Add(1)
+	defer c.inPrepare.Add(-1)
 	if err := c.reloadIfStale(ctx); err != nil {
 		return nil, err
 	}
@@ -1662,7 +1740,13 @@ func (s *Stmt) QueryContext(ctx context.Context, args []driver.NamedValue) (rows
 	if pragma, ok := s.raw.(*ast.PragmaStmt); ok {
 		name := strings.ToLower(pragma.Name)
 		if name == "integrity_check" || name == "quick_check" {
-			problems := integrityCheck(ctx, s.conn.activeReadPager(), s.conn.hdr, s.catalog)
+			maxErrors := 0
+			if pragma.Value != "" {
+				if n, err := strconv.Atoi(strings.TrimSpace(pragma.Value)); err == nil && n > 0 {
+					maxErrors = n
+				}
+			}
+			problems := exec.CheckIntegrity(ctx, s.conn.activeReadPager(), s.conn.hdr, s.catalog, eval, name == "quick_check", maxErrors)
 			rows := make([][]driver.Value, 0, len(problems)+1)
 			if len(problems) == 0 {
 				rows = append(rows, []driver.Value{"ok"})
@@ -2685,69 +2769,6 @@ func countWalkSelect(walker func(ast.Expr), s *ast.SelectStmt, max *int) {
 	if s.Offset != nil {
 		walker(s.Offset)
 	}
-}
-
-// integrityCheck walks the database structure and reports problems:
-// header sanity, page accounting, and a full b-tree traversal of every
-// table and index root page. A clean database yields no problems.
-func integrityCheck(ctx context.Context, pg pager.Pager, hdr *format.DBHeader, cat *analyzer.Catalog) []string {
-	var problems []string
-	if hdr.PageSize < 512 || hdr.PageSize > 65536 || hdr.PageSize&(hdr.PageSize-1) != 0 {
-		problems = append(problems, fmt.Sprintf("Page size is %d - should be a power of two between 512 and 65536", hdr.PageSize))
-	}
-	// Walk every table and index root page.
-	indexRoots := make(map[pager.PageNo]bool)
-	tableRoots := make(map[pager.PageNo]bool)
-	tableRoots[1] = true // sqlite_schema
-	for _, tbl := range cat.Tables() {
-		if tbl.RootPage > 0 {
-			tableRoots[pager.PageNo(tbl.RootPage)] = true
-		}
-		for _, idx := range tbl.Indexes {
-			if idx.RootPage > 0 {
-				indexRoots[pager.PageNo(idx.RootPage)] = true
-			}
-		}
-	}
-	for root := range tableRoots {
-		cur := btree.NewTableCursor(pg, root)
-		if err := cur.First(ctx); err != nil {
-			problems = append(problems, fmt.Sprintf("Page %d: btree open failed: %v", root, err))
-			continue
-		}
-		count := 0
-		for cur.Valid() {
-			count++
-			if err := cur.Next(ctx); err != nil {
-				problems = append(problems, fmt.Sprintf("Page %d: btree traversal failed at row %d: %v", root, count, err))
-				break
-			}
-		}
-		cur.Close()
-	}
-	for root := range indexRoots {
-		cur := btree.NewIndexCursor(pg, root)
-		if err := cur.First(ctx); err != nil {
-			problems = append(problems, fmt.Sprintf("Page %d: index btree open failed: %v", root, err))
-			continue
-		}
-		count := 0
-		for cur.Valid() {
-			count++
-			if err := cur.Next(ctx); err != nil {
-				problems = append(problems, fmt.Sprintf("Page %d: index traversal failed at row %d: %v", root, count, err))
-				break
-			}
-		}
-		cur.Close()
-	}
-	// Freelist consistency.
-	if hdr.FreelistPages > 0 && hdr.FreelistTrunk != 0 {
-		if _, err := pg.ReadPage(ctx, pager.PageNo(hdr.FreelistTrunk)); err != nil {
-			problems = append(problems, fmt.Sprintf("unable to read freelist trunk page %d", hdr.FreelistTrunk))
-		}
-	}
-	return problems
 }
 
 // loadVirtualTable recreates a virtual table from its stored

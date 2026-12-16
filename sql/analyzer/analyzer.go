@@ -108,6 +108,7 @@ type Table struct {
 	CTERecursiveQuery    ast.Query
 	CTERecursiveAnalyzed *Analyzed // analyzed recursive half
 	CTERecursiveAll      bool      // recursion uses UNION ALL (queue) vs UNION (distinct)
+	cteCost              int       // expanded CTE cursor count for SQLITE_LIMIT_CTES DoS defense
 
 	// Values holds the expression rows of a FROM (VALUES ...) operand;
 	// nil for tables and subqueries.
@@ -1318,7 +1319,144 @@ func ProcessWithClause(w *ast.WithClause, cat *Catalog) (*Catalog, error) {
 // bodies are split by the parser into anchor + recursive term; the
 // anchor must not reference the CTE itself (SQLite: "circular
 // reference").
+// MaxCTEs mirrors SQLite 3.55.0's SQLITE_LIMIT_CTES (default 50000),
+// capping both CTE definitions and exponential nested CTE join expansions.
+var MaxCTEs = 50000
+
+// queryCTECost sums the expanded cursor cost of all CTE references inside q
+// (including subqueries and joins), capping at limit+1 once exceeded.
+func queryCTECost(q ast.Query, cat *Catalog, limit int) int {
+	if q == nil || limit <= 0 {
+		return 0
+	}
+	cost := 0
+	add := func(n int) {
+		cost += n
+		if cost > limit+1 {
+			cost = limit + 1
+		}
+	}
+	var walkFrom func(ast.FromItem)
+	var walkExpr func(ast.Expr)
+	var walkQuery func(ast.Query)
+
+	walkFrom = func(fi ast.FromItem) {
+		if fi == nil || cost > limit {
+			return
+		}
+		switch v := fi.(type) {
+		case *ast.TableRef:
+			if tbl := cat.Lookup(v.Name); tbl != nil && tbl.cteCost > 0 {
+				add(tbl.cteCost)
+			}
+			for _, a := range v.Args {
+				walkExpr(a)
+			}
+		case *ast.SubqueryRef:
+			walkQuery(v.Query)
+		case *ast.ParenJoinRef:
+			walkFrom(v.Inner)
+		case *ast.JoinExpr:
+			walkFrom(v.Left)
+			walkFrom(v.Right)
+			walkExpr(v.On)
+		}
+	}
+	walkExpr = func(e ast.Expr) {
+		if e == nil || cost > limit {
+			return
+		}
+		switch v := e.(type) {
+		case *ast.UnaryOp:
+			walkExpr(v.Expr)
+		case *ast.BinaryOp:
+			walkExpr(v.Left)
+			walkExpr(v.Right)
+		case *ast.ParenExpr:
+			walkExpr(v.Expr)
+		case *ast.CollateExpr:
+			walkExpr(v.Expr)
+		case *ast.IsNullExpr:
+			walkExpr(v.Expr)
+		case *ast.IsDistinctFromExpr:
+			walkExpr(v.Left)
+			walkExpr(v.Right)
+		case *ast.BetweenExpr:
+			walkExpr(v.Expr)
+			walkExpr(v.Lower)
+			walkExpr(v.Upper)
+		case *ast.LikeExpr:
+			walkExpr(v.Expr)
+			walkExpr(v.Pattern)
+			walkExpr(v.Escape)
+		case *ast.MatchExpr:
+			walkExpr(v.Expr)
+			walkExpr(v.Pattern)
+		case *ast.InListExpr:
+			walkExpr(v.Expr)
+			for _, x := range v.Values {
+				walkExpr(x)
+			}
+		case *ast.RowExpr:
+			for _, x := range v.Values {
+				walkExpr(x)
+			}
+		case *ast.FuncCall:
+			for _, a := range v.Args {
+				walkExpr(a)
+			}
+			walkExpr(v.Filter)
+		case *ast.CaseExpr:
+			walkExpr(v.CaseExpr)
+			for _, w := range v.Whens {
+				walkExpr(w.When)
+				walkExpr(w.Then)
+			}
+			walkExpr(v.Else)
+		case *ast.SubqueryExpr:
+			walkQuery(v.Query)
+		case *ast.ExistsExpr:
+			walkQuery(v.Query)
+		case *ast.InSubqueryExpr:
+			walkExpr(v.Expr)
+			walkQuery(v.Query)
+		}
+	}
+	walkQuery = func(sub ast.Query) {
+		if sub == nil || cost > limit {
+			return
+		}
+		switch s := sub.(type) {
+		case *ast.SelectStmt:
+			walkFrom(s.From)
+			for _, c := range s.Cols {
+				walkExpr(c.Expr)
+			}
+			walkExpr(s.Where)
+			for _, g := range s.GroupBy {
+				walkExpr(g)
+			}
+			walkExpr(s.Having)
+			for _, o := range s.OrderBy {
+				walkExpr(o.Expr)
+			}
+		case *ast.UnionStmt:
+			if s.Left != nil {
+				walkQuery(s.Left)
+			}
+			if s.Right != nil {
+				walkQuery(s.Right)
+			}
+		}
+	}
+	walkQuery(q)
+	return cost
+}
+
 func processWithClause(w *ast.WithClause, cat *Catalog) (*Catalog, error) {
+	if MaxCTEs > 0 && len(w.CTEs) > MaxCTEs {
+		return nil, fmt.Errorf("%w: too many CTEs", ErrAnalyze)
+	}
 	cteCat := &Catalog{
 		tables:      make(map[string]*Table, len(cat.tables)),
 		views:       cat.views,
@@ -1337,6 +1475,7 @@ func processWithClause(w *ast.WithClause, cat *Catalog) (*Catalog, error) {
 		}
 	}
 	seen := make(map[string]bool)
+	totalCost := 0
 	for _, cte := range w.CTEs {
 		lower := strings.ToLower(cte.Name)
 		if seen[lower] {
@@ -1359,6 +1498,19 @@ func processWithClause(w *ast.WithClause, cat *Catalog) (*Catalog, error) {
 		}
 		if recursive && queryReferencesTable(cte.Query, cte.Name) {
 			return nil, fmt.Errorf("%w: circular reference: %s", ErrAnalyze, cte.Name)
+		}
+		// Compute expanded cursor cost before analyzing to stop exponential
+		// nested CTE join DoS bombs (SQLite 3.55.0 SQLITE_LIMIT_CTES).
+		thisCost := 1
+		if MaxCTEs > 0 {
+			thisCost += queryCTECost(cte.Query, cteCat, MaxCTEs)
+			if cte.RecursiveQuery != nil {
+				thisCost += queryCTECost(cte.RecursiveQuery, cteCat, MaxCTEs)
+			}
+			totalCost += thisCost
+			if thisCost > MaxCTEs || totalCost > MaxCTEs {
+				return nil, fmt.Errorf("%w: too many CTEs", ErrAnalyze)
+			}
 		}
 		subAnalyzed, err := AnalyzeQuery(cte.Query, cteCat)
 		if err != nil {
@@ -1394,6 +1546,7 @@ func processWithClause(w *ast.WithClause, cat *Catalog) (*Catalog, error) {
 			CTERecursiveQuery: cte.RecursiveQuery,
 			CTERecursiveAll:   cte.RecursiveAll,
 			CTEAnalyzed:       subAnalyzed,
+			cteCost:           thisCost,
 		}
 		// A CTE shadows any TEMP or main table with the same name.
 		if cteCat.TempTables != nil {

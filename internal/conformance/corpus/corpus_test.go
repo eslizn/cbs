@@ -70,7 +70,7 @@ func buildCBSRunner(t *testing.T, ctx context.Context) string {
 }
 
 // TestCorpusDifferential runs every pinned public sqllogictest workload
-// differentially: each record executes against the official SQLite 3.53.4
+// differentially: each record executes against the official SQLite 3.55.0
 // reference runner and against CBS, and results, storage classes, ordering
 // and error categories must match. Out-of-scope cases are classified
 // exclusions; nothing is skipped.

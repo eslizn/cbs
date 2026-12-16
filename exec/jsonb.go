@@ -15,8 +15,6 @@ package exec
 import (
 	"errors"
 	"fmt"
-	"math"
-	"math/big"
 	"strconv"
 	"strings"
 
@@ -625,33 +623,8 @@ func (e *jsonbEnc) translate(i int) (int, int) {
 					j = e.err
 					break
 				}
-				// Maybe an unquoted JSON5 key.
-				j += json5Whitespace(z, j)
-				op := byte(jsonbText)
-				isUnquoted := j < len(z) && (isId1(z[j]) ||
-					(z[j] == '\\' && jsonIs4HexB(z, j+1)))
-				if isUnquoted {
-					if z[j] == '\\' {
-						op = jsonbTextJ
-					}
-					k := j + 1
-					for k < len(z) && ((isId2(z[k]) && json5Whitespace(z, k) == 0) ||
-						(z[k] == '\\' && jsonIs4HexB(z, k+1))) {
-						if z[k] == '\\' && jsonIs4HexB(z, k+1) {
-							op = jsonbTextJ
-						}
-						k++
-					}
-					if len(e.blob) != iBlob {
-						return -1, -1 // failed key parse must not append
-					}
-					e.appendNode(op, k-j, z[j:k])
-					x = k
-					code = 1
-				} else {
-					if code != -1 {
-						e.err = j
-					}
+				x, code = e.parseUnquotedLabel(j, iBlob, code)
+				if code <= 0 {
 					return -1, -1
 				}
 			}
@@ -659,8 +632,16 @@ func (e *jsonbEnc) translate(i int) (int, int) {
 				// Key must have been encoded as a text node.
 				t := e.blob[iBlob] & 0x0f
 				if t < jsonbText || t > jsonbTextRaw {
-					e.err = j
-					return -1, -1
+					jws := j + json5Whitespace(z, j)
+					if jws < len(z) && isId1(z[jws]) {
+						// JSON5 unquoted label spelling a keyword or special
+						// number (true, false, null, NaN, Infinity).
+						e.blob = e.blob[:iBlob]
+						x, _ = e.parseUnquotedLabel(j, iBlob, 0)
+					} else {
+						e.err = j
+						return -1, -1
+					}
 				}
 				j = x
 				if j < len(z) && z[j] == ':' {
@@ -1127,35 +1108,15 @@ func jsonbRenderTextTo(sb *strings.Builder, blob []byte, i int) error {
 		if sz == 0 {
 			return errors.New("malformed JSON")
 		}
-		// Hex integer -> decimal; overflow renders 9.0e999. The payload
-		// is "0x..." with an optional sign; digits start at offset 2.
-		k := 2
-		neg := false
-		if payload[0] == '-' {
-			neg = true
-			k++
-		} else if payload[0] == '+' {
-			k++
-		}
-		var u uint64
-		overflow := false
-		for ; k < len(payload); k++ {
-			if !isHexDigit(payload[k]) {
-				return errors.New("malformed JSON")
-			}
-			if u>>60 != 0 {
-				overflow = true
-			} else {
-				u = u*16 + uint64(jsonHexToInt(payload[k]))
-			}
-		}
-		if overflow {
-			sb.WriteString("9.0e999")
-		} else if neg {
-			sb.WriteString("-")
-			sb.WriteString(strconv.FormatUint(u, 10))
-		} else {
-			sb.WriteString(strconv.FormatUint(u, 10))
+		ival, rval, status := jsonConvertInteger(payload)
+		switch status {
+		case 0:
+			sb.WriteString(strconv.FormatInt(ival, 10))
+		case 1:
+			text, _ := sqlitePrintf("%!0.17g", []format.Value{{Kind: format.ValueFloat, Float: rval}})
+			sb.WriteString(text)
+		default:
+			return errors.New("malformed JSON")
 		}
 	case jsonbFloat5:
 		if sz == 0 {
@@ -1590,91 +1551,119 @@ func jsonbNodeToValue(blob []byte, i int, modeBlob bool) (format.Value, error) {
 	}
 }
 
-// jsonbIntToValue converts an INT/INT5 payload, mirroring the INT case of
-// jsonReturnFromBlob (including hex-to-float edge cases).
-func jsonbIntToValue(payload []byte, op byte) (format.Value, error) {
-	if len(payload) == 0 {
-		return format.Value{}, errors.New("malformed JSON")
+// parseUnquotedLabel parses a JSON5 unquoted object key starting at j (after
+// optional JSON5 whitespace) and appends the resulting text node to e.blob.
+func (e *jsonbEnc) parseUnquotedLabel(j, iBlob, prevCode int) (int, int) {
+	z := e.z
+	j += json5Whitespace(z, j)
+	op := byte(jsonbText)
+	isUnquoted := j < len(z) && (isId1(z[j]) ||
+		(z[j] == '\\' && jsonIs4HexB(z, j+1)))
+	if !isUnquoted {
+		if prevCode != -1 {
+			e.err = j
+		}
+		return -1, -1
 	}
-	bNeg := false
-	start := 0
-	if payload[0] == '-' {
-		if len(payload) < 2 {
-			return format.Value{}, errors.New("malformed JSON")
-		}
-		start = 1
-		bNeg = true
+	if z[j] == '\\' {
+		op = jsonbTextJ
 	}
-	body := payload[start:]
-	if op == jsonbInt5 {
-		// Hex literal: up to 16 significant hex digits fit in uint64;
-		// larger magnitudes convert to float64 via big.Int.
-		u, sig, err := parseHex(body)
-		if err != nil {
-			return format.Value{}, errors.New("malformed JSON")
+	k := j + 1
+	for k < len(z) && ((isId2(z[k]) && json5Whitespace(z, k) == 0) ||
+		(z[k] == '\\' && jsonIs4HexB(z, k+1))) {
+		if z[k] == '\\' && jsonIs4HexB(z, k+1) {
+			op = jsonbTextJ
 		}
-		if sig > 16 {
-			var bi big.Int
-			bi.SetString(string(body[2:]), 16)
-			f, _ := new(big.Float).SetInt(&bi).Float64()
-			if math.IsInf(f, 0) {
-				return format.Value{}, errors.New("malformed JSON")
-			}
-			if bNeg {
-				f = -f
-			}
-			return format.Value{Kind: format.ValueFloat, Float: f}, nil
-		}
-		if u >= 1<<63 {
-			if bNeg && u == 1<<63 {
-				return format.Value{Kind: format.ValueInt, Int: math.MinInt64}, nil
-			}
-			f := float64(u)
-			if bNeg {
-				f = -f
-			}
-			return format.Value{Kind: format.ValueFloat, Float: f}, nil
-		}
-		iRes := int64(u)
-		if bNeg {
-			iRes = -iRes
-		}
-		return format.Value{Kind: format.ValueInt, Int: iRes}, nil
+		k++
 	}
-	// Decimal: parse signed int64 directly so -9223372036854775808 yields
-	// MinInt64 while overflows in either direction promote to float64.
-	s := string(payload)
-	v, err := strconv.ParseInt(s, 10, 64)
-	if err == nil {
-		return format.Value{Kind: format.ValueInt, Int: v}, nil
-	}
-	if ne, ok := err.(*strconv.NumError); ok && ne.Err == strconv.ErrRange {
-		f, ferr := strconv.ParseFloat(s, 64)
-		if ferr != nil || math.IsInf(f, 0) {
-			return format.Value{}, errors.New("malformed JSON")
-		}
-		return format.Value{Kind: format.ValueFloat, Float: f}, nil
-	}
-	return format.Value{}, errors.New("malformed JSON")
+	e.appendNode(op, k-j, z[j:k])
+	return k, 1
 }
 
-// parseHex parses a 0x-prefixed hex integer (leading zeros skipped).
-func parseHex(z []byte) (u uint64, sigDigits int, err error) {
-	if len(z) < 2 || z[0] != '0' || (z[1] != 'x' && z[1] != 'X') {
-		return 0, 0, errors.New("malformed JSON")
+// jsonConvertInteger ports SQLite 3.55.0's jsonConvertInteger().
+// It parses a decimal or 0x-prefixed hexadecimal integer literal.
+// Returns status 0 when the value fits in signed int64 (stored in ival),
+// status 1 when it overflows int64 and promotes to the nearest float64
+// (stored in rval, which may be ±Inf on IEEE-754 overflow), or status 2
+// when malformed.
+func jsonConvertInteger(zIn []byte) (ival int64, rval float64, status int) {
+	sz := len(zIn)
+	if sz == 0 {
+		return 0, 0, 2
 	}
-	i := 2
-	for i < len(z) && z[i] == '0' {
-		i++
+	k := 0
+	bNeg := false
+	if zIn[0] == '-' {
+		bNeg = true
+		k = 1
+	} else if zIn[0] == '+' {
+		k = 1
 	}
-	for ; i < len(z); i++ {
-		if !isHexDigit(z[i]) {
-			return 0, 0, errors.New("malformed JSON")
+	var u uint64
+	rOverflow := 1.0
+	if k+2 < sz && zIn[k] == '0' && (zIn[k+1] == 'x' || zIn[k+1] == 'X') {
+		k += 2
+		for k < sz {
+			if !isHexDigit(zIn[k]) {
+				return 0, 0, 2
+			}
+			if u>>60 != 0 {
+				rOverflow *= 16.0
+			} else {
+				u = u*16 + uint64(jsonHexToInt(zIn[k]))
+			}
+			k++
 		}
-		u = u*16 + uint64(jsonHexToInt(z[i]))
-		sigDigits++
+	} else if k >= sz {
+		return 0, 0, 2
+	} else {
+		for k < sz {
+			if zIn[k] < '0' || zIn[k] > '9' {
+				return 0, 0, 2
+			}
+			if u>>60 != 0 {
+				rOverflow *= 10.0
+			} else {
+				u = u*10 + uint64(zIn[k]-'0')
+			}
+			k++
+		}
 	}
-	return u, sigDigits, nil
+	if rOverflow > 1.0 || (u > 0x7fffffffffffffff && (!bNeg || u > 0x8000000000000000)) {
+		r := rOverflow * float64(u)
+		if bNeg {
+			r = -r
+		}
+		return 0, r, 1
+	}
+	v := int64(u)
+	if bNeg && u != 0x8000000000000000 {
+		v = -v
+	}
+	return v, 0, 0
+}
+
+// jsonbIntToValue converts an INT/INT5 payload, mirroring SQLite 3.55.0's
+// JSONB_INT / JSONB_INT5 cases of jsonReturnFromBlob.
+func jsonbIntToValue(payload []byte, op byte) (format.Value, error) {
+	ival, rval, k := jsonConvertInteger(payload)
+	switch k {
+	case 0:
+		return format.Value{Kind: format.ValueInt, Int: ival}, nil
+	case 1:
+		iX := 0
+		if len(payload) > 0 && (payload[0] == '-' || payload[0] == '+') {
+			iX = 1
+		}
+		if iX+1 >= len(payload) || payload[iX] != '0' || (payload[iX+1] != 'x' && payload[iX+1] != 'X') {
+			// Decimal integer too large for int64: parse with a single
+			// rounding (allowing ±Inf on float64 overflow).
+			rval, _ = strconv.ParseFloat(string(payload), 64)
+		}
+		return format.Value{Kind: format.ValueFloat, Float: rval}, nil
+	default:
+		return format.Value{}, errors.New("malformed JSON")
+	}
 }
 
 // jsonbArrayCount returns the number of elements in the array node at i.

@@ -11,10 +11,11 @@ import (
 	"github.com/eslizn/cbs/errs"
 )
 
-// sqlitePrintf renders a format string with SQLite's printf() semantics,
-// ported from sqlite3_str_vappendf (VXPRINTF). Returns (text, isNull):
-// isNull is true when the accumulated output is empty — SQLite reports
-// NULL for printf(”) and for formats whose first conversion is invalid.
+// sqlitePrintf renders a format string with SQLite 3.55.0 printf() semantics,
+// ported from sqlite3_str_vappendf (VXPRINTF) and sqlite3_result_str().
+// Non-NULL format strings always yield TEXT (including "" for printf(”) or
+// formats whose first conversion is invalid); NULL is only returned by the
+// caller when no format argument is passed or the format argument is NULL.
 func sqlitePrintf(formatString string, args []format.Value) (string, bool) {
 	s, isNull, _ := sqlitePrintfErr(formatString, args)
 	return s, isNull
@@ -23,7 +24,7 @@ func sqlitePrintf(formatString string, args []format.Value) (string, bool) {
 func sqlitePrintfErr(formatString string, args []format.Value) (string, bool, error) {
 	a := &printfArgs{args: args}
 	var out strings.Builder
-	null := true // nothing appended yet → result is NULL
+	null := false // SQLite 3.54.0+: sqlite3_result_str returns "" (non-NULL TEXT) on empty output
 	f := formatString
 	for i := 0; i < len(f); i++ {
 		c := f[i]
@@ -210,33 +211,20 @@ func sqlitePrintfErr(formatString string, args []format.Value) (string, bool, er
 				goto doWidth
 			} else if s.isSpecial == 1 {
 				if flagZeroPad {
-					// 9 followed by zeros (rendered via huge iDP)
-					var sb strings.Builder
+					s.z = "9"
+					s.iDP = 1000
+					s.n = 1
+				} else {
 					if s.sign == '-' {
-						sb.WriteByte('-')
+						bufpt = "-Inf"
 					} else if flagPrefix != 0 {
-						sb.WriteByte(flagPrefix)
+						bufpt = string(flagPrefix) + "Inf"
+					} else {
+						bufpt = "Inf"
 					}
-					sb.WriteByte('9')
-					for k := 0; k < precision; k++ {
-						sb.WriteByte('0')
-					}
-					if precision > 0 {
-						sb.WriteByte('.')
-					}
-					bufpt = sb.String()
 					length = len(bufpt)
 					goto doWidth
 				}
-				if s.sign == '-' {
-					bufpt = "-Inf"
-				} else if flagPrefix != 0 {
-					bufpt = string(flagPrefix) + "Inf"
-				} else {
-					bufpt = "Inf"
-				}
-				length = len(bufpt)
-				goto doWidth
 			}
 			var prefix byte
 			if s.sign == '-' {
@@ -436,8 +424,13 @@ func sqlitePrintfErr(formatString string, args []format.Value) (string, bool, er
 			if longvalue == 0 {
 				flagAlternate = false
 			}
-			if flagZeroPad && precision < width-int(boolToInt(prefix != 0)) {
-				precision = width - int(boolToInt(prefix != 0))
+			if flagZeroPad {
+				if flagAlternate && infop.prefix != 0 {
+					width -= len(printfPrefix(infop.prefix))
+				}
+				if precision < width-int(boolToInt(prefix != 0)) {
+					precision = width - int(boolToInt(prefix != 0))
+				}
 			}
 			base := int(infop.base)
 			digits := ""
@@ -607,6 +600,56 @@ func sqlitePrintfErr(formatString string, args []format.Value) (string, bool, er
 			}
 			bufpt = string(buf)
 			length = len(bufpt)
+			goto adjustWidthForUTF8
+		case etESCAPE_j, etESCAPE_J:
+			t := a.getText()
+			if t == nil {
+				if xtype == etESCAPE_J {
+					bufpt = "null"
+				} else {
+					bufpt = ""
+				}
+			} else {
+				escarg := string(t)
+				px := len(escarg)
+				if precision >= 0 {
+					if flagAltform2 {
+						px = utf8PrefixLen(escarg, precision)
+					} else if precision < px {
+						px = precision
+					}
+				}
+				var sb strings.Builder
+				sb.Grow(px + 2)
+				if xtype == etESCAPE_J {
+					sb.WriteByte('"')
+				}
+				const hexDigits = "0123456789abcdef"
+				for k2 := 0; k2 < px; k2++ {
+					ch := escarg[k2]
+					if ch == '"' || ch == '\\' {
+						sb.WriteByte('\\')
+						sb.WriteByte(ch)
+					} else if ch <= 0x1f {
+						sb.WriteByte('\\')
+						if (uint(1)<<ch)&0x3700 != 0 {
+							sb.WriteByte("btn?fr"[ch-8])
+						} else {
+							sb.WriteString("u00")
+							sb.WriteByte(hexDigits[ch>>4])
+							sb.WriteByte(hexDigits[ch&0xf])
+						}
+					} else {
+						sb.WriteByte(ch)
+					}
+				}
+				if xtype == etESCAPE_J {
+					sb.WriteByte('"')
+				}
+				bufpt = sb.String()
+			}
+			length = len(bufpt)
+			goto adjustWidthForUTF8
 		case etCHARX:
 			// SQLite's %c takes a text argument and renders its first
 			// UTF-8 character (integers are converted to text first, so
@@ -946,6 +989,8 @@ const (
 	etESCAPE_w  = 14
 	etORDINAL   = 15
 	etDECIMAL   = 16
+	etESCAPE_j  = 17
+	etESCAPE_J  = 18
 
 	flagSigned = 1
 	flagString = 4
@@ -985,6 +1030,10 @@ func printfInfoOf(c byte) *printfInfo {
 		return &printfInfo{typ: etESCAPE_Q, flags: flagString}
 	case 'w':
 		return &printfInfo{typ: etESCAPE_w, flags: flagString}
+	case 'j':
+		return &printfInfo{typ: etESCAPE_j, flags: flagString}
+	case 'J':
+		return &printfInfo{typ: etESCAPE_J, flags: flagString}
 	case 'p':
 		return &printfInfo{typ: etPOINTER, base: 16, prefix: 1}
 	case 'r':

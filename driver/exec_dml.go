@@ -235,6 +235,7 @@ func (s *Stmt) dmlCatalog(w *ast.WithClause) (*analyzer.Catalog, error) {
 }
 
 func (s *Stmt) execInsert(ctx context.Context, st *ast.InsertStmt, params *exec.EvalContext) (driver.Result, error) {
+	defer s.conn.beginWriteTable(st.Table.Name)()
 	tbl := s.catalog.Lookup(st.Table.Name)
 	if tbl == nil {
 		if view := s.catalog.LookupView(st.Table.Name); view != nil {
@@ -545,6 +546,7 @@ func (s *Stmt) execUpdateFrom(ctx context.Context, st *ast.UpdateStmt, tbl *anal
 }
 
 func (s *Stmt) execUpdate(ctx context.Context, st *ast.UpdateStmt, params *exec.EvalContext) (driver.Result, error) {
+	defer s.conn.beginWriteTable(st.Table.Name)()
 	tbl := s.catalog.Lookup(st.Table.Name)
 	if tbl == nil {
 		if view := s.catalog.LookupView(st.Table.Name); view != nil {
@@ -646,6 +648,7 @@ func rejectGeneratedAssignments(table *analyzer.Table, columns []int) error {
 }
 
 func (s *Stmt) execDelete(ctx context.Context, st *ast.DeleteStmt, params *exec.EvalContext) (driver.Result, error) {
+	defer s.conn.beginWriteTable(st.Table.Name)()
 	tbl := s.catalog.Lookup(st.Table.Name)
 	if tbl == nil {
 		if view := s.catalog.LookupView(st.Table.Name); view != nil {

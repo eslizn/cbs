@@ -421,7 +421,11 @@ func (ae *AlterTableExec) renameSequenceRow(ctx context.Context, oldName, newNam
 // exposes it; nil otherwise.
 func (ae *AlterTableExec) catalogViews() []*analyzer.View {
 	if shim, ok := ae.Catalog.(catalogShim); ok {
-		return shim.Views()
+		out := shim.Views()
+		for _, v := range shim.TempViews {
+			out = append(out, v)
+		}
+		return out
 	}
 	return nil
 }
@@ -433,6 +437,15 @@ func (ae *AlterTableExec) catalogTriggers() []*analyzer.TriggerInfo {
 		return shim.Triggers()
 	}
 	return nil
+}
+
+// isRowidAlias reports whether col is one of SQLite's special rowid alias
+// names (ROWID, _ROWID_, OID) on a rowid table (SQLite 3.54.0+).
+func isRowidAlias(tbl *analyzer.Table, col string) bool {
+	if tbl == nil || tbl.WithoutRowID {
+		return false
+	}
+	return strings.EqualFold(col, "rowid") || strings.EqualFold(col, "_rowid_") || strings.EqualFold(col, "oid")
 }
 
 func (ae *AlterTableExec) alterRenameColumn(ctx context.Context, tbl *analyzer.Table, oldRow []format.Value, rowID int64) (ExecResult, error) {
@@ -447,6 +460,12 @@ func (ae *AlterTableExec) alterRenameColumn(ctx context.Context, tbl *analyzer.T
 	}
 	if colIdx < 0 {
 		return ExecResult{}, fmt.Errorf("exec: no such column: %q", oldName)
+	}
+	if isRowidAlias(tbl, oldName) {
+		return ExecResult{}, fmt.Errorf("exec: cannot rename from rowid alias: %s", oldName)
+	}
+	if isRowidAlias(tbl, newName) {
+		return ExecResult{}, fmt.Errorf("exec: cannot rename to rowid alias: %s", newName)
 	}
 	if strings.EqualFold(oldName, newName) {
 		return ExecResult{SchemaChanged: true}, nil // no-op rename
@@ -470,6 +489,38 @@ func (ae *AlterTableExec) alterRenameColumn(ctx context.Context, tbl *analyzer.T
 	rows, err := ae.schemaRows(ctx)
 	if err != nil {
 		return ExecResult{}, err
+	}
+	// Pre-validate views and triggers for USING / NATURAL JOIN references
+	// before modifying any schema rows (SQLite 3.55.0).
+	for i := range rows {
+		if rows[i].rowID == rowID {
+			continue
+		}
+		rowType := schemaRowType(&rows[i])
+		if rowType != "view" && rowType != "trigger" {
+			continue
+		}
+		sql := schemaRowSQL(&rows[i])
+		if sql == "" {
+			continue
+		}
+		if err := checkRenameColumnInJoin(sql, rowType, schemaRowName(&rows[i]), tbl.Name, oldName, ae.Catalog); err != nil {
+			return ExecResult{}, err
+		}
+	}
+	for _, v := range ae.catalogViews() {
+		if v != nil && v.SQL != "" {
+			if err := checkRenameColumnInJoin(v.SQL, "view", v.Name, tbl.Name, oldName, ae.Catalog); err != nil {
+				return ExecResult{}, err
+			}
+		}
+	}
+	for _, tr := range ae.catalogTriggers() {
+		if tr != nil && tr.SQL != "" {
+			if err := checkRenameColumnInJoin(tr.SQL, "trigger", tr.Name, tbl.Name, oldName, ae.Catalog); err != nil {
+				return ExecResult{}, err
+			}
+		}
 	}
 	for i := range rows {
 		if rows[i].rowID == rowID {
@@ -607,6 +658,9 @@ func (ae *AlterTableExec) alterDropColumn(ctx context.Context, tbl *analyzer.Tab
 	}
 	if colIdx < 0 {
 		return ExecResult{}, fmt.Errorf("exec: no such column: %q", colName)
+	}
+	if isRowidAlias(tbl, colName) {
+		return ExecResult{}, fmt.Errorf("exec: cannot drop rowid alias: %s", colName)
 	}
 	if len(tbl.Columns) <= 1 {
 		return ExecResult{}, fmt.Errorf("exec: cannot drop column %q: no other columns exist", colName)
@@ -891,6 +945,9 @@ func (ae *AlterTableExec) alterAddColumn(ctx context.Context, tbl *analyzer.Tabl
 	}
 	if newCol.Unique {
 		return ExecResult{}, fmt.Errorf("exec: Cannot add a UNIQUE column")
+	}
+	if isRowidAlias(tbl, newCol.Name) {
+		return ExecResult{}, fmt.Errorf("exec: cannot add rowid alias: %s", newCol.Name)
 	}
 	if newCol.NotNull && (newCol.Default == nil || isNullLiteral(newCol.Default)) {
 		return ExecResult{}, fmt.Errorf("exec: Cannot add a NOT NULL column with default value NULL")

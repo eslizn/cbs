@@ -26,7 +26,7 @@ var Exclusions = []Exclusion{
 		Reason: "cascade of the excluded empty-trigger-body CREATE: the trigger never exists, so the drop fails exactly like the pinned reference",
 		Assert: "error no such trigger"},
 	{File: "evidence/slt_lang_droptrigger.test", SQL: "BEGIN END",
-		Reason: "upstream file declares statement ok for an empty trigger body, but pinned SQLite 3.53.4 rejects it (near END: syntax error); CBS matches the reference",
+		Reason: "upstream file declares statement ok for an empty trigger body, but pinned SQLite 3.55.0 rejects it (near END: syntax error); CBS matches the reference",
 		Assert: "error before END"},
 	{File: "evidence/slt_lang_aggfunc.test", Line: 482, SQL: "SELECT sum(DISTINCT x) FROM t1",
 		Reason: "the reference integer-overflow is plan-order dependent: with index t1i1 present SQLite accumulates DISTINCT values in sorted order and overflows; CBS aggregates in insertion order and returns the exact integer sum. The upstream expectation is an empty TBD placeholder, so the artifact is outside the differential contract",

@@ -64,6 +64,7 @@ func (m *jsonEachModule) OpenFunc(ctx context.Context, args []format.Value) (vta
 		rootPath = valueToText(args[1])
 	}
 	root := 0
+	var rootArrayIdx int64
 	if rootPath != "$" {
 		if len(rootPath) == 0 || rootPath[0] != '$' {
 			return nil, fmt.Errorf("bad JSON path: '%s'", rootPath)
@@ -80,11 +81,12 @@ func (m *jsonEachModule) OpenFunc(ctx context.Context, args []format.Value) (vta
 			return &jsonEachCursor{}, nil // zero rows
 		}
 		root = r.idx
+		rootArrayIdx = r.arrayIdx
 	}
 
 	cur := &jsonEachCursor{blob: blob, blobMode: m.blob, rootPath: rootPath, root: root}
 	if m.tree {
-		rootKey, rootParent := jsonTreeRootKeyAndParent(rootPath, elems)
+		rootKey, rootParent := jsonTreeRootKeyAndParent(rootPath, elems, rootArrayIdx)
 		cur.rows = cur.walkTree(root, int64(root), rootPath, rootParent, -1, rootKey)
 	} else {
 		cur.rows = cur.walkEach(root, rootPath)
@@ -295,52 +297,39 @@ func (c *jsonEachCursor) walkTree(node int, id int64, fullkey, path string, pare
 }
 
 // jsonTreeRootKeyAndParent returns the (key, path) pair for the root row of
-// json_tree(doc, rootPath), matching SQLite's jsonEachOpenTree rules.
-func jsonTreeRootKeyAndParent(rootPath string, elems []jsonbPathElem) (format.Value, string) {
+// json_tree(doc, rootPath), matching SQLite 3.55.0's jsonEachColumn and
+// jsonEachPathLength rules.
+func jsonTreeRootKeyAndParent(rootPath string, elems []jsonbPathElem, resolvedArrayIdx int64) (format.Value, string) {
 	if rootPath == "$" || len(elems) == 0 {
 		return format.Value{Kind: format.ValueNull}, "$"
 	}
+	parent := "$"
+	if splitPos := jsonPathLastComponentStart(rootPath); splitPos > 0 {
+		parent = rootPath[:splitPos]
+	}
 	last := elems[len(elems)-1]
 	if last.kind == jsonbPathKey {
-		// Split at the '.' introducing the final key component.
-		dotPos := jsonPathLastKeyDot(rootPath)
-		parent := "$"
-		if dotPos > 0 {
-			parent = rootPath[:dotPos]
-		}
 		keyBytes := last.key
 		if !last.rawKey {
 			keyBytes = jsonbUnescapeBytes(last.key)
 		}
 		return format.Value{Kind: format.ValueText, Bytes: keyBytes}, parent
 	}
-	tail := rootPath[1:]
-	if len(tail) > 0 && tail[0] == '.' {
-		return format.Value{Kind: format.ValueText, Bytes: []byte(tail[1:])}, "$"
+	if last.kind == jsonbPathIndex {
+		return format.Value{Kind: format.ValueInt, Int: resolvedArrayIdx}, parent
 	}
-	if len(tail) > 0 && tail[0] == '[' {
-		end := 1
-		for end < len(tail) && tail[end] >= '0' && tail[end] <= '9' {
-			end++
-		}
-		if end > 1 {
-			if idx, err := strconv.ParseInt(tail[1:end], 10, 64); err == nil {
-				return format.Value{Kind: format.ValueInt, Int: idx}, "$"
-			}
-		}
-	}
-	return format.Value{Kind: format.ValueText, Bytes: []byte(tail)}, "$"
+	return format.Value{Kind: format.ValueText, Bytes: []byte(rootPath[1:])}, parent
 }
 
-// jsonPathLastKeyDot returns the index of the '.' starting the final key
-// component in a validated JSON path, respecting quoted keys.
-func jsonPathLastKeyDot(path string) int {
-	lastDot := -1
+// jsonPathLastComponentStart returns the index of the '.' or '[' starting the
+// final component in a validated JSON path, respecting quoted keys.
+func jsonPathLastComponentStart(path string) int {
+	lastStart := -1
 	pos := 1 // skip '$'
 	for pos < len(path) {
 		switch path[pos] {
 		case '.':
-			lastDot = pos
+			lastStart = pos
 			pos++
 			if pos < len(path) && path[pos] == '"' {
 				pos++
@@ -360,6 +349,7 @@ func jsonPathLastKeyDot(path string) int {
 				}
 			}
 		case '[':
+			lastStart = pos
 			for pos < len(path) && path[pos] != ']' {
 				pos++
 			}
@@ -370,7 +360,7 @@ func jsonPathLastKeyDot(path string) int {
 			pos++
 		}
 	}
-	return lastDot
+	return lastStart
 }
 
 func jsonbUnescapeBytes(src []byte) []byte {

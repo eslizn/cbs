@@ -1,7 +1,7 @@
 {
-  "profile": "sqlite-3.53.4",
-  "sqlite_version": "3.53.4",
-  "sqlite_source_id": "2026-07-24 19:02:57 bf7c7f30031888f4e796e429ab3978879485813aaca6f641c7b33e4e09459bcc",
+  "profile": "sqlite-3.55.0",
+  "sqlite_version": "3.55.0",
+  "sqlite_source_id": "2026-12-07 14:18:39 c63252be05c68d554991a6c822b67595ea358916c16f2c27d1c611000e56a985",
   "compile_options": [
     "SQLITE_DQS=0",
     "SQLITE_ENABLE_COLUMN_METADATA",
@@ -1161,9 +1161,15 @@
         "engine/pager",
         "engine/wal"
       ],
-      "positive_cases": ["connection-local read/write value follows SQLite's analysis_limit contract"],
-      "boundary_cases": ["zero disables the limit"],
-      "error_cases": ["negative assignments are rejected"]
+      "positive_cases": [
+        "connection-local read/write value follows SQLite's analysis_limit contract"
+      ],
+      "boundary_cases": [
+        "zero disables the limit"
+      ],
+      "error_cases": [
+        "negative assignments are rejected"
+      ]
     },
     {
       "id": "pragma.application_id",
@@ -1226,9 +1232,15 @@
         "engine/pager",
         "engine/wal"
       ],
-      "positive_cases": ["connection-local automatic_index read/write contract is implemented"],
-      "boundary_cases": ["default is enabled as in SQLite"],
-      "error_cases": ["invalid assignments are rejected"]
+      "positive_cases": [
+        "connection-local automatic_index read/write contract is implemented"
+      ],
+      "boundary_cases": [
+        "default is enabled as in SQLite"
+      ],
+      "error_cases": [
+        "invalid assignments are rejected"
+      ]
     },
     {
       "id": "pragma.busy_timeout",
@@ -1285,7 +1297,9 @@
       ],
       "positive_cases": [],
       "boundary_cases": [],
-      "error_cases": ["unknown pragma names remain rejected"]
+      "error_cases": [
+        "unknown pragma names remain rejected"
+      ]
     },
     {
       "id": "pragma.case_sensitive_like",
@@ -1409,9 +1423,15 @@
         "engine/pager",
         "engine/wal"
       ],
-      "positive_cases": ["data_version is readable from a connection"],
-      "boundary_cases": ["default version is stable for a connection without external commits"],
-      "error_cases": ["unknown pragma names remain rejected"]
+      "positive_cases": [
+        "data_version is readable from a connection"
+      ],
+      "boundary_cases": [
+        "default version is stable for a connection without external commits"
+      ],
+      "error_cases": [
+        "unknown pragma names remain rejected"
+      ]
     },
     {
       "id": "pragma.database_list",
@@ -1598,9 +1618,15 @@
         "engine/pager",
         "engine/wal"
       ],
-      "positive_cases": ["full_column_names prefixes unaliased result columns with their source table"],
-      "boundary_cases": ["explicit aliases and expressions are not rewritten"],
-      "error_cases": ["invalid boolean assignments match the reference error class"]
+      "positive_cases": [
+        "full_column_names prefixes unaliased result columns with their source table"
+      ],
+      "boundary_cases": [
+        "explicit aliases and expressions are not rewritten"
+      ],
+      "error_cases": [
+        "invalid boolean assignments match the reference error class"
+      ]
     },
     {
       "id": "pragma.fullfsync",
@@ -1667,9 +1693,15 @@
         "engine/pager",
         "engine/wal"
       ],
-      "positive_cases": ["connection-local ignore_check_constraints disables CHECK enforcement"],
-      "boundary_cases": ["setting toggles without changing table definitions and resets on new connection"],
-      "error_cases": ["invalid boolean values match the reference error class"]
+      "positive_cases": [
+        "connection-local ignore_check_constraints disables CHECK enforcement"
+      ],
+      "boundary_cases": [
+        "setting toggles without changing table definitions and resets on new connection"
+      ],
+      "error_cases": [
+        "invalid boolean values match the reference error class"
+      ]
     },
     {
       "id": "pragma.incremental_vacuum",
@@ -1814,9 +1846,15 @@
         "engine/pager",
         "engine/wal"
       ],
-      "positive_cases": ["journal_size_limit accepts and reports a non-negative limit"],
-      "boundary_cases": ["default is -1"],
-      "error_cases": ["negative assignments are rejected"]
+      "positive_cases": [
+        "journal_size_limit accepts and reports a non-negative limit"
+      ],
+      "boundary_cases": [
+        "default is -1"
+      ],
+      "error_cases": [
+        "negative assignments are rejected"
+      ]
     },
     {
       "id": "pragma.legacy_alter_table",
@@ -1829,9 +1867,15 @@
         "engine/pager",
         "engine/wal"
       ],
-      "positive_cases": ["legacy_alter_table connection setting is readable and writable"],
-      "boundary_cases": ["default is disabled"],
-      "error_cases": ["invalid assignments are rejected"]
+      "positive_cases": [
+        "legacy_alter_table connection setting is readable and writable"
+      ],
+      "boundary_cases": [
+        "default is disabled"
+      ],
+      "error_cases": [
+        "invalid assignments are rejected"
+      ]
     },
     {
       "id": "pragma.legacy_file_format",
@@ -1880,9 +1924,15 @@
         "engine/pager",
         "engine/wal"
       ],
-      "positive_cases": ["max_page_count is readable and accepts an in-range page limit"],
-      "boundary_cases": ["default is the SQLite maximum page number"],
-      "error_cases": ["invalid assignments are rejected"]
+      "positive_cases": [
+        "max_page_count is readable and accepts an in-range page limit"
+      ],
+      "boundary_cases": [
+        "default is the SQLite maximum page number"
+      ],
+      "error_cases": [
+        "invalid assignments are rejected"
+      ]
     },
     {
       "id": "pragma.mmap_size",
@@ -1932,9 +1982,15 @@
         "engine/pager",
         "engine/wal"
       ],
-      "positive_cases": ["PRAGMA optimize executes successfully"],
-      "boundary_cases": ["optimization is a no-row operation when no ANALYZE work is pending"],
-      "error_cases": ["unknown pragma names remain rejected"]
+      "positive_cases": [
+        "PRAGMA optimize executes successfully"
+      ],
+      "boundary_cases": [
+        "optimization is a no-row operation when no ANALYZE work is pending"
+      ],
+      "error_cases": [
+        "unknown pragma names remain rejected"
+      ]
     },
     {
       "id": "pragma.page_count",
@@ -1989,9 +2045,15 @@
         "engine/pager",
         "engine/wal"
       ],
-      "positive_cases": ["PRAGMA pragma_list returns the deterministic pinned pragma inventory"],
-      "boundary_cases": ["inventory includes supported, unsupported and out-of-scope entries"],
-      "error_cases": ["assignment form is rejected as read-only"]
+      "positive_cases": [
+        "PRAGMA pragma_list returns the deterministic pinned pragma inventory"
+      ],
+      "boundary_cases": [
+        "inventory includes supported, unsupported and out-of-scope entries"
+      ],
+      "error_cases": [
+        "assignment form is rejected as read-only"
+      ]
     },
     {
       "id": "pragma.query_only",
@@ -2046,9 +2108,15 @@
         "engine/pager",
         "engine/wal"
       ],
-      "positive_cases": ["connection-local read_uncommitted state is readable and writable"],
-      "boundary_cases": ["default isolation and multi-connection behavior match SQLite without shared-cache dirty reads"],
-      "error_cases": ["invalid boolean values match the reference error class"]
+      "positive_cases": [
+        "connection-local read_uncommitted state is readable and writable"
+      ],
+      "boundary_cases": [
+        "default isolation and multi-connection behavior match SQLite without shared-cache dirty reads"
+      ],
+      "error_cases": [
+        "invalid boolean values match the reference error class"
+      ]
     },
     {
       "id": "pragma.recursive_triggers",
@@ -2082,9 +2150,15 @@
         "engine/pager",
         "engine/wal"
       ],
-      "positive_cases": ["reverse_unordered_selects is readable and writable per connection"],
-      "boundary_cases": ["default is disabled"],
-      "error_cases": ["invalid assignments are rejected"]
+      "positive_cases": [
+        "reverse_unordered_selects is readable and writable per connection"
+      ],
+      "boundary_cases": [
+        "default is disabled"
+      ],
+      "error_cases": [
+        "invalid assignments are rejected"
+      ]
     },
     {
       "id": "pragma.schema_version",
@@ -2149,9 +2223,15 @@
         "engine/pager",
         "engine/wal"
       ],
-      "positive_cases": ["short_column_names returns bare names for unaliased columns"],
-      "boundary_cases": ["qualified references, joins and explicit aliases"],
-      "error_cases": ["invalid boolean assignments match the reference error class"]
+      "positive_cases": [
+        "short_column_names returns bare names for unaliased columns"
+      ],
+      "boundary_cases": [
+        "qualified references, joins and explicit aliases"
+      ],
+      "error_cases": [
+        "invalid boolean assignments match the reference error class"
+      ]
     },
     {
       "id": "pragma.shrink_memory",
@@ -2196,9 +2276,15 @@
         "engine/pager",
         "engine/wal"
       ],
-      "positive_cases": ["PRAGMA stats executes successfully with the empty default result"],
-      "boundary_cases": ["no stats rows are returned without an active shell statistics mode"],
-      "error_cases": ["unknown pragma names remain rejected"]
+      "positive_cases": [
+        "PRAGMA stats executes successfully with the empty default result"
+      ],
+      "boundary_cases": [
+        "no stats rows are returned without an active shell statistics mode"
+      ],
+      "error_cases": [
+        "unknown pragma names remain rejected"
+      ]
     },
     {
       "id": "pragma.synchronous",
@@ -2380,9 +2466,15 @@
         "engine/pager",
         "engine/wal"
       ],
-      "positive_cases": ["wal_autocheckpoint accepts and reports its connection-local threshold"],
-      "boundary_cases": ["default threshold is 1000 pages"],
-      "error_cases": ["negative assignments are rejected"]
+      "positive_cases": [
+        "wal_autocheckpoint accepts and reports its connection-local threshold"
+      ],
+      "boundary_cases": [
+        "default threshold is 1000 pages"
+      ],
+      "error_cases": [
+        "negative assignments are rejected"
+      ]
     },
     {
       "id": "pragma.wal_checkpoint",
@@ -3219,9 +3311,16 @@
         "exec",
         "driver"
       ],
-      "positive_cases": ["changes() matches DML row counts", "internal/conformance runtime counter tracer"],
-      "boundary_cases": ["triggers, failed statements, savepoints and separate connections"],
-      "error_cases": ["wrong arity matches the reference error class"]
+      "positive_cases": [
+        "changes() matches DML row counts",
+        "internal/conformance runtime counter tracer"
+      ],
+      "boundary_cases": [
+        "triggers, failed statements, savepoints and separate connections"
+      ],
+      "error_cases": [
+        "wrong arity matches the reference error class"
+      ]
     },
     {
       "id": "scalar.char",
@@ -3343,9 +3442,16 @@
         "exec",
         "driver"
       ],
-      "positive_cases": ["GLOB wildcards and character classes match the reference", "internal/conformance TestReferenceTracer_ExpressionSemantics"],
-      "boundary_cases": ["NULL operands and negated GLOB"],
-      "error_cases": ["invalid GLOB expressions match the reference error behavior"]
+      "positive_cases": [
+        "GLOB wildcards and character classes match the reference",
+        "internal/conformance TestReferenceTracer_ExpressionSemantics"
+      ],
+      "boundary_cases": [
+        "NULL operands and negated GLOB"
+      ],
+      "error_cases": [
+        "invalid GLOB expressions match the reference error behavior"
+      ]
     },
     {
       "id": "scalar.hex",
@@ -3475,9 +3581,15 @@
         "exec",
         "driver"
       ],
-      "positive_cases": ["last_insert_rowid() matches implicit and explicit rowid inserts"],
-      "boundary_cases": ["triggers, REPLACE, rollback, virtual tables and separate connections"],
-      "error_cases": ["wrong arity matches the reference error class"]
+      "positive_cases": [
+        "last_insert_rowid() matches implicit and explicit rowid inserts"
+      ],
+      "boundary_cases": [
+        "triggers, REPLACE, rollback, virtual tables and separate connections"
+      ],
+      "error_cases": [
+        "wrong arity matches the reference error class"
+      ]
     },
     {
       "id": "scalar.length",
@@ -3514,9 +3626,16 @@
         "exec",
         "driver"
       ],
-      "positive_cases": ["LIKE wildcards, ASCII case rules and ESCAPE match the reference", "internal/conformance TestReferenceTracer_ExpressionSemantics"],
-      "boundary_cases": ["NULL, Unicode, dangling ESCAPE and connection-local case sensitivity"],
-      "error_cases": ["invalid ESCAPE arity and values match the reference error class"]
+      "positive_cases": [
+        "LIKE wildcards, ASCII case rules and ESCAPE match the reference",
+        "internal/conformance TestReferenceTracer_ExpressionSemantics"
+      ],
+      "boundary_cases": [
+        "NULL, Unicode, dangling ESCAPE and connection-local case sensitivity"
+      ],
+      "error_cases": [
+        "invalid ESCAPE arity and values match the reference error class"
+      ]
     },
     {
       "id": "scalar.likelihood",
@@ -3528,9 +3647,16 @@
         "exec",
         "driver"
       ],
-      "positive_cases": ["LIKELIHOOD returns its first argument unchanged", "driver TestScalar_Likelihood"],
-      "boundary_cases": ["NULL and numeric probability hints do not alter the result"],
-      "error_cases": ["wrong arity matches the reference error class"]
+      "positive_cases": [
+        "LIKELIHOOD returns its first argument unchanged",
+        "driver TestScalar_Likelihood"
+      ],
+      "boundary_cases": [
+        "NULL and numeric probability hints do not alter the result"
+      ],
+      "error_cases": [
+        "wrong arity matches the reference error class"
+      ]
     },
     {
       "id": "scalar.likely",
@@ -3542,9 +3668,16 @@
         "exec",
         "driver"
       ],
-      "positive_cases": ["LIKELY returns its argument unchanged", "driver syntax coverage for LIKELY"],
-      "boundary_cases": ["NULL and false values are preserved"],
-      "error_cases": ["wrong arity matches the reference error class"]
+      "positive_cases": [
+        "LIKELY returns its argument unchanged",
+        "driver syntax coverage for LIKELY"
+      ],
+      "boundary_cases": [
+        "NULL and false values are preserved"
+      ],
+      "error_cases": [
+        "wrong arity matches the reference error class"
+      ]
     },
     {
       "id": "scalar.lower",
@@ -3605,9 +3738,16 @@
         "exec",
         "driver"
       ],
-      "positive_cases": ["scalar MAX over text, numeric and mixed values matches the reference", "driver TestBattery_ScalarMinMax"],
-      "boundary_cases": ["NULL arguments, collation and variadic arity"],
-      "error_cases": ["invalid MAX arity matches the reference error class"]
+      "positive_cases": [
+        "scalar MAX over text, numeric and mixed values matches the reference",
+        "driver TestBattery_ScalarMinMax"
+      ],
+      "boundary_cases": [
+        "NULL arguments, collation and variadic arity"
+      ],
+      "error_cases": [
+        "invalid MAX arity matches the reference error class"
+      ]
     },
     {
       "id": "scalar.min",
@@ -3619,9 +3759,16 @@
         "exec",
         "driver"
       ],
-      "positive_cases": ["scalar MIN over text, numeric and mixed values matches the reference", "driver TestBattery_ScalarMinMax"],
-      "boundary_cases": ["NULL arguments, collation and variadic arity"],
-      "error_cases": ["invalid MIN arity matches the reference error class"]
+      "positive_cases": [
+        "scalar MIN over text, numeric and mixed values matches the reference",
+        "driver TestBattery_ScalarMinMax"
+      ],
+      "boundary_cases": [
+        "NULL arguments, collation and variadic arity"
+      ],
+      "error_cases": [
+        "invalid MIN arity matches the reference error class"
+      ]
     },
     {
       "id": "scalar.nullif",
@@ -3654,9 +3801,16 @@
         "exec",
         "driver"
       ],
-      "positive_cases": ["TEXT and BLOB byte lengths match the reference", "internal/conformance TestReferenceTracer_ScalarEdgeCases"],
-      "boundary_cases": ["UTF-8 multibyte text, empty values and NULL"],
-      "error_cases": ["invalid arity matches the reference error class"]
+      "positive_cases": [
+        "TEXT and BLOB byte lengths match the reference",
+        "internal/conformance TestReferenceTracer_ScalarEdgeCases"
+      ],
+      "boundary_cases": [
+        "UTF-8 multibyte text, empty values and NULL"
+      ],
+      "error_cases": [
+        "invalid arity matches the reference error class"
+      ]
     },
     {
       "id": "scalar.printf",
@@ -3738,9 +3892,15 @@
         "exec",
         "driver"
       ],
-      "positive_cases": ["random() returns a signed integer in the SQLite domain"],
-      "boundary_cases": ["INT64_MIN is excluded and repeated calls are non-constant"],
-      "error_cases": ["wrong arity matches the reference error class"]
+      "positive_cases": [
+        "random() returns a signed integer in the SQLite domain"
+      ],
+      "boundary_cases": [
+        "INT64_MIN is excluded and repeated calls are non-constant"
+      ],
+      "error_cases": [
+        "wrong arity matches the reference error class"
+      ]
     },
     {
       "id": "scalar.randomblob",
@@ -3752,9 +3912,15 @@
         "exec",
         "driver"
       ],
-      "positive_cases": ["randomblob(N) returns a blob of the requested length"],
-      "boundary_cases": ["NULL, zero and negative lengths normalize to one byte"],
-      "error_cases": ["wrong arity matches the reference error class"]
+      "positive_cases": [
+        "randomblob(N) returns a blob of the requested length"
+      ],
+      "boundary_cases": [
+        "NULL, zero and negative lengths normalize to one byte"
+      ],
+      "error_cases": [
+        "wrong arity matches the reference error class"
+      ]
     },
     {
       "id": "scalar.replace",
@@ -3951,9 +4117,16 @@
         "exec",
         "driver"
       ],
-      "positive_cases": ["SUBSTRING/SUBSTR aliases match the reference", "internal/conformance TestReferenceTracer_ScalarEdgeCases"],
-      "boundary_cases": ["negative indexes, omitted length, NULL and UTF-8 text"],
-      "error_cases": ["invalid arity matches the reference error class"]
+      "positive_cases": [
+        "SUBSTRING/SUBSTR aliases match the reference",
+        "internal/conformance TestReferenceTracer_ScalarEdgeCases"
+      ],
+      "boundary_cases": [
+        "negative indexes, omitted length, NULL and UTF-8 text"
+      ],
+      "error_cases": [
+        "invalid arity matches the reference error class"
+      ]
     },
     {
       "id": "scalar.total_changes",
@@ -3965,9 +4138,15 @@
         "exec",
         "driver"
       ],
-      "positive_cases": ["total_changes() accumulates committed statement changes"],
-      "boundary_cases": ["failed statements, savepoints, triggers and connection isolation"],
-      "error_cases": ["wrong arity matches the reference error class"]
+      "positive_cases": [
+        "total_changes() accumulates committed statement changes"
+      ],
+      "boundary_cases": [
+        "failed statements, savepoints, triggers and connection isolation"
+      ],
+      "error_cases": [
+        "wrong arity matches the reference error class"
+      ]
     },
     {
       "id": "scalar.trim",
@@ -3979,9 +4158,16 @@
         "exec",
         "driver"
       ],
-      "positive_cases": ["TRIM/LTRIM/RTRIM default and custom character sets match the reference", "internal/conformance TestReferenceTracer_ScalarEdgeCases"],
-      "boundary_cases": ["Unicode trim sets, empty sets and NULL"],
-      "error_cases": ["invalid arity matches the reference error class"]
+      "positive_cases": [
+        "TRIM/LTRIM/RTRIM default and custom character sets match the reference",
+        "internal/conformance TestReferenceTracer_ScalarEdgeCases"
+      ],
+      "boundary_cases": [
+        "Unicode trim sets, empty sets and NULL"
+      ],
+      "error_cases": [
+        "invalid arity matches the reference error class"
+      ]
     },
     {
       "id": "scalar.typeof",
@@ -4269,9 +4455,15 @@
         "exec",
         "driver"
       ],
-      "positive_cases": ["AUTOINCREMENT allocation and sqlite_sequence match the reference"],
-      "boundary_cases": ["explicit rowids, rollback, rename and maximum exhaustion"],
-      "error_cases": ["invalid AUTOINCREMENT declarations match the reference error class"]
+      "positive_cases": [
+        "AUTOINCREMENT allocation and sqlite_sequence match the reference"
+      ],
+      "boundary_cases": [
+        "explicit rowids, rollback, rename and maximum exhaustion"
+      ],
+      "error_cases": [
+        "invalid AUTOINCREMENT declarations match the reference error class"
+      ]
     },
     {
       "id": "schema.check_constraint",
@@ -4285,9 +4477,15 @@
         "exec",
         "driver"
       ],
-      "positive_cases": ["CHECK expressions and conflict actions match the reference"],
-      "boundary_cases": ["NULL truth, ALTER validation and named constraints"],
-      "error_cases": ["failed CHECK constraints roll back the statement with the reference error class"]
+      "positive_cases": [
+        "CHECK expressions and conflict actions match the reference"
+      ],
+      "boundary_cases": [
+        "NULL truth, ALTER validation and named constraints"
+      ],
+      "error_cases": [
+        "failed CHECK constraints roll back the statement with the reference error class"
+      ]
     },
     {
       "id": "schema.collate_constraint",
@@ -4301,9 +4499,15 @@
         "exec",
         "driver"
       ],
-      "positive_cases": ["column and table COLLATE constraints affect comparison and indexes"],
-      "boundary_cases": ["NOCASE, RTRIM and inherited collation ordering"],
-      "error_cases": ["invalid collation declarations match the reference error class"]
+      "positive_cases": [
+        "column and table COLLATE constraints affect comparison and indexes"
+      ],
+      "boundary_cases": [
+        "NOCASE, RTRIM and inherited collation ordering"
+      ],
+      "error_cases": [
+        "invalid collation declarations match the reference error class"
+      ]
     },
     {
       "id": "schema.default_constraint",
@@ -4317,9 +4521,15 @@
         "exec",
         "driver"
       ],
-      "positive_cases": ["literal and expression DEFAULT values match the reference"],
-      "boundary_cases": ["omitted columns, NULL defaults and ALTER ADD backfill"],
-      "error_cases": ["invalid default expressions match the reference error class"]
+      "positive_cases": [
+        "literal and expression DEFAULT values match the reference"
+      ],
+      "boundary_cases": [
+        "omitted columns, NULL defaults and ALTER ADD backfill"
+      ],
+      "error_cases": [
+        "invalid default expressions match the reference error class"
+      ]
     },
     {
       "id": "schema.foreign_key_constraint",
@@ -4420,9 +4630,15 @@
         "exec",
         "driver"
       ],
-      "positive_cases": ["INTEGER PRIMARY KEY rowid aliasing and allocation match the reference"],
-      "boundary_cases": ["NULL, negative, maximum and explicit rowid values"],
-      "error_cases": ["invalid rowid mutations match the reference error class"]
+      "positive_cases": [
+        "INTEGER PRIMARY KEY rowid aliasing and allocation match the reference"
+      ],
+      "boundary_cases": [
+        "NULL, negative, maximum and explicit rowid values"
+      ],
+      "error_cases": [
+        "invalid rowid mutations match the reference error class"
+      ]
     },
     {
       "id": "schema.not_null_constraint",
@@ -4436,9 +4652,15 @@
         "exec",
         "driver"
       ],
-      "positive_cases": ["NOT NULL enforcement and conflict actions match the reference"],
-      "boundary_cases": ["replacement defaults, generated values and deferred statement effects"],
-      "error_cases": ["NULL violations preserve statement atomicity and error class"]
+      "positive_cases": [
+        "NOT NULL enforcement and conflict actions match the reference"
+      ],
+      "boundary_cases": [
+        "replacement defaults, generated values and deferred statement effects"
+      ],
+      "error_cases": [
+        "NULL violations preserve statement atomicity and error class"
+      ]
     },
     {
       "id": "schema.primary_key_constraint",
@@ -4502,9 +4724,15 @@
         "exec",
         "driver"
       ],
-      "positive_cases": ["TEMP tables and views are connection-local and shadow persistent objects"],
-      "boundary_cases": ["catalog reload, attached databases and temp schema introspection"],
-      "error_cases": ["TEMP object name conflicts match the reference error class"]
+      "positive_cases": [
+        "TEMP tables and views are connection-local and shadow persistent objects"
+      ],
+      "boundary_cases": [
+        "catalog reload, attached databases and temp schema introspection"
+      ],
+      "error_cases": [
+        "TEMP object name conflicts match the reference error class"
+      ]
     },
     {
       "id": "schema.trigger",
@@ -4876,9 +5104,15 @@
         "sql/parser",
         "driver"
       ],
-      "positive_cases": ["BEGIN transaction modes and connection state match the reference"],
-      "boundary_cases": ["nested BEGIN and BEGIN while active"],
-      "error_cases": ["invalid transaction transitions match the reference error class"]
+      "positive_cases": [
+        "BEGIN transaction modes and connection state match the reference"
+      ],
+      "boundary_cases": [
+        "nested BEGIN and BEGIN while active"
+      ],
+      "error_cases": [
+        "invalid transaction transitions match the reference error class"
+      ]
     },
     {
       "id": "statement.commit",
@@ -4890,9 +5124,15 @@
         "sql/parser",
         "driver"
       ],
-      "positive_cases": ["COMMIT persists mutations and closes the transaction"],
-      "boundary_cases": ["COMMIT with no transaction and deferred constraints"],
-      "error_cases": ["failed COMMIT preserves transaction state"]
+      "positive_cases": [
+        "COMMIT persists mutations and closes the transaction"
+      ],
+      "boundary_cases": [
+        "COMMIT with no transaction and deferred constraints"
+      ],
+      "error_cases": [
+        "failed COMMIT preserves transaction state"
+      ]
     },
     {
       "id": "statement.create_index",
@@ -4937,8 +5177,12 @@
         "schema_ast.table_round_trip",
         "schema_catalog.reload_round_trip"
       ],
-      "boundary_cases": ["TEMP, STRICT, WITHOUT ROWID, generated and constrained tables"],
-      "error_cases": ["invalid and duplicate table definitions match the reference"]
+      "boundary_cases": [
+        "TEMP, STRICT, WITHOUT ROWID, generated and constrained tables"
+      ],
+      "error_cases": [
+        "invalid and duplicate table definitions match the reference"
+      ]
     },
     {
       "id": "statement.create_trigger",
@@ -5019,9 +5263,15 @@
         "sql/parser",
         "driver"
       ],
-      "positive_cases": ["DELETE predicates, triggers, foreign keys and RETURNING match the reference"],
-      "boundary_cases": ["empty deletes, WITHOUT ROWID and statement rollback"],
-      "error_cases": ["constraint and trigger failures preserve atomicity"]
+      "positive_cases": [
+        "DELETE predicates, triggers, foreign keys and RETURNING match the reference"
+      ],
+      "boundary_cases": [
+        "empty deletes, WITHOUT ROWID and statement rollback"
+      ],
+      "error_cases": [
+        "constraint and trigger failures preserve atomicity"
+      ]
     },
     {
       "id": "statement.detach",
@@ -5078,9 +5328,15 @@
         "sql/parser",
         "driver"
       ],
-      "positive_cases": ["DROP TABLE removes schema and dependent indexes"],
-      "boundary_cases": ["IF EXISTS, TEMP objects and AUTOINCREMENT cleanup"],
-      "error_cases": ["missing and referenced table errors match the reference"]
+      "positive_cases": [
+        "DROP TABLE removes schema and dependent indexes"
+      ],
+      "boundary_cases": [
+        "IF EXISTS, TEMP objects and AUTOINCREMENT cleanup"
+      ],
+      "error_cases": [
+        "missing and referenced table errors match the reference"
+      ]
     },
     {
       "id": "statement.drop_trigger",
@@ -5133,9 +5389,15 @@
         "sql/parser",
         "driver"
       ],
-      "positive_cases": ["END is an alias for COMMIT"],
-      "boundary_cases": ["END after savepoints and deferred constraints"],
-      "error_cases": ["END outside a transaction matches COMMIT behavior"]
+      "positive_cases": [
+        "END is an alias for COMMIT"
+      ],
+      "boundary_cases": [
+        "END after savepoints and deferred constraints"
+      ],
+      "error_cases": [
+        "END outside a transaction matches COMMIT behavior"
+      ]
     },
     {
       "id": "statement.explain",
@@ -5198,9 +5460,15 @@
         "sql/parser",
         "driver"
       ],
-      "positive_cases": ["INSERT values, SELECT, DEFAULT, triggers and RETURNING match the reference"],
-      "boundary_cases": ["multi-row insert, conflict actions, generated columns and savepoints"],
-      "error_cases": ["constraint, trigger and foreign-key failures preserve statement atomicity"]
+      "positive_cases": [
+        "INSERT values, SELECT, DEFAULT, triggers and RETURNING match the reference"
+      ],
+      "boundary_cases": [
+        "multi-row insert, conflict actions, generated columns and savepoints"
+      ],
+      "error_cases": [
+        "constraint, trigger and foreign-key failures preserve statement atomicity"
+      ]
     },
     {
       "id": "statement.pragma",
@@ -5212,9 +5480,15 @@
         "sql/parser",
         "driver"
       ],
-      "positive_cases": ["implemented PRAGMA query and assignment forms match the reference"],
-      "boundary_cases": ["read-only, connection-local and header-backed pragmas"],
-      "error_cases": ["unsupported assignments and invalid values match reference behavior"]
+      "positive_cases": [
+        "implemented PRAGMA query and assignment forms match the reference"
+      ],
+      "boundary_cases": [
+        "read-only, connection-local and header-backed pragmas"
+      ],
+      "error_cases": [
+        "unsupported assignments and invalid values match reference behavior"
+      ]
     },
     {
       "id": "statement.reindex",
@@ -5293,9 +5567,15 @@
         "sql/parser",
         "driver"
       ],
-      "positive_cases": ["REPLACE conflict deletion and insertion match the reference"],
-      "boundary_cases": ["AUTOINCREMENT, triggers, foreign keys and RETURNING"],
-      "error_cases": ["failed replacement preserves statement atomicity"]
+      "positive_cases": [
+        "REPLACE conflict deletion and insertion match the reference"
+      ],
+      "boundary_cases": [
+        "AUTOINCREMENT, triggers, foreign keys and RETURNING"
+      ],
+      "error_cases": [
+        "failed replacement preserves statement atomicity"
+      ]
     },
     {
       "id": "statement.rollback",
@@ -5307,9 +5587,15 @@
         "sql/parser",
         "driver"
       ],
-      "positive_cases": ["ROLLBACK, ROLLBACK TO and RELEASE match the reference"],
-      "boundary_cases": ["nested savepoints and statement rollback"],
-      "error_cases": ["invalid savepoint names preserve transaction state"]
+      "positive_cases": [
+        "ROLLBACK, ROLLBACK TO and RELEASE match the reference"
+      ],
+      "boundary_cases": [
+        "nested savepoints and statement rollback"
+      ],
+      "error_cases": [
+        "invalid savepoint names preserve transaction state"
+      ]
     },
     {
       "id": "statement.rollback_to",
@@ -5362,9 +5648,15 @@
         "sql/parser",
         "driver"
       ],
-      "positive_cases": ["SELECT joins, aggregates, windows, CTEs and compounds match the reference"],
-      "boundary_cases": ["NULL, empty sources, ordering, limits and table-valued functions"],
-      "error_cases": ["invalid SELECT clauses match the reference error class"]
+      "positive_cases": [
+        "SELECT joins, aggregates, windows, CTEs and compounds match the reference"
+      ],
+      "boundary_cases": [
+        "NULL, empty sources, ordering, limits and table-valued functions"
+      ],
+      "error_cases": [
+        "invalid SELECT clauses match the reference error class"
+      ]
     },
     {
       "id": "statement.update",
@@ -5376,9 +5668,15 @@
         "sql/parser",
         "driver"
       ],
-      "positive_cases": ["UPDATE, UPDATE FROM, conflict actions, triggers and RETURNING match the reference"],
-      "boundary_cases": ["multi-row updates, generated columns and WITHOUT ROWID"],
-      "error_cases": ["constraint and trigger failures preserve statement atomicity"]
+      "positive_cases": [
+        "UPDATE, UPDATE FROM, conflict actions, triggers and RETURNING match the reference"
+      ],
+      "boundary_cases": [
+        "multi-row updates, generated columns and WITHOUT ROWID"
+      ],
+      "error_cases": [
+        "constraint and trigger failures preserve statement atomicity"
+      ]
     },
     {
       "id": "statement.vacuum",
@@ -5435,9 +5733,15 @@
         "sql/parser",
         "driver"
       ],
-      "positive_cases": ["ordinary, recursive and DML-prefixed CTEs match the reference"],
-      "boundary_cases": ["materialization hints, correlation, ordering and recursion limits"],
-      "error_cases": ["invalid CTE references match the reference error class"]
+      "positive_cases": [
+        "ordinary, recursive and DML-prefixed CTEs match the reference"
+      ],
+      "boundary_cases": [
+        "materialization hints, correlation, ordering and recursion limits"
+      ],
+      "error_cases": [
+        "invalid CTE references match the reference error class"
+      ]
     },
     {
       "id": "storage.auto_vacuum",
@@ -5593,7 +5897,7 @@
         "context cancellation unblocks pending acquisitions"
       ],
       "error_cases": [
-        "invalid lock transitions are rejected (Shared→Exclusive without Reserved/Pending)"
+        "invalid lock transitions are rejected (Shared\u2192Exclusive without Reserved/Pending)"
       ]
     },
     {
@@ -6027,13 +6331,13 @@
         "driver"
       ],
       "positive_cases": [
-        "unicode61 folds case and removes diacritics by default (Wörld matches world)",
+        "unicode61 folds case and removes diacritics by default (W\u00f6rld matches world)",
         "porter stems running/run/runs to run and jumps/jumping to jump like the reference generator",
-        "ascii folds case but keeps non-ASCII characters (Wörld matches wörld only)",
+        "ascii folds case but keeps non-ASCII characters (W\u00f6rld matches w\u00f6rld only)",
         "separators and tokenchars add exceptions to the unicode61 default classification"
       ],
       "boundary_cases": [
-        "remove_diacritics 0 keeps accented tokens (wörld matches, world does not)",
+        "remove_diacritics 0 keeps accented tokens (w\u00f6rld matches, world does not)",
         "Tokens are stemmed only when 3..64 bytes long"
       ],
       "error_cases": [

@@ -29,12 +29,12 @@ func sqliteRandomInt64(next func() int64) int64 {
 }
 
 // compileOptionList mirrors the compile-time options reported by the
-// pinned SQLite 3.53.4 reference build (PRAGMA compile_options and
+// pinned SQLite 3.55.0 reference build (PRAGMA compile_options and
 // sqlite_compileoption_get). The COMPILER entry reflects the reference
 // build environment; the remaining entries are stable feature flags.
 var compileOptionList = []string{
 	"ATOMIC_INTRINSICS=1",
-	"COMPILER=gcc-12.3.1 20230912 (TencentOS 12.3.1.8-3)",
+	"COMPILER=gcc-13.3.0",
 	"DEFAULT_AUTOVACUUM",
 	"DEFAULT_CACHE_SIZE=-2000",
 	"DEFAULT_FILE_FORMAT=4",
@@ -66,9 +66,10 @@ var compileOptionList = []string{
 	"MAX_FUNCTION_ARG=1000",
 	"MAX_LENGTH=1000000000",
 	"MAX_LIKE_PATTERN_LENGTH=50000",
-	"MAX_MMAP_SIZE=0x7fff0000",
+	"MAX_MMAP_SIZE=0x1000000000",
 	"MAX_PAGE_COUNT=0xfffffffe",
 	"MAX_PAGE_SIZE=65536",
+	"MAX_SCHEMA=10000000",
 	"MAX_SQL_LENGTH=1000000000",
 	"MAX_TRIGGER_DEPTH=1000",
 	"MAX_VARIABLE_NUMBER=32766",
@@ -112,13 +113,13 @@ func init() {
 	registerScalar(&ScalarSpec{
 		Name: "SQLITE_VERSION", MinArgs: 0, MaxArgs: 0,
 		Fn: func(args []format.Value) (format.Value, error) {
-			return format.Value{Kind: format.ValueText, Bytes: []byte("3.53.4")}, nil
+			return format.Value{Kind: format.ValueText, Bytes: []byte("3.55.0")}, nil
 		},
 	})
 	registerScalar(&ScalarSpec{
 		Name: "SQLITE_SOURCE_ID", MinArgs: 0, MaxArgs: 0,
 		Fn: func(args []format.Value) (format.Value, error) {
-			return format.Value{Kind: format.ValueText, Bytes: []byte("2026-07-24 19:02:57 bf7c7f30031888f4e796e429ab3978879485813aaca6f641c7b33e4e09459bcc")}, nil
+			return format.Value{Kind: format.ValueText, Bytes: []byte("2026-12-07 14:18:39 c63252be05c68d554991a6c822b67595ea358916c16f2c27d1c611000e56a985")}, nil
 		},
 	})
 	registerScalar(&ScalarSpec{

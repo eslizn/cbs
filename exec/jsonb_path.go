@@ -176,6 +176,7 @@ type jsonbLookupResult struct {
 	found    bool
 	idx      int   // node index when found
 	labelIdx int   // label node index when the target is an object value
+	arrayIdx int64 // resolved 0-based array index when the final step is an array element
 	stack    []int // container node indexes along the path (root first)
 
 	// Append target when the path resolves to a missing object key or to
@@ -269,11 +270,16 @@ func jsonbLookup(blob []byte, iRoot int, elems []jsonbPathElem, at int, label in
 				return jsonbLookupResult{notFoundIndex: true}
 			}
 		}
+		resolvedIdx := kk
 		j := iRoot + n
 		iEnd := j + sz
 		for j < iEnd {
 			if kk == 0 {
-				return jsonbLookup(blob, j, elems, at+1, 0, append(stack, iRoot))
+				res := jsonbLookup(blob, j, elems, at+1, 0, append(stack, iRoot))
+				if at+1 == len(elems) && res.found {
+					res.arrayIdx = resolvedIdx
+				}
+				return res
 			}
 			kk--
 			jn, jsz, ok := jsonbPayloadSize(blob, j)

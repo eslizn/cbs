@@ -139,8 +139,10 @@ func TestJSONBIntToValueEdges(t *testing.T) {
 		{[]byte(""), jsonbInt, format.Value{Kind: format.ValueNull}},
 		{[]byte("-"), jsonbInt, format.Value{Kind: format.ValueNull}},
 		{[]byte("12x"), jsonbInt, format.Value{Kind: format.ValueNull}},
-		{[]byte("1" + strings.Repeat("0", 400)), jsonbInt, format.Value{Kind: format.ValueNull}},
-		{[]byte("0x" + strings.Repeat("f", 300)), jsonbInt5, format.Value{Kind: format.ValueNull}},
+		{[]byte("1" + strings.Repeat("0", 400)), jsonbInt, format.Value{Kind: format.ValueFloat, Float: math.Inf(1)}},
+		{[]byte("-1" + strings.Repeat("0", 400)), jsonbInt, format.Value{Kind: format.ValueFloat, Float: math.Inf(-1)}},
+		{[]byte("0x" + strings.Repeat("f", 300)), jsonbInt5, format.Value{Kind: format.ValueFloat, Float: math.Inf(1)}},
+		{[]byte("-0x" + strings.Repeat("f", 300)), jsonbInt5, format.Value{Kind: format.ValueFloat, Float: math.Inf(-1)}},
 	}
 	for _, tc := range cases {
 		got, err := jsonbIntToValue(tc.payload, tc.op)

@@ -48,7 +48,7 @@ func DefaultPath() (string, error) {
 		return "", errors.New("manifest: cannot locate package source")
 	}
 	root := filepath.Clean(filepath.Join(filepath.Dir(file), "..", "..", ".."))
-	return filepath.Join(root, "conformance", "sqlite-3.53.4.json"), nil
+	return filepath.Join(root, "conformance", "sqlite-3.55.0.json"), nil
 }
 
 func Load(path string) (Profile, error) {
@@ -77,7 +77,7 @@ func LoadDefault() (Profile, error) {
 }
 
 func Validate(profile Profile) error {
-	if profile.Profile != "sqlite-3.53.4" || profile.SQLiteVersion != "3.53.4" {
+	if profile.Profile != "sqlite-3.55.0" || profile.SQLiteVersion != "3.55.0" {
 		return fmt.Errorf("manifest: unexpected profile/version %q/%q", profile.Profile, profile.SQLiteVersion)
 	}
 	if profile.SQLiteSourceID == "" || len(profile.CompileOptions) == 0 || len(profile.Entries) == 0 {

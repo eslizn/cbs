@@ -1,9 +1,9 @@
 # SQLite compatibility audit
 
-Last audited: 2026-08-25
+Last audited: 2026-12-16
 
-Reference implementation: SQLite 3.53.4 (2026-07-24). The machine-readable
-feature profile is `conformance/sqlite-3.53.4.json`; its generated summary is
+Reference implementation: SQLite 3.55.0 (2026-12-07). The machine-readable
+feature profile is `conformance/sqlite-3.55.0.json`; its generated summary is
 [`sqlite-compatibility-status.md`](sqlite-compatibility-status.md). CBS does
 not currently claim complete SQLite compatibility.
 

@@ -219,6 +219,20 @@ func (p *sqliteDateTime) computeJD() {
 	}
 }
 
+// daysOfMonth returns the number of days in month m (1..12) of year y.
+func daysOfMonth(y, m int) int {
+	if (1<<uint(m))&0x15aa != 0 {
+		return 31
+	}
+	if m != 2 {
+		return 30
+	}
+	if y%4 == 0 && (y%100 != 0 || y%400 == 0) {
+		return 29
+	}
+	return 28
+}
+
 // computeFloor sets nFloor per SQLite's day-of-month overflow rules.
 func (p *sqliteDateTime) computeFloor() {
 	if p.D <= 28 {
@@ -553,10 +567,41 @@ func (p *sqliteDateTime) parseModifier(z string, idx int) bool {
 			p.nFloor = 0
 			return true
 		}
+	case 'e':
+		if !strings.HasPrefix(lower, "end of ") {
+			return false
+		}
+		if !p.validJD && !p.validYMD && !p.validHMS {
+			return false
+		}
+		what := lower[7:]
+		p.computeYMD()
+		p.validHMS = true
+		p.h = 23
+		p.m = 59
+		p.s = 59.999
+		p.rawS = false
+		p.tz = 0
+		p.validJD = false
+		switch what {
+		case "month":
+			p.D = daysOfMonth(p.Y, p.M)
+			p.nFloor = 0
+			return true
+		case "year":
+			p.M = 12
+			p.D = 31
+			p.nFloor = 0
+			return true
+		case "day":
+			return true
+		}
+		return false
 	case 'f':
 		if lower == "floor" {
 			p.computeJD()
 			p.iJD -= int64(p.nFloor) * 86400000
+			p.nFloor = 0
 			p.clearYMDHMS()
 			return true
 		}
@@ -633,19 +678,29 @@ func (p *sqliteDateTime) parseModifier(z string, idx int) bool {
 		}
 	case 'w':
 		if strings.HasPrefix(lower, "weekday ") {
-			if r, ok := parseFloatPrefix(z[8:]); ok && r >= 0.0 && r < 7.0 && r == float64(int(r)) {
+			arg := z[8:]
+			if r, ok := parseFloatFull(arg); ok && r >= -6.0 && r <= 6.0 && r == float64(int(r)) {
 				n := int(r)
+				if n < 0 {
+					n = -n
+				}
 				p.computeYMD()
 				p.computeHMS()
 				p.tz = 0
 				p.validJD = false
 				p.computeJD()
 				Z := ((p.iJD + 129600000) / 86400000) % 7
-				if Z > int64(n) {
-					Z -= 7
+				if Z != int64(n) {
+					if Z > int64(n) {
+						Z -= 7
+					}
+					p.iJD += (int64(n) - Z) * 86400000
+					if strings.ContainsRune(arg, '-') {
+						p.iJD -= 7 * 86400000
+					}
 				}
-				p.iJD += (int64(n) - Z) * 86400000
 				p.clearYMDHMS()
+				p.nFloor = 0
 				return true
 			}
 		}
@@ -1132,24 +1187,20 @@ func sqliteTimeDiff(args []format.Value, now time.Time) (format.Value, error) {
 	return format.Value{Kind: format.ValueText, Bytes: []byte(sb.String())}, nil
 }
 
-// year4 renders a year with %04d semantics: zero-padded to four
-// characters, sign included ("0001", "-001", "1234").
+// year4 renders a year with SQLite 3.55.0 appendYear semantics: at least
+// four digits, preceded by "-" when negative ("0001", "-0001", "1234").
 func year4(y int) string {
 	if y < 0 {
-		return "-" + pad3(-y)
+		ay := -y
+		if ay > 9999 {
+			return "-" + strconv.Itoa(ay)
+		}
+		return "-" + pad4(ay)
 	}
 	if y > 9999 {
 		return strconv.Itoa(y)
 	}
 	return pad4(y)
-}
-
-func pad3(v int) string {
-	return string([]byte{
-		byte('0' + (v/100)%10),
-		byte('0' + (v/10)%10),
-		byte('0' + v%10),
-	})
 }
 
 func pad4(v int) string {
@@ -1253,9 +1304,13 @@ func sqliteStrftime(args []format.Value, now time.Time) (format.Value, error) {
 			y.validYMD = false
 			y.computeYMD()
 			if cf == 'g' {
-				write2(&sb, y.Y%100)
+				ay := y.Y
+				if ay < 0 {
+					ay = -ay
+				}
+				write2(&sb, ay%100)
 			} else {
-				write4(&sb, y.Y)
+				sb.WriteString(year4(y.Y))
 			}
 		case 'H':
 			write2(&sb, x.h)

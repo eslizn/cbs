@@ -10,6 +10,7 @@ import (
 	"github.com/eslizn/cbs/engine/format"
 	"github.com/eslizn/cbs/engine/pager"
 	"github.com/eslizn/cbs/engine/wal"
+	"github.com/eslizn/cbs/errs"
 	"github.com/eslizn/cbs/exec"
 	"github.com/eslizn/cbs/sql/analyzer"
 	"github.com/eslizn/cbs/sql/ast"
@@ -21,6 +22,9 @@ import (
 )
 
 func (s *Stmt) execCreateTable(ctx context.Context, st *ast.CreateTableStmt, params *exec.EvalContext) (driver.Result, error) {
+	if err := s.conn.guardDDL(""); err != nil {
+		return nil, err
+	}
 	// CREATE TABLE ... AS SELECT: resolve and run the SELECT before the
 	// table exists (SQLite semantics: FROM sources resolve against the
 	// pre-existing catalog, so a self-referential CTAS reads the old
@@ -245,6 +249,12 @@ func ctasQuoteIdent(name string) string {
 }
 
 func (s *Stmt) execDropTable(ctx context.Context, st *ast.DropTableStmt) (driver.Result, error) {
+	if err := s.conn.guardDDL(st.Name); err != nil {
+		return nil, err
+	}
+	if s.conn.Defensive() && s.conn.isShadowTable(st.Name) {
+		return nil, errs.New(errs.Generic, fmt.Sprintf("table %s may not be dropped", st.Name))
+	}
 	// A virtual table owns shadow tables (FTS/RTree); DROP TABLE removes
 	// their schema rows together with the virtual table's (SQLite
 	// semantics). TEMP tables shadow regular ones and never own shadows.
@@ -276,6 +286,9 @@ func (s *Stmt) execDropTable(ctx context.Context, st *ast.DropTableStmt) (driver
 }
 
 func (s *Stmt) execDropIndex(ctx context.Context, st *ast.DropIndexStmt) (driver.Result, error) {
+	if err := s.conn.guardDDL(""); err != nil {
+		return nil, err
+	}
 	res, err := s.withTx(ctx, func(tx *pager.Tx) (*ExecResult, bool, error) {
 		de := &exec.DropIndexExec{
 			Tx: tx, Catalog: exec.WrapCatalog(s.catalog), SchemaRoot: pager.PageNo(1),
@@ -294,6 +307,9 @@ func (s *Stmt) execDropIndex(ctx context.Context, st *ast.DropIndexStmt) (driver
 }
 
 func (s *Stmt) execDropSchemaObject(ctx context.Context, objectType, name string, ifExists bool) (driver.Result, error) {
+	if err := s.conn.guardDDL(""); err != nil {
+		return nil, err
+	}
 	// TEMP views live only in the connection catalog; dropping one never
 	// touches sqlite_schema.
 	if objectType == "view" && s.catalog.HasTempView(name) {
@@ -317,6 +333,12 @@ func (s *Stmt) execDropSchemaObject(ctx context.Context, objectType, name string
 }
 
 func (s *Stmt) execCreateTrigger(ctx context.Context, st *ast.CreateTriggerStmt) (driver.Result, error) {
+	if err := s.conn.guardDDL(st.Table); err != nil {
+		return nil, err
+	}
+	if s.conn.Defensive() && s.conn.isShadowTable(st.Table) {
+		return nil, errs.New(errs.Generic, "cannot create triggers on shadow tables")
+	}
 	tbl := s.catalog.Lookup(st.Table)
 	view := s.catalog.LookupView(st.Table)
 	if tbl == nil && view == nil {
@@ -348,6 +370,12 @@ func (s *Stmt) execCreateTrigger(ctx context.Context, st *ast.CreateTriggerStmt)
 }
 
 func (s *Stmt) execAlterTable(ctx context.Context, st *ast.AlterTableStmt) (driver.Result, error) {
+	if err := s.conn.guardDDL(st.Name); err != nil {
+		return nil, err
+	}
+	if s.conn.Defensive() && s.conn.isShadowTable(st.Name) {
+		return nil, errs.New(errs.Generic, fmt.Sprintf("table %s may not be altered", st.Name))
+	}
 	res, err := s.withTx(ctx, func(tx *pager.Tx) (*ExecResult, bool, error) {
 		ae := &exec.AlterTableExec{
 			Tx: tx, Catalog: exec.WrapCatalog(s.catalog),
@@ -368,6 +396,9 @@ func (s *Stmt) execAlterTable(ctx context.Context, st *ast.AlterTableStmt) (driv
 }
 
 func (s *Stmt) execCreateView(ctx context.Context, st *ast.CreateViewStmt) (driver.Result, error) {
+	if err := s.conn.guardDDL(""); err != nil {
+		return nil, err
+	}
 	res, err := s.withTx(ctx, func(tx *pager.Tx) (*ExecResult, bool, error) {
 		ve := &exec.CreateViewExec{
 			Tx: tx, Catalog: exec.WrapCatalog(s.catalog), SchemaRoot: pager.PageNo(1),
@@ -387,6 +418,12 @@ func (s *Stmt) execCreateView(ctx context.Context, st *ast.CreateViewStmt) (driv
 }
 
 func (s *Stmt) execCreateIndex(ctx context.Context, st *ast.CreateIndexStmt) (driver.Result, error) {
+	if err := s.conn.guardDDL(st.Table); err != nil {
+		return nil, err
+	}
+	if s.conn.Defensive() && s.conn.isShadowTable(st.Table) {
+		return nil, errs.New(errs.Generic, fmt.Sprintf("table %s may not be indexed", st.Table))
+	}
 	tbl := s.catalog.Lookup(st.Table)
 	if tbl == nil {
 		return nil, fmt.Errorf("%w: %s", analyzer.ErrTableNotFound, st.Table)

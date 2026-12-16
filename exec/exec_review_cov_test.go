@@ -256,7 +256,8 @@ func TestExecReviewSmallFilesCoverage(t *testing.T) {
 		require.Nil(t, row)
 		require.NoError(t, cur.Close(ctx))
 
-		require.Equal(t, -1, jsonPathLastKeyDot("$@"))
+		require.Equal(t, -1, jsonPathLastComponentStart("$@"))
+		require.Equal(t, 3, jsonPathLastComponentStart("$.a[1]"))
 
 		v, err = jsonExtractBlob([]format.Value{{Kind: format.ValueNull}, {Kind: format.ValueText, Bytes: []byte("$")}})
 		require.NoError(t, err)

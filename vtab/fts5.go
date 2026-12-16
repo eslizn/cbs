@@ -52,15 +52,17 @@ type FTS5Table struct {
 	name   string
 	legacy bool
 
-	cols       []string // user columns
-	unindexed  []bool   // per-column unindexed flag
-	content    fts5ContentMode
-	contentTbl string // external content table name ("" for normal/contentless)
-	contentRow string // external content rowid column
-	detail     string
-	columnsize bool
-	tokenizer  string // "unicode61"/"ascii" with options
-	prefix     []int
+	cols              []string // user columns
+	unindexed         []bool   // per-column unindexed flag
+	content           fts5ContentMode
+	contentTbl        string // external content table name ("" for normal/contentless)
+	contentRow        string // external content rowid column
+	contentlessDelete bool   // contentless_delete=1 option
+	secureDelete      bool   // 'secure-delete' runtime command
+	detail            string
+	columnsize        bool
+	tokenizer         string // "unicode61"/"ascii" with options
+	prefix            []int
 
 	store ShadowStore
 
@@ -137,6 +139,12 @@ func newFTS5Table(args []string) (*FTS5Table, error) {
 					return nil, fmt.Errorf("multiple content_rowid=... directives")
 				}
 				t.contentRow = strings.Trim(val, "'\"")
+			case "contentless_delete":
+				v := strings.Trim(val, "'\"")
+				if v != "0" && v != "1" {
+					return nil, fmt.Errorf("malformed contentless_delete=... directive")
+				}
+				t.contentlessDelete = (v == "1")
 			case "columnsize":
 				b, err := strconv.ParseBool(strings.Trim(val, "'\""))
 				if err != nil {
@@ -176,6 +184,9 @@ func newFTS5Table(args []string) (*FTS5Table, error) {
 			}
 			t.unindexed[colIdx] = true
 		}
+	}
+	if t.contentlessDelete && t.content != fts5ContentNone {
+		return nil, fmt.Errorf("contentless_delete=1 requires a contentless table")
 	}
 	if len(cols) == 0 {
 		cols = []string{"content"}
@@ -248,7 +259,11 @@ func (t *FTS5Table) ShadowDDL() []string {
 		ddl = append(ddl, "CREATE TABLE "+q(t.name+"_content")+"("+cols+")")
 	}
 	if t.columnsize {
-		ddl = append(ddl, "CREATE TABLE "+q(t.name+"_docsize")+"(id INTEGER PRIMARY KEY, sz BLOB)")
+		if t.contentlessDelete {
+			ddl = append(ddl, "CREATE TABLE "+q(t.name+"_docsize")+"(id INTEGER PRIMARY KEY, sz BLOB, origin INTEGER)")
+		} else {
+			ddl = append(ddl, "CREATE TABLE "+q(t.name+"_docsize")+"(id INTEGER PRIMARY KEY, sz BLOB)")
+		}
 	}
 	ddl = append(ddl, "CREATE TABLE "+q(t.name+"_config")+"(k PRIMARY KEY, v) WITHOUT ROWID")
 	return ddl

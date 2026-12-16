@@ -10,7 +10,7 @@ func validEntry(status string) Entry {
 }
 
 func validProfile(entry Entry) Profile {
-	return Profile{Profile: "sqlite-3.53.4", SQLiteVersion: "3.53.4", SQLiteSourceID: "source", CompileOptions: []string{"TEST"}, Entries: []Entry{entry}}
+	return Profile{Profile: "sqlite-3.55.0", SQLiteVersion: "3.55.0", SQLiteSourceID: "source", CompileOptions: []string{"TEST"}, Entries: []Entry{entry}}
 }
 
 func TestValidateRejectsMalformedEntries(t *testing.T) {

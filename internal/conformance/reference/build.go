@@ -20,11 +20,11 @@ import (
 )
 
 const (
-	Version       = "3.53.4"
-	VersionNumber = 3053004
-	SourceID      = "2026-07-24 19:02:57 bf7c7f30031888f4e796e429ab3978879485813aaca6f641c7b33e4e09459bcc"
-	ArchiveURL    = "https://www.sqlite.org/2026/sqlite-amalgamation-3530400.zip"
-	ArchiveSHA3   = "628a44cfe82c66aed1ccbbe85a562d2e33ebe64b3288981ed76285612227934e16"
+	Version       = "3.55.0"
+	VersionNumber = 3055000
+	SourceID      = "2026-12-07 14:18:39 c63252be05c68d554991a6c822b67595ea358916c16f2c27d1c611000e56a985"
+	ArchiveURL    = "https://www.sqlite.org/2026/sqlite-amalgamation-3550000.zip"
+	ArchiveSHA3   = "d1ae05ff834bde94ce8d795034d3727ea12fae09711b96703539ba580b824214"
 )
 
 // The reference runner is compiled once per unique source/option/compiler

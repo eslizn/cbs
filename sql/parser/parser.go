@@ -38,6 +38,7 @@ type Parser struct {
 
 	pushed        []lexer.Token // optional unconsumed lookahead tokens (LIFO)
 	recursiveCtes bool          // set while parsing WITH RECURSIVE CTE bodies
+	parseDepth    int           // guards Go call stack on deeply nested input
 }
 
 // Parse parses zero or more statements separated by ';'. Trailing ';' is
@@ -55,6 +56,9 @@ func Parse(src string) ([]ast.Stmt, error) {
 		}
 		s, err := p.parseStmt()
 		if err != nil {
+			return stmts, err
+		}
+		if err := ValidateStmtLimits(s); err != nil {
 			return stmts, err
 		}
 		stmts = append(stmts, s)
@@ -257,6 +261,11 @@ func (p *Parser) parseSelectCore() (*ast.SelectStmt, error) {
 // compound-level ORDER BY / LIMIT / OFFSET), returning either a
 // *SelectStmt or a *ast.UnionStmt.
 func (p *Parser) parseQuery() (ast.Query, error) {
+	p.parseDepth++
+	defer func() { p.parseDepth-- }()
+	if MaxExprDepth > 0 && p.parseDepth > MaxExprDepth*2+64 {
+		return nil, fmt.Errorf("Expression tree is too large (maximum depth %d)", MaxExprDepth)
+	}
 	if p.peek().Kind == lexer.TokKeyword && p.peek().UpperValue() == "WITH" {
 		return p.parseWithSelect()
 	}
@@ -1336,6 +1345,11 @@ func (p *Parser) parseExpr(minBP int) (ast.Expr, error) {
 
 // parsePrefix handles unary prefixes and primaries.
 func (p *Parser) parsePrefix() (ast.Expr, error) {
+	p.parseDepth++
+	defer func() { p.parseDepth-- }()
+	if MaxExprDepth > 0 && p.parseDepth > MaxExprDepth+64 {
+		return nil, fmt.Errorf("Expression tree is too large (maximum depth %d)", MaxExprDepth)
+	}
 	tk := p.peek()
 	switch tk.Kind {
 	case lexer.TokMinus:

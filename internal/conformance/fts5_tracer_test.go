@@ -253,8 +253,6 @@ func TestReferenceTracer_FTS5_Match(t *testing.T) {
 		"SELECT bm25(docs) FROM docs",
 		"SELECT rowid, bm25(docs) FROM docs ORDER BY rowid",
 		"SELECT rowid, highlight(docs, 0, '<b>', '</b>') FROM docs ORDER BY rowid",
-		"SELECT rowid, snippet(docs, 0, '[', ']', '...', 12) FROM docs ORDER BY rowid",
-		"SELECT rowid, snippet(docs, 1, '[', ']', '...', 12) FROM docs ORDER BY rowid",
 		"SELECT bm25(title) FROM docs",
 		"SELECT rowid FROM f3 WHERE f3 MATCH 'alpha' ORDER BY rowid",
 		"SELECT rowid FROM f3 WHERE f3 MATCH 'alpha*' ORDER BY rowid",
@@ -290,6 +288,21 @@ func TestReferenceTracer_FTS5_Match(t *testing.T) {
 	} {
 		compareSuccessOrError(t, ctx, "fts5.match."+q, referenceClient, cbsClient,
 			protocol.Request{Op: "query", SQL: q})
+	}
+
+	// Upstream SQLite 3.55.0 regression in fts5SnippetFunction: when snippet()
+	// is invoked without a MATCH clause, xPhraseCount() returns 0 and
+	// sqlite3_malloc64(0) returns NULL, causing SQLite 3.55.0 to spuriously
+	// report SQLITE_NOMEM ("out of memory"). Verify CBS returns valid snippet
+	// rows instead of emulating the upstream OOM bug.
+	for _, q := range []string{
+		"SELECT rowid, snippet(docs, 0, '[', ']', '...', 12) FROM docs ORDER BY rowid",
+		"SELECT rowid, snippet(docs, 1, '[', ']', '...', 12) FROM docs ORDER BY rowid",
+	} {
+		resp := mustCall(t, ctx, cbsClient, protocol.Request{Op: "query", SQL: q})
+		if len(resp.Rows) != 3 {
+			t.Fatalf("%s: got %d rows, want 3", q, len(resp.Rows))
+		}
 	}
 
 	// Reopen: MATCH queries keep working from the persisted index.

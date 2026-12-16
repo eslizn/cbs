@@ -19,7 +19,7 @@ that license and this provenance notice.
 
 The unofficial mirror regenerated embedded expected results against
 MySQL 8.x, so this package does not compare against embedded expectations.
-Every record runs against the pinned official SQLite 3.53.4 reference
+Every record runs against the pinned official SQLite 3.55.0 reference
 runner (internal/conformance/reference) and against CBS; results, storage
 classes, ordering where defined and error categories must match.
 

@@ -183,26 +183,28 @@ func TestExec_ScalarCastSubstrPrintfJsonDatetimeReview(t *testing.T) {
 
 	// 8. json_each / jsonbUnescapeBytes / rootPath edges.
 	require.Equal(t, []byte(`a"b`), jsonbUnescapeBytes([]byte(`a\"b`)))
-	k, parent := jsonTreeRootKeyAndParent("$", nil)
+	k, parent := jsonTreeRootKeyAndParent("$", nil, 0)
 	require.Equal(t, format.ValueNull, k.Kind)
 	require.Equal(t, "$", parent)
 	idxElems := []jsonbPathElem{{kind: jsonbPathIndex}}
-	k, parent = jsonTreeRootKeyAndParent("$.a[1]", idxElems)
-	require.Equal(t, "a[1]", string(k.Bytes))
-	require.Equal(t, "$", parent)
-	k, parent = jsonTreeRootKeyAndParent("$[12]", idxElems)
+	k, parent = jsonTreeRootKeyAndParent("$.a[1]", idxElems, 1)
+	require.Equal(t, format.ValueInt, k.Kind)
+	require.Equal(t, int64(1), k.Int)
+	require.Equal(t, "$.a", parent)
+	k, parent = jsonTreeRootKeyAndParent("$[12]", idxElems, 12)
 	require.Equal(t, int64(12), k.Int)
 	require.Equal(t, "$", parent)
-	k, parent = jsonTreeRootKeyAndParent("$raw", idxElems)
+	appendElems := []jsonbPathElem{{kind: jsonbPathAppend}}
+	k, parent = jsonTreeRootKeyAndParent("$raw", appendElems, 0)
 	require.Equal(t, "raw", string(k.Bytes))
 	require.Equal(t, "$", parent)
-	k, parent = jsonTreeRootKeyAndParent(`$."a\"b".c`, []jsonbPathElem{{kind: jsonbPathKey, key: []byte(`c`), rawKey: true}})
+	k, parent = jsonTreeRootKeyAndParent(`$."a\"b".c`, []jsonbPathElem{{kind: jsonbPathKey, key: []byte(`c`), rawKey: true}}, 0)
 	require.Equal(t, "c", string(k.Bytes))
 	require.Equal(t, `$."a\"b"`, parent)
-	k, parent = jsonTreeRootKeyAndParent(`$."a\"b"`, []jsonbPathElem{{kind: jsonbPathKey, key: []byte(`a\"b`)}})
+	k, parent = jsonTreeRootKeyAndParent(`$."a\"b"`, []jsonbPathElem{{kind: jsonbPathKey, key: []byte(`a\"b`)}}, 0)
 	require.Equal(t, `a"b`, string(k.Bytes))
 	require.Equal(t, "$", parent)
-	_ = jsonPathLastKeyDot(`$."a\"b"[0].c!`)
+	_ = jsonPathLastComponentStart(`$."a\"b"[0].c!`)
 
 	// json_each with missing root path -> zero rows, and json_tree with escaped key.
 	modEach := &jsonEachModule{tree: false}

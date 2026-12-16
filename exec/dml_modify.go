@@ -1,6 +1,7 @@
 package exec
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -465,23 +466,59 @@ func (ue *UpdateExec) applyWork(ctx context.Context, work []updateWorkItem) (Exe
 				indirect += changes
 			}
 		}
-		// Remove old secondary-index entries.
-		for _, idx := range ue.Table.Indexes {
-			includes, err := indexIncludesRow(ue.Table, idx, w.oldVals, ue.Params)
-			if err != nil {
-				return ExecResult{}, err
+		// Precompute secondary-index changes so indexes (especially expression
+		// indexes) whose indexed value and partial-index membership did not
+		// change are skipped without modifying their B-Trees (SQLite 3.54.0+).
+		type idxPlan struct {
+			idx       *analyzer.Index
+			delOld    bool
+			insNew    bool
+			oldKeyRec []byte
+			newKeyRec []byte
+		}
+		var idxPlans []idxPlan
+		if len(ue.Table.Indexes) > 0 {
+			idxPlans = make([]idxPlan, 0, len(ue.Table.Indexes))
+			for _, idx := range ue.Table.Indexes {
+				oldInc, err := indexIncludesRow(ue.Table, idx, w.oldVals, ue.Params)
+				if err != nil {
+					return ExecResult{}, err
+				}
+				newInc, err := indexIncludesRow(ue.Table, idx, w.newVals, ue.Params)
+				if err != nil {
+					return ExecResult{}, err
+				}
+				if !oldInc && !newInc {
+					continue
+				}
+				var oldKey, newKey []byte
+				if oldInc {
+					oldKey = buildIndexKeyRecord(ue.Table, idx, w.oldVals, w.rowID)
+				}
+				if newInc {
+					newKey = buildIndexKeyRecord(ue.Table, idx, w.newVals, w.newRowID)
+				}
+				if oldInc && newInc && bytes.Equal(oldKey, newKey) {
+					continue // unchanged index key (including unchanged expression index value)
+				}
+				idxPlans = append(idxPlans, idxPlan{
+					idx: idx, delOld: oldInc, insNew: newInc, oldKeyRec: oldKey, newKeyRec: newKey,
+				})
 			}
-			if !includes {
+		}
+		// Remove old secondary-index entries that changed.
+		for _, p := range idxPlans {
+			if !p.delOld {
 				continue
 			}
 			id := &btree.IndexDeleter{
 				Tx:       ue.Tx,
-				RootPage: pager.PageNo(idx.RootPage),
+				RootPage: pager.PageNo(p.idx.RootPage),
 				PageSize: ue.PageSize,
 				Reserved: ue.Reserved,
-				KeySpecs: indexKeySpecs(ue.Table, idx),
+				KeySpecs: indexKeySpecs(ue.Table, p.idx),
 			}
-			if err := id.Delete(ctx, buildIndexKeyRecord(ue.Table, idx, w.oldVals, w.rowID)); err != nil {
+			if err := id.Delete(ctx, p.oldKeyRec); err != nil {
 				return ExecResult{}, err
 			}
 		}
@@ -492,25 +529,21 @@ func (ue *UpdateExec) applyWork(ctx context.Context, work []updateWorkItem) (Exe
 		if err := inserter.Insert(ctx, w.newRowID, payload); err != nil {
 			return ExecResult{}, err
 		}
-		// Insert new secondary-index entries.
-		for _, idx := range ue.Table.Indexes {
-			includes, err := indexIncludesRow(ue.Table, idx, w.newVals, ue.Params)
-			if err != nil {
-				return ExecResult{}, err
-			}
-			if !includes {
+		// Insert new secondary-index entries that changed.
+		for _, p := range idxPlans {
+			if !p.insNew {
 				continue
 			}
 			ii := &btree.IndexInserter{
 				Tx:         ue.Tx,
-				RootPage:   pager.PageNo(idx.RootPage),
+				RootPage:   pager.PageNo(p.idx.RootPage),
 				PageSize:   ue.PageSize,
 				Reserved:   ue.Reserved,
-				Unique:     idx.Unique,
-				UniqueCols: uniqueColsForIndex(idx),
-				KeySpecs:   indexKeySpecs(ue.Table, idx),
+				Unique:     p.idx.Unique,
+				UniqueCols: uniqueColsForIndex(p.idx),
+				KeySpecs:   indexKeySpecs(ue.Table, p.idx),
 			}
-			if err := ii.Insert(ctx, buildIndexKeyRecord(ue.Table, idx, w.newVals, w.newRowID)); err != nil {
+			if err := ii.Insert(ctx, p.newKeyRec); err != nil {
 				return ExecResult{}, err
 			}
 		}
@@ -730,16 +763,49 @@ func (ue *UpdateExec) runWithoutRowID(ctx context.Context) (ExecResult, error) {
 				indirect += changes
 			}
 		}
-		for _, idx := range ue.Table.Indexes {
-			includes, err := indexIncludesRow(ue.Table, idx, w.oldVals, ue.Params)
-			if err != nil {
-				return ExecResult{}, err
+		type wrIdxPlan struct {
+			idx       *analyzer.Index
+			delOld    bool
+			insNew    bool
+			oldKeyRec []byte
+			newKeyRec []byte
+		}
+		var idxPlans []wrIdxPlan
+		if len(ue.Table.Indexes) > 0 {
+			idxPlans = make([]wrIdxPlan, 0, len(ue.Table.Indexes))
+			for _, idx := range ue.Table.Indexes {
+				oldInc, err := indexIncludesRow(ue.Table, idx, w.oldVals, ue.Params)
+				if err != nil {
+					return ExecResult{}, err
+				}
+				newInc, err := indexIncludesRow(ue.Table, idx, w.newVals, ue.Params)
+				if err != nil {
+					return ExecResult{}, err
+				}
+				if !oldInc && !newInc {
+					continue
+				}
+				var oldKey, newKey []byte
+				if oldInc {
+					oldKey = buildIndexKeyRecord(ue.Table, idx, w.oldVals, 0)
+				}
+				if newInc {
+					newKey = buildIndexKeyRecord(ue.Table, idx, w.newVals, 0)
+				}
+				if oldInc && newInc && bytes.Equal(oldKey, newKey) {
+					continue
+				}
+				idxPlans = append(idxPlans, wrIdxPlan{
+					idx: idx, delOld: oldInc, insNew: newInc, oldKeyRec: oldKey, newKeyRec: newKey,
+				})
 			}
-			if !includes {
+		}
+		for _, p := range idxPlans {
+			if !p.delOld {
 				continue
 			}
-			if err := (&btree.IndexDeleter{Tx: ue.Tx, RootPage: pager.PageNo(idx.RootPage), PageSize: ue.PageSize, Reserved: ue.Reserved, KeySpecs: indexKeySpecs(ue.Table, idx)}).
-				Delete(ctx, buildIndexKeyRecord(ue.Table, idx, w.oldVals, 0)); err != nil {
+			if err := (&btree.IndexDeleter{Tx: ue.Tx, RootPage: pager.PageNo(p.idx.RootPage), PageSize: ue.PageSize, Reserved: ue.Reserved, KeySpecs: indexKeySpecs(ue.Table, p.idx)}).
+				Delete(ctx, p.oldKeyRec); err != nil {
 				return ExecResult{}, err
 			}
 		}
@@ -755,22 +821,35 @@ func (ue *UpdateExec) runWithoutRowID(ctx context.Context) (ExecResult, error) {
 		if err != nil {
 			return ExecResult{}, err
 		}
-		insertSecondaryIndexes := func(vals []format.Value) error {
-			for _, idx := range ue.Table.Indexes {
-				includes, err := indexIncludesRow(ue.Table, idx, vals, ue.Params)
-				if err != nil {
-					return err
-				}
-				if !includes {
+		restoreDeletedSecondaryIndexes := func() error {
+			for _, p := range idxPlans {
+				if !p.delOld {
 					continue
 				}
 				ii := &btree.IndexInserter{
-					Tx: ue.Tx, RootPage: pager.PageNo(idx.RootPage),
+					Tx: ue.Tx, RootPage: pager.PageNo(p.idx.RootPage),
 					PageSize: ue.PageSize, Reserved: ue.Reserved,
-					Unique: idx.Unique, UniqueCols: uniqueColsForIndex(idx),
-					KeySpecs: indexKeySpecs(ue.Table, idx),
+					Unique: p.idx.Unique, UniqueCols: uniqueColsForIndex(p.idx),
+					KeySpecs: indexKeySpecs(ue.Table, p.idx),
 				}
-				if err := ii.Insert(ctx, buildIndexKeyRecord(ue.Table, idx, vals, 0)); err != nil {
+				if err := ii.Insert(ctx, p.oldKeyRec); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		insertChangedSecondaryIndexes := func() error {
+			for _, p := range idxPlans {
+				if !p.insNew {
+					continue
+				}
+				ii := &btree.IndexInserter{
+					Tx: ue.Tx, RootPage: pager.PageNo(p.idx.RootPage),
+					PageSize: ue.PageSize, Reserved: ue.Reserved,
+					Unique: p.idx.Unique, UniqueCols: uniqueColsForIndex(p.idx),
+					KeySpecs: indexKeySpecs(ue.Table, p.idx),
+				}
+				if err := ii.Insert(ctx, p.newKeyRec); err != nil {
 					return err
 				}
 			}
@@ -789,7 +868,7 @@ func (ue *UpdateExec) runWithoutRowID(ctx context.Context) (ExecResult, error) {
 					if err := primary.Insert(ctx, oldPayload); err != nil {
 						return ExecResult{RowsAffected: updated, IndirectChanges: indirect}, err
 					}
-					if err := insertSecondaryIndexes(w.oldVals); err != nil {
+					if err := restoreDeletedSecondaryIndexes(); err != nil {
 						return ExecResult{RowsAffected: updated, IndirectChanges: indirect}, err
 					}
 					continue
@@ -807,7 +886,7 @@ func (ue *UpdateExec) runWithoutRowID(ctx context.Context) (ExecResult, error) {
 				return ExecResult{}, err
 			}
 		}
-		if err := insertSecondaryIndexes(w.newVals); err != nil {
+		if err := insertChangedSecondaryIndexes(); err != nil {
 			return ExecResult{}, err
 		}
 		if ue.FK.Enabled && ue.Catalog != nil {

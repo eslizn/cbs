@@ -11,7 +11,12 @@ import (
 	"github.com/eslizn/cbs/errs"
 	"github.com/eslizn/cbs/sql/analyzer"
 	"github.com/eslizn/cbs/sql/ast"
+	sqlparser "github.com/eslizn/cbs/sql/parser"
 )
+
+// MaxSchemaObjects mirrors SQLite 3.54.0's SQLITE_LIMIT_SCHEMA (default 10M).
+// Exported so tests can verify enforcement at smaller thresholds.
+var MaxSchemaObjects = 10000000
 
 // CreateTableExec handles CREATE TABLE. It:
 //
@@ -59,7 +64,9 @@ func (ce *CreateTableExec) Run(ctx context.Context) (ExecResult, error) {
 			schema.Close()
 			return ExecResult{}, err
 		}
+		schemaCount := 0
 		for schema.Valid() {
+			schemaCount++
 			row, err := decodeRow(schema.Payload(), 5)
 			if err != nil {
 				schema.Close()
@@ -79,6 +86,9 @@ func (ce *CreateTableExec) Run(ctx context.Context) (ExecResult, error) {
 			}
 		}
 		schema.Close()
+		if MaxSchemaObjects > 0 && schemaCount >= MaxSchemaObjects {
+			return ExecResult{}, fmt.Errorf("too many schema objects")
+		}
 	}
 	// SQLite creates sqlite_sequence lazily, when the first non-TEMP table
 	// declares INTEGER PRIMARY KEY AUTOINCREMENT. Create it through the same
@@ -339,28 +349,39 @@ func validateGeneratedDefinition(statement *ast.CreateTableStmt) error {
 		}
 	}
 	state := make([]uint8, len(statement.Cols))
-	var visit func(int) error
-	visit = func(i int) error {
+	chainDepth := make([]int, len(statement.Cols))
+	var visit func(int) (int, error)
+	visit = func(i int) (int, error) {
 		if statement.Cols[i].Generated == nil {
-			return nil
+			return 0, nil
 		}
 		if state[i] == 1 {
-			return fmt.Errorf("generated column cycle involving %s", statement.Cols[i].Name)
+			return 0, fmt.Errorf("generated column cycle involving %s", statement.Cols[i].Name)
 		}
 		if state[i] == 2 {
-			return nil
+			return chainDepth[i], nil
 		}
 		state[i] = 1
+		maxDep := 0
 		for dependency := range generatedDependenciesByName(statement.Cols[i].Generated, columns) {
-			if err := visit(dependency); err != nil {
-				return err
+			d, err := visit(dependency)
+			if err != nil {
+				return 0, err
+			}
+			if d > maxDep {
+				maxDep = d
 			}
 		}
+		total := 1 + maxDep
+		if sqlparser.MaxExprDepth > 0 && total > sqlparser.MaxExprDepth {
+			return 0, fmt.Errorf("generated columns nested too deep")
+		}
+		chainDepth[i] = total
 		state[i] = 2
-		return nil
+		return total, nil
 	}
 	for i := range statement.Cols {
-		if err := visit(i); err != nil {
+		if _, err := visit(i); err != nil {
 			return err
 		}
 	}

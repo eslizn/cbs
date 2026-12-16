@@ -270,8 +270,9 @@ func buildPlan(mainPgr pager.Pager, attached map[string]*attachedDB, a *analyzer
 		// Try to satisfy WHERE with an index lookup. If we find a matching
 		// equality-prefix on some index, replace TableScan with IndexLookup
 		// and keep any remaining WHERE conditions as a Filter on top.
-		if a.Stmt.Where != nil {
-			idx, prefixEvals, residual, err := chooseIndexLookup(tbl, a.Stmt.Where, params)
+		whereExpr := simplifyWhereExpr(a.Stmt.Where)
+		if whereExpr != nil {
+			idx, prefixEvals, residual, err := chooseIndexLookup(tbl, whereExpr, params)
 			if err != nil {
 				return nil, err
 			}
@@ -296,11 +297,17 @@ func buildPlan(mainPgr pager.Pager, attached map[string]*attachedDB, a *analyzer
 				scan.ConfigureRowID(analyzer.RowIDAlias(tbl))
 			}
 			it = scan
-			residualWhere = a.Stmt.Where
+			residualWhere = whereExpr
 		}
 	}
 
 vtabDone:
+	residualWhere = simplifyWhereExpr(residualWhere)
+	if residualWhere != nil {
+		if b, ok := constWhereBool(residualWhere); ok && b {
+			residualWhere = nil
+		}
+	}
 	if residualWhere != nil {
 		predEval, err := exec.Compile(residualWhere)
 		if err != nil {
@@ -712,6 +719,27 @@ func buildWindowChains(child exec.Iterator, a *analyzer.Analyzed, params *exec.E
 // the compound operators, then compound ORDER BY / LIMIT / OFFSET are
 // applied to the whole result.
 func buildCompoundPlan(mainPgr pager.Pager, attached map[string]*attachedDB, a *analyzer.Analyzed, params *exec.EvalContext, exclude *analyzer.Table) (exec.Iterator, error) {
+	u := a.Union
+	// SQLite 3.54.0+: a UNION chain with LIMIT 1 (and no ORDER BY / OFFSET)
+	// can stream as UNION ALL because at most one row is returned.
+	unionLimitOne := false
+	if len(u.OrderBy) == 0 && u.Limit != nil && u.Offset == nil {
+		allUnion := len(a.UnionOps) > 0
+		for _, op := range a.UnionOps {
+			if op != "UNION" && op != "UNION ALL" {
+				allUnion = false
+				break
+			}
+		}
+		if allUnion {
+			if limEval, err := exec.Compile(u.Limit); err == nil {
+				if limV, err := limEval(nil, params); err == nil && limV.Kind == format.ValueInt && limV.Int == 1 {
+					unionLimitOne = true
+				}
+			}
+		}
+	}
+
 	var it exec.Iterator
 	for i, ma := range a.UnionMembers {
 		mplan, err := buildPlan(mainPgr, attached, ma, params, exclude)
@@ -725,9 +753,13 @@ func buildCompoundPlan(mainPgr pager.Pager, attached map[string]*attachedDB, a *
 		op := a.UnionOps[i-1]
 		switch op {
 		case "UNION":
-			u := exec.NewUnionAll(it, mplan, true)
-			u.SetAffinities(a.UnionAffinities)
-			it = u
+			if unionLimitOne {
+				it = exec.NewUnionAll(it, mplan, false)
+			} else {
+				uOp := exec.NewUnionAll(it, mplan, true)
+				uOp.SetAffinities(a.UnionAffinities)
+				it = uOp
+			}
 		case "UNION ALL":
 			it = exec.NewUnionAll(it, mplan, false)
 		case "INTERSECT":
@@ -743,7 +775,6 @@ func buildCompoundPlan(mainPgr pager.Pager, attached map[string]*attachedDB, a *
 		}
 	}
 
-	u := a.Union
 	if len(u.OrderBy) > 0 {
 		keys := make([]exec.SortKey, len(u.OrderBy))
 		for i, ot := range u.OrderBy {
@@ -2391,7 +2422,15 @@ func walkPrepareExists(e ast.Expr, cat *analyzer.Catalog, mainPgr pager.Pager, a
 		if err := walkPrepareExists(v.Expr, cat, mainPgr, attached, params, outer); err != nil {
 			return err
 		}
-		subPlan, err := prepareSubqueryPlan(v.Query, &v.Analyzed, "IN", cat, mainPgr, attached, params, outer)
+		// SQLite 3.54.0+: DISTINCT on the RHS of IN is redundant unless
+		// LIMIT/OFFSET changes which values survive.
+		q := v.Query
+		if sel, ok := q.(*ast.SelectStmt); ok && sel.Distinct && sel.Limit == nil && sel.Offset == nil {
+			clone := *sel
+			clone.Distinct = false
+			q = &clone
+		}
+		subPlan, err := prepareSubqueryPlan(q, &v.Analyzed, "IN", cat, mainPgr, attached, params, outer)
 		if err != nil {
 			return err
 		}
@@ -2715,4 +2754,120 @@ func ftsPatternText(v format.Value) string {
 		return strconv.FormatFloat(v.Float, 'g', -1, 64)
 	}
 	return ""
+}
+
+// simplifyWhereExpr applies SQLite 3.54.0+ boolean simplifications in WHERE
+// filter context (expr OR TRUE, expr OR FALSE, TRUE AND expr, FALSE AND expr).
+// It only recurses through ParenExpr, AND, and OR so non-boolean subexpressions
+// (e.g. IS NULL, comparisons, CASE) preserve exact SQL 3-valued semantics.
+func simplifyWhereExpr(e ast.Expr) ast.Expr {
+	if e == nil {
+		return nil
+	}
+	switch v := e.(type) {
+	case *ast.ParenExpr:
+		inner := simplifyWhereExpr(v.Expr)
+		if inner == v.Expr {
+			return v
+		}
+		return &ast.ParenExpr{Expr: inner}
+	case *ast.BinaryOp:
+		op := strings.ToUpper(v.Op)
+		if op != "OR" && op != "AND" {
+			return v
+		}
+		left := simplifyWhereExpr(v.Left)
+		right := simplifyWhereExpr(v.Right)
+		lb, lok := constWhereBool(left)
+		rb, rok := constWhereBool(right)
+		if op == "OR" {
+			if lok {
+				if lb && exprIsPureForFold(right) {
+					return &ast.Literal{Kind: ast.LitInt, Int: 1}
+				}
+				if !lb {
+					return right
+				}
+			}
+			if rok {
+				if rb && exprIsPureForFold(left) {
+					return &ast.Literal{Kind: ast.LitInt, Int: 1}
+				}
+				if !rb {
+					return left
+				}
+			}
+		} else { // AND
+			if lok {
+				if lb {
+					return right
+				}
+				if !lb && exprIsPureForFold(right) {
+					return &ast.Literal{Kind: ast.LitInt, Int: 0}
+				}
+			}
+			if rok {
+				if rb {
+					return left
+				}
+				if !rb && exprIsPureForFold(left) {
+					return &ast.Literal{Kind: ast.LitInt, Int: 0}
+				}
+			}
+		}
+		if left == v.Left && right == v.Right {
+			return v
+		}
+		return &ast.BinaryOp{Op: v.Op, Left: left, Right: right}
+	}
+	return e
+}
+
+// constWhereBool reports whether e is a constant numeric/boolean literal (not NULL).
+func constWhereBool(e ast.Expr) (val bool, ok bool) {
+	for {
+		p, isParen := e.(*ast.ParenExpr)
+		if !isParen {
+			break
+		}
+		e = p.Expr
+	}
+	lit, isLit := e.(*ast.Literal)
+	if !isLit {
+		return false, false
+	}
+	switch lit.Kind {
+	case ast.LitInt:
+		return lit.Int != 0, true
+	case ast.LitFloat:
+		return lit.Float != 0, true
+	}
+	return false, false
+}
+
+// exprIsPureForFold reports whether e is guaranteed not to raise runtime errors
+// or invoke subqueries/functions, making short-circuit elimination safe.
+func exprIsPureForFold(e ast.Expr) bool {
+	if e == nil {
+		return true
+	}
+	switch v := e.(type) {
+	case *ast.Literal, *ast.ColumnRef, *ast.Param:
+		return true
+	case *ast.ParenExpr:
+		return exprIsPureForFold(v.Expr)
+	case *ast.UnaryOp:
+		return exprIsPureForFold(v.Expr)
+	case *ast.BinaryOp:
+		return exprIsPureForFold(v.Left) && exprIsPureForFold(v.Right)
+	case *ast.IsNullExpr:
+		return exprIsPureForFold(v.Expr)
+	case *ast.IsDistinctFromExpr:
+		return exprIsPureForFold(v.Left) && exprIsPureForFold(v.Right)
+	case *ast.BetweenExpr:
+		return exprIsPureForFold(v.Expr) && exprIsPureForFold(v.Lower) && exprIsPureForFold(v.Upper)
+	case *ast.CollateExpr:
+		return exprIsPureForFold(v.Expr)
+	}
+	return false
 }

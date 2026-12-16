@@ -34,9 +34,9 @@ func TestBattery39_StrftimeSpecifiers(t *testing.T) {
 	batteryVal(t, db, "SELECT strftime('%S', '12:00:00.900')", "00")
 	batteryVal(t, db, "SELECT strftime('%s', '2001-02-03 04:05:06', 'subsec')", "981173106.000")
 	batteryVal(t, db, "SELECT unixepoch('2001-02-03 04:05:06', 'subsec')", 981173106.0)
-	// Negative and padded years.
+	// Negative and padded years (SQLite 3.55.0 pads negative years to 4 digits after '-').
 	batteryVal(t, db, "SELECT datetime('-0001-02-03 04:05:06')", "-0001-02-03 04:05:06")
-	batteryVal(t, db, "SELECT strftime('%Y', '-0001-02-03')", "-001")
+	batteryVal(t, db, "SELECT strftime('%Y', '-0001-02-03')", "-0001")
 	// NULL/invalid format results.
 	batteryVal(t, db, "SELECT strftime('%x', '2001-01-01')", nil)
 	batteryVal(t, db, "SELECT strftime(NULL, '2001-01-01')", nil)
