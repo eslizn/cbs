@@ -1,6 +1,7 @@
 package btree
 
 import (
+	"bytes"
 	"context"
 	"path/filepath"
 	"testing"
@@ -237,4 +238,184 @@ func TestSplittingInserter_AfterReopenSeesAllRows(t *testing.T) {
 		require.Equal(t, 200, got)
 		require.Equal(t, int64(200), prev)
 	}
+}
+
+func TestSplittingInserter_ThreeWayLeafSplitRoot(t *testing.T) {
+	wp, _, root, cleanup := newSplitTestEnv(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	p1 := bytes.Repeat([]byte("A"), 1900)
+	p2 := bytes.Repeat([]byte("B"), 3000)
+	p3 := bytes.Repeat([]byte("C"), 1900)
+
+	tx, err := wp.Begin(ctx, pager.TxWrite)
+	require.NoError(t, err)
+	in := &SplittingInserter{Tx: tx, RootPage: root, PageSize: insTestPageSize}
+	require.NoError(t, in.Insert(ctx, 1, p1))
+	require.NoError(t, in.Insert(ctx, 3, p3))
+	// Inserting 3000B between two 1900B inline cells cannot fit in a 2-way split.
+	require.NoError(t, in.Insert(ctx, 2, p2))
+	require.NoError(t, tx.Commit(ctx))
+
+	want := map[int64][]byte{1: p1, 2: p2, 3: p3}
+	cur := NewTableCursor(wp, root)
+	defer cur.Close()
+	require.NoError(t, cur.First(ctx))
+	var gotIDs []int64
+	for cur.Valid() {
+		id := cur.RowID()
+		gotIDs = append(gotIDs, id)
+		require.Equal(t, want[id], cur.Payload(), "payload mismatch for rowID %d", id)
+		require.NoError(t, cur.Next(ctx))
+	}
+	require.Equal(t, []int64{1, 2, 3}, gotIDs)
+	for id, pay := range want {
+		require.NoError(t, cur.SeekRowID(ctx, id))
+		require.True(t, cur.Valid())
+		require.Equal(t, id, cur.RowID())
+		require.Equal(t, pay, cur.Payload())
+	}
+}
+
+func TestSplittingInserter_ThreeWayLeafSplitNonRootAndFullParent(t *testing.T) {
+	wp, _, root, cleanup := newSplitTestEnv(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	tx, err := wp.Begin(ctx, pager.TxWrite)
+	require.NoError(t, err)
+	in := &SplittingInserter{Tx: tx, RootPage: root, PageSize: insTestPageSize}
+
+	want := make(map[int64][]byte)
+	insert := func(id int64, pay []byte) {
+		t.Helper()
+		require.NoError(t, in.Insert(ctx, id, pay))
+		want[id] = pay
+	}
+
+	// Fill root interior page until it cannot accept another divider cell.
+	// Using pairs of 1900B cells ensures leaves hold two 1900B rows so inserting
+	// a 3000B row between them forces a 3-way split.
+	for i := int64(1); i <= 1000; i++ {
+		id1 := i * 10
+		id2 := i*10 + 4
+		insert(id1, bytes.Repeat([]byte{byte(i)}, 1900))
+		insert(id2, bytes.Repeat([]byte{byte(i + 7)}, 1900))
+
+		raw, rErr := tx.AsReader().ReadPage(ctx, root)
+		require.NoError(t, rErr)
+		bt, dErr := format.DecodeBTreePage(raw, uint32(root), 0)
+		require.NoError(t, dErr)
+		if bt.Type != format.InteriorTable {
+			continue
+		}
+		pb := format.LoadPageBuilder(bt, raw)
+		// Wait until root is full (cannot fit a worst-case 12-byte divider + 2-byte ptr).
+		if pb.FreeSpace() < 14 {
+			// Verify we have a 2-cell leaf under root holding [r0, r1] of 1900B each.
+			foundTarget := false
+			for ci := 0; ci < int(bt.CellCount); ci++ {
+				cb, cErr := bt.CellSlice(ci)
+				require.NoError(t, cErr)
+				ic, _, decErr := format.DecodeTableInteriorCell(cb)
+				require.NoError(t, decErr)
+				lraw, lrErr := tx.AsReader().ReadPage(ctx, pager.PageNo(ic.LeftChild))
+				require.NoError(t, lrErr)
+				lbt, ldErr := format.DecodeBTreePage(lraw, ic.LeftChild, 0)
+				require.NoError(t, ldErr)
+				if lbt.Type != format.LeafTable || lbt.CellCount != 2 {
+					continue
+				}
+				c0b, _ := lbt.CellSlice(0)
+				c1b, _ := lbt.CellSlice(1)
+				c0, _, _ := format.DecodeTableLeafCell(c0b, insTestPageSize, 0)
+				c1, _, _ := format.DecodeTableLeafCell(c1b, insTestPageSize, 0)
+				if c1.RowID-c0.RowID >= 2 {
+					midID := c0.RowID + 1
+					insert(midID, bytes.Repeat([]byte("M"), 3000))
+					foundTarget = true
+					break
+				}
+			}
+			require.True(t, foundTarget, "expected a 2-cell leaf under full root interior page")
+			break
+		}
+	}
+	require.NoError(t, tx.Commit(ctx))
+
+	// Full scan must return every inserted row in strict ascending order with exact payload.
+	cur := NewTableCursor(wp, root)
+	defer cur.Close()
+	require.NoError(t, cur.First(ctx))
+	count := 0
+	prev := int64(0)
+	for cur.Valid() {
+		id := cur.RowID()
+		require.Greater(t, id, prev)
+		prev = id
+		exp, ok := want[id]
+		require.True(t, ok, "unexpected rowID %d", id)
+		require.Equal(t, exp, cur.Payload(), "payload mismatch for rowID %d", id)
+		count++
+		require.NoError(t, cur.Next(ctx))
+	}
+	require.Equal(t, len(want), count)
+
+	// Spot-check seeks including the newly inserted middle row.
+	for id, exp := range want {
+		if id%10 == 1 || id == 10 || id == prev {
+			require.NoError(t, cur.SeekRowID(ctx, id))
+			require.True(t, cur.Valid())
+			require.Equal(t, id, cur.RowID())
+			require.Equal(t, exp, cur.Payload())
+		}
+	}
+}
+
+func TestSplittingInserter_ThreeWayLeafSplitWithOverflowCells(t *testing.T) {
+	wp, _, root, cleanup := newSplitTestEnv(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	// For 4096B pages, PayloadSplit(5981) -> inline=1889B, overflow=4092B (1 page),
+	// and PayloadSplit(7081) -> inline=2989B, overflow=4092B (1 page).
+	pLeft := bytes.Repeat([]byte("L"), 5981)
+	pMid := bytes.Repeat([]byte("M"), 3000)
+	pRight := bytes.Repeat([]byte("R"), 5981)
+	pMidOv := bytes.Repeat([]byte("O"), 7081)
+
+	tx, err := wp.Begin(ctx, pager.TxWrite)
+	require.NoError(t, err)
+	in := &SplittingInserter{Tx: tx, RootPage: root, PageSize: insTestPageSize}
+	require.NoError(t, in.Insert(ctx, 10, pLeft))
+	require.NoError(t, in.Insert(ctx, 30, pRight))
+	// 3-way split moving overflow cell 30 to a new sibling page.
+	require.NoError(t, in.Insert(ctx, 20, pMid))
+
+	// Also test a 3-way split where the newly inserted middle cell itself overflows.
+	require.NoError(t, in.Insert(ctx, 100, bytes.Repeat([]byte("X"), 1900)))
+	require.NoError(t, in.Insert(ctx, 120, bytes.Repeat([]byte("Z"), 5981)))
+	require.NoError(t, in.Insert(ctx, 110, pMidOv))
+	require.NoError(t, tx.Commit(ctx))
+
+	want := map[int64][]byte{
+		10:  pLeft,
+		20:  pMid,
+		30:  pRight,
+		100: bytes.Repeat([]byte("X"), 1900),
+		110: pMidOv,
+		120: bytes.Repeat([]byte("Z"), 5981),
+	}
+	cur := NewTableCursor(wp, root)
+	defer cur.Close()
+	require.NoError(t, cur.First(ctx))
+	var gotIDs []int64
+	for cur.Valid() {
+		id := cur.RowID()
+		gotIDs = append(gotIDs, id)
+		require.Equal(t, want[id], cur.Payload(), "payload mismatch for rowID %d", id)
+		require.NoError(t, cur.Next(ctx))
+	}
+	require.Equal(t, []int64{10, 20, 30, 100, 110, 120}, gotIDs)
 }

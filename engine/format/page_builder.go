@@ -100,7 +100,7 @@ func (pb *PageBuilder) CellAt(i int) []byte {
 // InsertLeafCell places a fresh cell at index pos in the cell pointer array.
 // pos is 0-based; subsequent cells are shifted right.
 //
-// Returns ErrCellOverflow if the page does not have enough contiguous free
+// Returns ErrPageFull if the page does not have enough contiguous free
 // bytes to hold this cell; callers should split before retrying.
 func (pb *PageBuilder) InsertLeafCell(pos int, cellBytes []byte) error {
 	if pos < 0 || pos > int(pb.cellCount) {
@@ -111,7 +111,7 @@ func (pb *PageBuilder) InsertLeafCell(pos int, cellBytes []byte) error {
 	// new cell pointer.
 	needed := cellSize + 2
 	if pb.FreeSpace() < needed {
-		return ErrCellOverflow
+		return ErrPageFull
 	}
 
 	// Allocate space in cell content area: extend leftward.

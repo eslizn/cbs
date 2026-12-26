@@ -175,13 +175,13 @@ func TestPageBuilder_InsertOverflowReturnsError(t *testing.T) {
 		cw2 := EncodeTableLeafCell(int64(i+1), uint64(len(bigCell)), bigCell, 0)
 		err := pb.InsertLeafCell(int(pb.CellCount()), cw2.Bytes)
 		if err != nil {
-			require.ErrorIs(t, err, ErrCellOverflow)
+			require.ErrorIs(t, err, ErrPageFull)
 			return
 		}
 	}
 	// 5th attempt must overflow if any earlier didn't.
 	err = pb.InsertLeafCell(int(pb.CellCount()), cw.Bytes)
-	require.ErrorIs(t, err, ErrCellOverflow)
+	require.ErrorIs(t, err, ErrPageFull)
 }
 
 func TestPageBuilder_LoadAndModify(t *testing.T) {

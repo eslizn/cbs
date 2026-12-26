@@ -75,7 +75,7 @@ func (in *SplittingInserter) Insert(ctx context.Context, rowID int64, payload []
 		return errors.New("btree: cannot grow root when root is page 1 limit")
 	}
 
-	dividerRowID, newPgno, err := in.splitLeaf(ctx, leafPgno, rowID, payload)
+	siblings, err := in.splitLeafMulti(ctx, leafPgno, rowID, payload)
 	if err != nil {
 		return err
 	}
@@ -84,9 +84,39 @@ func (in *SplittingInserter) Insert(ctx context.Context, rowID int64, payload []
 	in.cachedPB = nil
 	in.cachedPBRaw = nil
 
-	leftChild := leafPgno
-	rightChild := newPgno
+	prevChild := leafPgno
+	for i, sib := range siblings {
+		curAnc := ancestors
+		if i > 0 {
+			// Clear caches so descend performs a full root-to-leaf walk in case
+			// the previous divider caused growRoot or splitInteriorTable.
+			in.cachedLeaf = 0
+			in.cachedPB = nil
+			in.cachedPBRaw = nil
+			foundLeaf, freshAnc, err := in.descend(ctx, sib.dividerRowID)
+			if err != nil {
+				return err
+			}
+			if foundLeaf != prevChild {
+				return fmt.Errorf("btree: multi-way split re-descent mismatch: expected leaf %d for divider %d, got %d",
+					prevChild, sib.dividerRowID, foundLeaf)
+			}
+			curAnc = freshAnc
+		}
+		if err := in.propagateDivider(ctx, prevChild, sib.dividerRowID, sib.rightPgno, curAnc); err != nil {
+			return err
+		}
+		prevChild = sib.rightPgno
+	}
+	in.cachedLeaf = 0
+	in.cachedPB = nil
+	in.cachedPBRaw = nil
+	return nil
+}
 
+// propagateDivider places (leftChild, dividerRowID, rightChild) into ancestors,
+// splitting full interior pages upward and growing the root if needed.
+func (in *SplittingInserter) propagateDivider(ctx context.Context, leftChild pager.PageNo, dividerRowID int64, rightChild pager.PageNo, ancestors []pager.PageNo) error {
 	for len(ancestors) > 0 {
 		parentPgno := ancestors[len(ancestors)-1]
 		ancestors = ancestors[:len(ancestors)-1]
@@ -412,6 +442,11 @@ func (in *SplittingInserter) insertIntoLeafFast(ctx context.Context, leafPgno pa
 	return nil
 }
 
+type leafSplitSibling struct {
+	dividerRowID int64
+	rightPgno    pager.PageNo
+}
+
 // splitLeaf splits the leaf at oldPgno into two pages. Cells with rowID <=
 // dividerRowID stay; cells with rowID > dividerRowID move to newPgno. The
 // new (rowID, payload) lands in whichever page accepts it.
@@ -419,16 +454,22 @@ func (in *SplittingInserter) insertIntoLeafFast(ctx context.Context, leafPgno pa
 // Returns (dividerRowID, newPgno) so the caller can place the divider in
 // the parent.
 func (in *SplittingInserter) splitLeaf(ctx context.Context, oldPgno pager.PageNo, newRowID int64, newPayload []byte) (int64, pager.PageNo, error) {
-	// 1. Allocate new leaf page.
-	newPgno, newRaw, err := in.Tx.Allocate(ctx)
+	siblings, err := in.splitLeafMulti(ctx, oldPgno, newRowID, newPayload)
 	if err != nil {
 		return 0, 0, err
 	}
-	if _, err := format.NewLeafPage(format.LeafTable, newRaw, uint32(newPgno)); err != nil {
-		return 0, 0, err
-	}
+	return siblings[0].dividerRowID, siblings[0].rightPgno, nil
+}
 
-	// 2. Read all cells (including the new one) sorted by rowID.
+// splitLeafMulti splits a full LeafTable page into 2 or more pages (for
+// example, a 3-way split when inserting a large inline cell between two
+// existing inline cells where neither half can pair with the new cell).
+//
+// Group 0 stays on oldPgno; groups 1..K-1 are written to newly allocated
+// sibling pages. Returns K-1 sibling descriptors in ascending rowID order.
+func (in *SplittingInserter) splitLeafMulti(ctx context.Context, oldPgno pager.PageNo, newRowID int64, newPayload []byte) ([]leafSplitSibling, error) {
+	// 1. Read all cells (including the new one) sorted by rowID before
+	// allocating sibling pages so validation errors do not leak pages.
 	type entry struct {
 		rowID       int64
 		payloadSize uint64
@@ -438,7 +479,7 @@ func (in *SplittingInserter) splitLeaf(ctx context.Context, oldPgno pager.PageNo
 	}
 	dirty, err := in.Tx.DirtyPage(ctx, oldPgno)
 	if err != nil {
-		return 0, 0, err
+		return nil, err
 	}
 	var hdrOff uint16
 	if oldPgno == 1 {
@@ -446,18 +487,18 @@ func (in *SplittingInserter) splitLeaf(ctx context.Context, oldPgno pager.PageNo
 	}
 	bt, err := format.DecodeBTreePage(dirty, uint32(oldPgno), hdrOff)
 	if err != nil {
-		return 0, 0, err
+		return nil, err
 	}
 
 	cells := make([]entry, 0, int(bt.CellCount)+1)
 	for i := 0; i < int(bt.CellCount); i++ {
 		cellBuf, err := bt.CellSlice(i)
 		if err != nil {
-			return 0, 0, err
+			return nil, err
 		}
 		cell, n, err := format.DecodeTableLeafCell(cellBuf, in.PageSize, in.Reserved)
 		if err != nil {
-			return 0, 0, err
+			return nil, err
 		}
 		// Make a copy: the source slice is about to be overwritten when
 		// we re-init the page below.
@@ -469,7 +510,7 @@ func (in *SplittingInserter) splitLeaf(ctx context.Context, oldPgno pager.PageNo
 	idx := 0
 	for ; idx < len(cells); idx++ {
 		if cells[idx].rowID == newRowID {
-			return 0, 0, ErrUniqueViolation
+			return nil, ErrUniqueViolation
 		}
 		if cells[idx].rowID > newRowID {
 			break
@@ -480,23 +521,69 @@ func (in *SplittingInserter) splitLeaf(ctx context.Context, oldPgno pager.PageNo
 	copy(cells[idx+1:], cells[idx:])
 	cells[idx] = entry{rowID: newRowID, payloadSize: uint64(len(newPayload)), payload: append([]byte(nil), newPayload...), cellBytes: int(newCellSize)}
 
-	// 3. Pick byte-balanced split point so mixed small/large cells fit both halves.
+	// 2. Partition cells into 2 pages when a byte-balanced 2-way split fits,
+	// otherwise pack greedily left-to-right into K >= 2 pages.
 	if len(cells) < 2 {
-		return 0, 0, errors.New("btree: cannot split single-cell page (need overflow chain)")
+		return nil, errors.New("btree: cannot split single-cell page (need overflow chain)")
 	}
+	capOld := int(in.PageSize-in.Reserved) - int(hdrOff) - 8
+	capNew := int(in.PageSize-in.Reserved) - 8
 	sizes := make([]int, len(cells))
 	for i, c := range cells {
 		sizes[i] = c.cellBytes
 	}
-	mid := chooseByteSplit(sizes, false, int(in.PageSize-in.Reserved)-8)
-	left := cells[:mid]
-	right := cells[mid:]
+	mid := chooseByteSplit(sizes, false, capNew)
+	leftBytes, rightBytes := 0, 0
+	for _, c := range cells[:mid] {
+		leftBytes += c.cellBytes + 2
+	}
+	for _, c := range cells[mid:] {
+		rightBytes += c.cellBytes + 2
+	}
+
+	var groups [][]entry
+	if leftBytes <= capOld && rightBytes <= capNew {
+		groups = [][]entry{cells[:mid], cells[mid:]}
+	} else {
+		start := 0
+		used := 0
+		limit := capOld
+		for i, c := range cells {
+			need := c.cellBytes + 2
+			if need > limit && i == start {
+				return nil, fmt.Errorf("btree: leaf cell (%d bytes) exceeds page capacity (%d)", need, limit)
+			}
+			if i > start && used+need > limit {
+				groups = append(groups, cells[start:i])
+				start = i
+				used = 0
+				limit = capNew
+			}
+			used += need
+		}
+		groups = append(groups, cells[start:])
+	}
+
+	// 3. Allocate K-1 sibling leaf pages.
+	newPgnos := make([]pager.PageNo, len(groups)-1)
+	newRaws := make([][]byte, len(groups)-1)
+	for g := 1; g < len(groups); g++ {
+		pgno, raw, err := in.Tx.Allocate(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := format.NewLeafPage(format.LeafTable, raw, uint32(pgno)); err != nil {
+			return nil, err
+		}
+		newPgnos[g-1] = pgno
+		newRaws[g-1] = raw
+	}
 
 	// Re-init old leaf as empty (preserving page-1 DB header when oldPgno == 1).
 	clear(dirty[hdrOff:])
 	pbOld, err := format.NewLeafPage(format.LeafTable, dirty, uint32(oldPgno))
 	if err != nil {
-		return 0, 0, err
+		return nil, err
 	}
 	// encodeCell re-encodes one entry, preserving an existing overflow
 	// chain or allocating a fresh one when the payload exceeds the leaf
@@ -521,36 +608,42 @@ func (in *SplittingInserter) splitLeaf(ctx context.Context, oldPgno pager.PageNo
 		}
 		return format.EncodeTableLeafCell(e.rowID, e.payloadSize, e.payload[:inlineLen], fp), nil
 	}
-	for i, e := range left {
+	for i, e := range groups[0] {
 		cw, err := encodeCell(oldPgno, e, false)
 		if err != nil {
-			return 0, 0, err
+			return nil, err
 		}
 		if err := pbOld.InsertLeafCell(i, cw.Bytes); err != nil {
-			return 0, 0, err
+			return nil, err
 		}
 	}
 
-	// Fill new leaf.
-	pbNew, err := format.NewLeafPage(format.LeafTable, newRaw, uint32(newPgno))
-	if err != nil {
-		return 0, 0, err
-	}
-	for i, e := range right {
-		cw, err := encodeCell(newPgno, e, true)
+	// Fill sibling leaf pages.
+	siblings := make([]leafSplitSibling, len(groups)-1)
+	for g := 1; g < len(groups); g++ {
+		pgno := newPgnos[g-1]
+		pbNew, err := format.NewLeafPage(format.LeafTable, newRaws[g-1], uint32(pgno))
 		if err != nil {
-			return 0, 0, err
+			return nil, err
 		}
-		if err := pbNew.InsertLeafCell(i, cw.Bytes); err != nil {
-			return 0, 0, err
+		for i, e := range groups[g] {
+			cw, err := encodeCell(pgno, e, true)
+			if err != nil {
+				return nil, err
+			}
+			if err := pbNew.InsertLeafCell(i, cw.Bytes); err != nil {
+				return nil, err
+			}
+		}
+		prevGroup := groups[g-1]
+		// Divider rowID = last rowID of the preceding page; InteriorTable's
+		// "rowID <= cell.RowID" descent rule routes correctly.
+		siblings[g-1] = leafSplitSibling{
+			dividerRowID: prevGroup[len(prevGroup)-1].rowID,
+			rightPgno:    pgno,
 		}
 	}
-
-	// Divider rowID = last rowID of left page; that's the largest rowID on
-	// the left side, so InteriorTable's "rowID <= cell.RowID" descent rule
-	// routes correctly.
-	dividerRowID := left[len(left)-1].rowID
-	return dividerRowID, newPgno, nil
+	return siblings, nil
 }
 
 // ictEntry is an interior-table cell in-flight during multi-level split.
@@ -675,6 +768,12 @@ func (in *SplittingInserter) splitInteriorTable(ctx context.Context, parentPgno 
 	writeInteriorTablePage(newRaw, uint32(newPgno), newRightMost, right, in.Reserved)
 	if _, err := format.DecodeBTreePage(newRaw, uint32(newPgno), 0); err != nil {
 		return 0, 0, fmt.Errorf("splitInteriorTable: corrupt right page pgno=%d: %w", newPgno, err)
+	}
+
+	// Ensure newChild's pointer-map parent is recorded if it stays on parentPgno;
+	// the loop below overrides it to newPgno when newChild moves to the right sibling.
+	if err := in.Tx.PtrmapSet(ctx, newChild, pager.PtrmapBTree, uint32(parentPgno)); err != nil {
+		return 0, 0, err
 	}
 
 	// The children that moved to the new sibling are now referenced from

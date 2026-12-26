@@ -13,6 +13,7 @@ var (
 	ErrShortVarint                = errors.New("format: short varint")
 	ErrInvalidSerialType          = errors.New("format: invalid serial type")
 	ErrCellOverflow               = errors.New("format: cell overflow chain truncated")
+	ErrPageFull                   = errors.New("format: page has insufficient free space")
 	ErrCorruptCellPointer         = errors.New("format: cell pointer out of bounds")
 	ErrShortBuffer                = errors.New("format: buffer too short")
 )
