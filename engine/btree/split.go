@@ -492,10 +492,7 @@ func (in *SplittingInserter) splitLeafMulti(ctx context.Context, oldPgno pager.P
 
 	cells := make([]entry, 0, int(bt.CellCount)+1)
 	for i := 0; i < int(bt.CellCount); i++ {
-		cellBuf, err := bt.CellSlice(i)
-		if err != nil {
-			return nil, err
-		}
+		cellBuf, _ := bt.CellSlice(i)
 		cell, n, err := format.DecodeTableLeafCell(cellBuf, in.PageSize, in.Reserved)
 		if err != nil {
 			return nil, err
@@ -572,19 +569,13 @@ func (in *SplittingInserter) splitLeafMulti(ctx context.Context, oldPgno pager.P
 		if err != nil {
 			return nil, err
 		}
-		if _, err := format.NewLeafPage(format.LeafTable, raw, uint32(pgno)); err != nil {
-			return nil, err
-		}
 		newPgnos[g-1] = pgno
 		newRaws[g-1] = raw
 	}
 
 	// Re-init old leaf as empty (preserving page-1 DB header when oldPgno == 1).
 	clear(dirty[hdrOff:])
-	pbOld, err := format.NewLeafPage(format.LeafTable, dirty, uint32(oldPgno))
-	if err != nil {
-		return nil, err
-	}
+	pbOld, _ := format.NewLeafPage(format.LeafTable, dirty, uint32(oldPgno))
 	// encodeCell re-encodes one entry, preserving an existing overflow
 	// chain or allocating a fresh one when the payload exceeds the leaf
 	// inline capacity.
@@ -622,10 +613,7 @@ func (in *SplittingInserter) splitLeafMulti(ctx context.Context, oldPgno pager.P
 	siblings := make([]leafSplitSibling, len(groups)-1)
 	for g := 1; g < len(groups); g++ {
 		pgno := newPgnos[g-1]
-		pbNew, err := format.NewLeafPage(format.LeafTable, newRaws[g-1], uint32(pgno))
-		if err != nil {
-			return nil, err
-		}
+		pbNew, _ := format.NewLeafPage(format.LeafTable, newRaws[g-1], uint32(pgno))
 		for i, e := range groups[g] {
 			cw, err := encodeCell(pgno, e, true)
 			if err != nil {

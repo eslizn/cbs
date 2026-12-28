@@ -3,6 +3,7 @@ package btree
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"path/filepath"
 	"testing"
 
@@ -418,4 +419,219 @@ func TestSplittingInserter_ThreeWayLeafSplitWithOverflowCells(t *testing.T) {
 		require.NoError(t, cur.Next(ctx))
 	}
 	require.Equal(t, []int64{10, 20, 30, 100, 110, 120}, gotIDs)
+}
+
+func TestSplittingInserter_SplitLeafAndErrorPaths(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. splitLeaf happy path (2-way split).
+	{
+		_, _, tx := newErrBTreeEnv(t, false)
+		pg, raw, err := tx.Allocate(ctx)
+		require.NoError(t, err)
+		pb, err := format.NewLeafPage(format.LeafTable, raw, uint32(pg))
+		require.NoError(t, err)
+		p1 := bytes.Repeat([]byte("A"), 2000)
+		p3 := bytes.Repeat([]byte("C"), 2000)
+		require.NoError(t, pb.InsertLeafCell(0, format.EncodeTableLeafCell(1, uint64(len(p1)), p1, 0).Bytes))
+		require.NoError(t, pb.InsertLeafCell(1, format.EncodeTableLeafCell(3, uint64(len(p3)), p3, 0).Bytes))
+		in := &SplittingInserter{Tx: tx, RootPage: pg, PageSize: 4096}
+		div, rightPg, err := in.splitLeaf(ctx, pg, 2, bytes.Repeat([]byte("m"), 500))
+		require.NoError(t, err)
+		require.Equal(t, int64(1), div)
+		require.NotZero(t, rightPg)
+	}
+
+	// 2. splitLeafMulti validation & page-1 capacity errors.
+	{
+		_, wp, tx := newErrBTreeEnv(t, false)
+
+		// Corrupt page header -> DecodeBTreePage error.
+		badHdr, badHdrBuf, err := tx.Allocate(ctx)
+		require.NoError(t, err)
+		badHdrBuf[0] = 0x77
+		in := &SplittingInserter{Tx: tx, RootPage: badHdr, PageSize: 4096}
+		_, err = in.splitLeafMulti(ctx, badHdr, 1, []byte("x"))
+		require.Error(t, err)
+
+		// Corrupt cell pointer payload -> DecodeTableLeafCell error.
+		badCell, badCellBuf, err := tx.Allocate(ctx)
+		require.NoError(t, err)
+		bcPB, err := format.NewLeafPage(format.LeafTable, badCellBuf, uint32(badCell))
+		require.NoError(t, err)
+		require.NoError(t, bcPB.InsertLeafCell(0, format.EncodeTableLeafCell(1, 1, []byte("a"), 0).Bytes))
+		binary.BigEndian.PutUint16(badCellBuf[8:10], 4095)
+		badCellBuf[4095] = 0xFF
+		_, err = in.splitLeafMulti(ctx, badCell, 2, []byte("b"))
+		require.Error(t, err)
+
+		// Duplicate rowID -> ErrUniqueViolation.
+		dupLeaf, dupBuf, err := tx.Allocate(ctx)
+		require.NoError(t, err)
+		dupPB, err := format.NewLeafPage(format.LeafTable, dupBuf, uint32(dupLeaf))
+		require.NoError(t, err)
+		require.NoError(t, dupPB.InsertLeafCell(0, format.EncodeTableLeafCell(1, 1, []byte("a"), 0).Bytes))
+		require.NoError(t, dupPB.InsertLeafCell(1, format.EncodeTableLeafCell(2, 1, []byte("b"), 0).Bytes))
+		_, err = in.splitLeafMulti(ctx, dupLeaf, 1, []byte("c"))
+		require.ErrorIs(t, err, ErrUniqueViolation)
+
+		// Page-1 capacity overflow in greedy partition (capOld = 3988).
+		p1Buf, err := tx.DirtyPage(ctx, 1)
+		require.NoError(t, err)
+		p1PB, err := format.NewLeafPage(format.LeafTable, p1Buf, 1)
+		require.NoError(t, err)
+		require.NoError(t, p1PB.InsertLeafCell(0, format.EncodeTableLeafCell(2, 5, []byte("small"), 0).Bytes))
+		_, err = (&SplittingInserter{Tx: tx, RootPage: 1, PageSize: 4096}).splitLeafMulti(ctx, 1, 1, make([]byte, 4000))
+		require.ErrorContains(t, err, "exceeds page capacity")
+
+		require.NoError(t, tx.Commit(ctx))
+
+		// Read-only tx -> DirtyPage error.
+		roTx, err := wp.Begin(ctx, pager.TxRead)
+		require.NoError(t, err)
+		defer roTx.Rollback()
+		_, err = (&SplittingInserter{Tx: roTx, RootPage: dupLeaf, PageSize: 4096}).splitLeafMulti(ctx, dupLeaf, 3, []byte("d"))
+		require.ErrorIs(t, err, pager.ErrTxReadOnly)
+	}
+
+	// 3. splitLeafMulti sibling allocation error & propagateDivider error.
+	{
+		_, wp, tx := newErrBTreeEnv(t, false)
+		pg, raw, err := tx.Allocate(ctx)
+		require.NoError(t, err)
+		pb, err := format.NewLeafPage(format.LeafTable, raw, uint32(pg))
+		require.NoError(t, err)
+		p := bytes.Repeat([]byte("A"), 2000)
+		require.NoError(t, pb.InsertLeafCell(0, format.EncodeTableLeafCell(10, uint64(len(p)), p, 0).Bytes))
+		require.NoError(t, pb.InsertLeafCell(1, format.EncodeTableLeafCell(20, uint64(len(p)), p, 0).Bytes))
+
+		in := &SplittingInserter{Tx: tx, RootPage: pg, PageSize: 4096}
+		wp.SetMaxPageCount(pg)
+		_, err = in.splitLeafMulti(ctx, pg, 30, p)
+		require.ErrorIs(t, err, pager.ErrMaxPageCount)
+
+		// Allow sibling allocation (pg+1) so splitLeafMulti succeeds, then growRoot fails at pg+2.
+		wp.SetMaxPageCount(pg + 1)
+		err = in.Insert(ctx, 30, p)
+		require.ErrorIs(t, err, pager.ErrMaxPageCount)
+		wp.SetMaxPageCount(0)
+	}
+
+	// 4. splitLeafMulti groups[0] encodeCell (writeOverflowChain) error.
+	{
+		_, wp, tx := newErrBTreeEnv(t, false)
+		pg, raw, err := tx.Allocate(ctx)
+		require.NoError(t, err)
+		pb, err := format.NewLeafPage(format.LeafTable, raw, uint32(pg))
+		require.NoError(t, err)
+		p := bytes.Repeat([]byte("B"), 1500)
+		require.NoError(t, pb.InsertLeafCell(0, format.EncodeTableLeafCell(10, uint64(len(p)), p, 0).Bytes))
+		require.NoError(t, pb.InsertLeafCell(1, format.EncodeTableLeafCell(20, uint64(len(p)), p, 0).Bytes))
+
+		wp.SetMaxPageCount(pg + 1)
+		_, err = (&SplittingInserter{Tx: tx, RootPage: pg, PageSize: 4096}).splitLeafMulti(ctx, pg, 1, make([]byte, 5000))
+		require.ErrorIs(t, err, pager.ErrMaxPageCount)
+		wp.SetMaxPageCount(0)
+	}
+
+	// 5. splitLeafMulti InsertLeafCell ErrPageFull on pbOld and pbNew.
+	{
+		_, _, tx := newErrBTreeEnv(t, false)
+
+		pgOld, rawOld, err := tx.Allocate(ctx)
+		require.NoError(t, err)
+		pbOld, err := format.NewLeafPage(format.LeafTable, rawOld, uint32(pgOld))
+		require.NoError(t, err)
+		p1k := make([]byte, 1000)
+		p3k := make([]byte, 3000)
+		p32 := make([]byte, 3200)
+		require.NoError(t, pbOld.InsertLeafCell(0, format.EncodeTableLeafCell(1, uint64(len(p1k)), p1k, 0).Bytes))
+		require.NoError(t, pbOld.InsertLeafCell(1, format.EncodeTableLeafCell(3, uint64(len(p3k)), p3k, 0).Bytes))
+		// With PageSize=8192 over 4096B buffers, groups[0]=[1000B, 3200B] overflows pbOld.
+		_, err = (&SplittingInserter{Tx: tx, RootPage: pgOld, PageSize: 8192}).splitLeafMulti(ctx, pgOld, 2, p32)
+		require.ErrorIs(t, err, format.ErrPageFull)
+
+		pgNew, rawNew, err := tx.Allocate(ctx)
+		require.NoError(t, err)
+		pbNew, err := format.NewLeafPage(format.LeafTable, rawNew, uint32(pgNew))
+		require.NoError(t, err)
+		require.NoError(t, pbNew.InsertLeafCell(0, format.EncodeTableLeafCell(1, uint64(len(p3k)), p3k, 0).Bytes))
+		require.NoError(t, pbNew.InsertLeafCell(1, format.EncodeTableLeafCell(3, uint64(len(p1k)), p1k, 0).Bytes))
+		// With PageSize=8192 over 4096B buffers, groups[1]=[3200B, 1000B] overflows pbNew.
+		_, err = (&SplittingInserter{Tx: tx, RootPage: pgNew, PageSize: 8192}).splitLeafMulti(ctx, pgNew, 2, p32)
+		require.ErrorIs(t, err, format.ErrPageFull)
+	}
+
+	// 6. splitInteriorTable PtrmapSet(newChild) error in auto-vacuum mode.
+	{
+		_, _, tx := newErrBTreeEnv(t, true)
+		c1, b1, err := tx.Allocate(ctx)
+		require.NoError(t, err)
+		_, err = format.NewLeafPage(format.LeafTable, b1, uint32(c1))
+		require.NoError(t, err)
+		c2, b2, err := tx.Allocate(ctx)
+		require.NoError(t, err)
+		_, err = format.NewLeafPage(format.LeafTable, b2, uint32(c2))
+		require.NoError(t, err)
+		c3, b3, err := tx.Allocate(ctx)
+		require.NoError(t, err)
+		_, err = format.NewLeafPage(format.LeafTable, b3, uint32(c3))
+		require.NoError(t, err)
+		intPg, ib, err := tx.Allocate(ctx)
+		require.NoError(t, err)
+		ipb := makeInteriorPB(t, format.InteriorTable, ib, uint32(intPg), uint32(c3))
+		require.NoError(t, ipb.InsertLeafCell(0, format.EncodeTableInteriorCell(uint32(c1), 10).Bytes))
+		require.NoError(t, ipb.InsertLeafCell(1, format.EncodeTableInteriorCell(uint32(c2), 20).Bytes))
+		_, _, err = (&SplittingInserter{Tx: tx, RootPage: intPg, PageSize: 4096}).splitInteriorTable(ctx, intPg, c1, 5, 900)
+		require.Error(t, err)
+	}
+
+	// 7. SplittingInserter.Insert multi-way re-descent mismatch (foundLeaf != prevChild).
+	{
+		_, _, tx := newErrBTreeEnv(t, false)
+		leafA, rawA, err := tx.Allocate(ctx)
+		require.NoError(t, err)
+		pbA, err := format.NewLeafPage(format.LeafTable, rawA, uint32(leafA))
+		require.NoError(t, err)
+		p1500 := bytes.Repeat([]byte("a"), 1500)
+		p1250 := bytes.Repeat([]byte("b"), 1250)
+		require.NoError(t, pbA.InsertLeafCell(0, format.EncodeTableLeafCell(30, uint64(len(p1500)), p1500, 0).Bytes))
+		require.NoError(t, pbA.InsertLeafCell(1, format.EncodeTableLeafCell(65, uint64(len(p1250)), p1250, 0).Bytes))
+		require.NoError(t, pbA.InsertLeafCell(2, format.EncodeTableLeafCell(90, uint64(len(p1250)), p1250, 0).Bytes))
+		leafB, rawB, err := tx.Allocate(ctx)
+		require.NoError(t, err)
+		_, err = format.NewLeafPage(format.LeafTable, rawB, uint32(leafB))
+		require.NoError(t, err)
+		root, rawR, err := tx.Allocate(ctx)
+		require.NoError(t, err)
+		rpb := makeInteriorPB(t, format.InteriorTable, rawR, uint32(root), uint32(leafB))
+		require.NoError(t, rpb.InsertLeafCell(0, format.EncodeTableInteriorCell(uint32(leafA), 60).Bytes))
+
+		err = (&SplittingInserter{Tx: tx, RootPage: root, PageSize: 4096}).Insert(ctx, 40, make([]byte, 2700))
+		require.ErrorContains(t, err, "multi-way split re-descent mismatch")
+	}
+
+	// 8. SplittingInserter.Insert multi-way re-descent error (i > 0).
+	{
+		_, _, tx := newErrBTreeEnv(t, false)
+		leafA, rawA, err := tx.Allocate(ctx)
+		require.NoError(t, err)
+		pbA, err := format.NewLeafPage(format.LeafTable, rawA, uint32(leafA))
+		require.NoError(t, err)
+		p1500 := bytes.Repeat([]byte("a"), 1500)
+		p1250 := bytes.Repeat([]byte("b"), 1250)
+		require.NoError(t, pbA.InsertLeafCell(0, format.EncodeTableLeafCell(30, uint64(len(p1500)), p1500, 0).Bytes))
+		require.NoError(t, pbA.InsertLeafCell(1, format.EncodeTableLeafCell(65, uint64(len(p1250)), p1250, 0).Bytes))
+		require.NoError(t, pbA.InsertLeafCell(2, format.EncodeTableLeafCell(90, uint64(len(p1250)), p1250, 0).Bytes))
+		leafBad, rawBad, err := tx.Allocate(ctx)
+		require.NoError(t, err)
+		rawBad[0] = 0x77
+		root, rawR, err := tx.Allocate(ctx)
+		require.NoError(t, err)
+		rpb := makeInteriorPB(t, format.InteriorTable, rawR, uint32(root), uint32(leafBad))
+		require.NoError(t, rpb.InsertLeafCell(0, format.EncodeTableInteriorCell(uint32(leafA), 60).Bytes))
+
+		err = (&SplittingInserter{Tx: tx, RootPage: root, PageSize: 4096}).Insert(ctx, 40, make([]byte, 2700))
+		require.Error(t, err)
+	}
 }
