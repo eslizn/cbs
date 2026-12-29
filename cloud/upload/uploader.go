@@ -101,11 +101,12 @@ type DirtyBlockInfo struct {
 // TxID and WALFrameAtCommit are recorded in the state file when Tracker is
 // set; both are advisory metadata for crash recovery and may be zero.
 type CommitInput struct {
-	Manifest          *manifest.Manifest
-	DBID              uint32
-	Dirty             map[int64][]byte
-	DirtyRanges       map[int64][2]int64 // blockIdx -> [start, end); nil means full block
-	LogicalBlockCount int
+	Manifest             *manifest.Manifest
+	DBID                 uint32
+	Dirty                map[int64][]byte
+	DirtyRanges          map[int64][2]int64 // blockIdx -> [start, end); nil means full block
+	LogicalBlockCount    int
+	HasLogicalBlockCount bool
 
 	Tracker          *state.Tracker
 	TxID             string
@@ -180,7 +181,7 @@ func (u *Uploader) Commit(ctx context.Context, in *CommitInput) (*CommitOutput, 
 	if in.LogicalBlockCount > len(cur) {
 		extra := in.LogicalBlockCount - len(cur)
 		cur = append(cur, make([]manifest.BlockID, extra)...)
-	} else if in.LogicalBlockCount > 0 && in.LogicalBlockCount < len(cur) {
+	} else if ((in.HasLogicalBlockCount && in.LogicalBlockCount >= 0) || in.LogicalBlockCount > 0) && in.LogicalBlockCount < len(cur) {
 		cur = cur[:in.LogicalBlockCount]
 	}
 
@@ -209,32 +210,16 @@ func (u *Uploader) Commit(ctx context.Context, in *CommitInput) (*CommitOutput, 
 		}
 	}
 
-	// Upload each dirty block (or dedupe). After each successful PUT we
-	// append to blocksUploaded and fsync the state file.
-	for bidx, content := range in.Dirty {
-		if int(bidx) < 0 {
-			return nil, fmt.Errorf("upload: negative block index %d", bidx)
-		}
-		// Extend cur on-demand; Dirty may write past current EOF.
-		for int(bidx) >= len(cur) {
-			cur = append(cur, nil)
-		}
+	uploadOrDedupe := func(bidx int64, content []byte) (manifest.BlockID, error) {
 		newID, err := chooseOrGenerateID(content, existing, int(src.NameBytes))
 		if err != nil {
 			return nil, err
 		}
 		if !existing.has(newID) {
-			// Blocks are content-addressed, so transport uploads the complete
-			// block even when the pager supplied dirty-range accounting. A
-			// partial object would not match newID and must never be published.
-			uploadContent := content
-			// Unconditional Put: identical content -> identical key (when
-			// nameBytes>=24 the MD5 prefix means duplicates collide, but the
-			// random suffix prevents collisions across different content).
-			if err := putBlock(ctx, u.Backend, newID, uploadContent); err != nil {
+			if err := putBlock(ctx, u.Backend, newID, content); err != nil {
 				return nil, err
 			}
-			existing.add(newID, uploadContent)
+			existing.add(newID, content)
 			if in.Tracker != nil {
 				if err := in.Tracker.AppendBlock(ctx, state.BlockUpload{
 					ID:       strings.ToUpper(hex.EncodeToString(newID)),
@@ -245,8 +230,43 @@ func (u *Uploader) Commit(ctx context.Context, in *CommitInput) (*CommitOutput, 
 				}
 			}
 		}
+		return newID, nil
+	}
+
+	// Upload each dirty block (or dedupe). After each successful PUT we
+	// append to blocksUploaded and fsync the state file.
+	for bidx, content := range in.Dirty {
+		if int(bidx) < 0 {
+			return nil, fmt.Errorf("upload: negative block index %d", bidx)
+		}
+		// Extend cur on-demand; Dirty may write past current EOF.
+		for int(bidx) >= len(cur) {
+			cur = append(cur, nil)
+		}
+		newID, err := uploadOrDedupe(bidx, content)
+		if err != nil {
+			return nil, err
+		}
 		cur[int(bidx)] = newID
 	}
+
+	// Materialize a zero-filled block for any sparse/grown holes in cur so
+	// manifest.Encode never fails with ErrInvalidBlockID on nil slots.
+	var zeroID manifest.BlockID
+	for i := range cur {
+		if len(cur[i]) != 0 {
+			continue
+		}
+		if zeroID == nil {
+			id, err := uploadOrDedupe(int64(i), make([]byte, src.BlockSize))
+			if err != nil {
+				return nil, err
+			}
+			zeroID = id
+		}
+		cur[i] = zeroID
+	}
+
 	tdb.BlocksOrig = cur
 	tdb.Version++
 	appendRetiredBlocks(newM, db.BlocksOrig, time.Now())

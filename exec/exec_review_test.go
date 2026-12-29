@@ -156,7 +156,7 @@ func TestExec_ScalarCastSubstrPrintfJsonDatetimeReview(t *testing.T) {
 		{Kind: format.ValueInt, Int: 2},
 	})
 	require.NoError(t, err)
-	require.Equal(t, `[1]`, string(v.Bytes))
+	require.Equal(t, `[1,{"x":2}]`, string(v.Bytes))
 
 	jPatch := LookupScalar("json_patch")
 	v, err = jPatch.Fn([]format.Value{

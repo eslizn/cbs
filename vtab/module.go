@@ -145,6 +145,13 @@ type ShadowStore interface {
 	WithTx(ctx context.Context, fn func(ctx context.Context, tx *pager.Tx) error) error
 }
 
+// ExternalContentResolver is optionally implemented by a ShadowStore to
+// describe an external content table's physical layout (column positions and
+// INTEGER PRIMARY KEY / content_rowid column) for FTS5 content='tbl' mode.
+type ExternalContentResolver interface {
+	ExternalContentLayout(tblName string, cols []string, rowidCol string) (root int64, colIdxs []int, rowidIdx int, ok bool)
+}
+
 // Storer is implemented by modules whose data persists through shadow
 // tables (RTree, FTS5). The driver injects the connection store after
 // module creation and on every catalog reload.

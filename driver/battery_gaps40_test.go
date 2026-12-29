@@ -93,7 +93,7 @@ func TestBattery40_SavepointEdges(t *testing.T) {
 	// Read-only connection cannot SAVEPOINT.
 	dir := t.TempDir()
 	path := filepath.ToSlash(filepath.Join(dir, "ro.db"))
-	ro, err := sqlOpen(t, path+"?mode=rw")
+	ro, err := sqlOpen(t, path+"?mode=rwc")
 	require.NoError(t, err)
 	_, _ = ro.Exec("CREATE TABLE x(a)")
 	require.NoError(t, ro.Close())

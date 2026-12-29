@@ -57,10 +57,16 @@ func (s SerialType) Size() int {
 		// Reserved for internal use; decoders reject.
 		return -1
 	}
+	var n uint64
 	if s >= 12 && s%2 == 0 {
-		return int((uint64(s) - 12) / 2)
+		n = (uint64(s) - 12) / 2
+	} else {
+		n = (uint64(s) - 13) / 2
 	}
-	return int((uint64(s) - 13) / 2)
+	if n > math.MaxInt32 {
+		return -1
+	}
+	return int(n)
 }
 
 // ValueKind identifies the discriminant for Value.

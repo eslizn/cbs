@@ -42,6 +42,7 @@ type UnionAll struct {
 	// compound; SQLite compares compound rows by applying that affinity to
 	// every member's values before comparing.
 	affinities []value.Affinity
+	collations []value.Collation
 
 	// Set operations (UNION distinct / INTERSECT / EXCEPT) buffer their
 	// output and emit it in compound-key order, mirroring SQLite's
@@ -59,19 +60,34 @@ func (u *UnionAll) SetAffinities(affinities []value.Affinity) {
 	u.affinities = affinities
 }
 
+// SetCollations configures the per-column collations (from the first
+// member of the compound) used for row comparison and deduplication.
+func (u *UnionAll) SetCollations(collations []string) {
+	if len(collations) == 0 {
+		u.collations = nil
+		return
+	}
+	u.collations = make([]value.Collation, len(collations))
+	for i, c := range collations {
+		u.collations[i] = value.Collation(c)
+	}
+}
+
 // encodeKeyCoerced serializes a row for dedup/set comparison, applying the
-// compound's column affinities first (SQLite semantics).
+// compound's column affinities and collations first (SQLite semantics).
 func (u *UnionAll) encodeKeyCoerced(vals []format.Value) string {
-	if len(u.affinities) == 0 {
+	if len(u.affinities) == 0 && len(u.collations) == 0 {
 		return value.Key(vals)
 	}
 	coerced := make([]format.Value, len(vals))
 	for i, v := range vals {
 		if i < len(u.affinities) {
-			coerced[i] = value.ApplyAffinity(v, u.affinities[i])
-		} else {
-			coerced[i] = v
+			v = value.ApplyAffinity(v, u.affinities[i])
 		}
+		if i < len(u.collations) {
+			v = normalizeForCollation(v, u.collations[i])
+		}
+		coerced[i] = v
 	}
 	return value.Key(coerced)
 }
@@ -159,7 +175,7 @@ func (u *UnionAll) Next(ctx context.Context) (*Row, error) {
 			u.keys = append(u.keys, u.coercedValues(cloned.Values))
 		}
 		u.sorted = true
-		u.buffered = sortBufferedRows(u.buffered, u.keys)
+		u.buffered = sortBufferedRowsCollated(u.buffered, u.keys, u.collations)
 		u.keys = nil
 	}
 	if u.bufPos >= len(u.buffered) {
@@ -190,6 +206,10 @@ func (u *UnionAll) coercedValues(vals []format.Value) []format.Value {
 // sortBufferedRows orders rows by their coerced keys using SQLite's
 // value ordering (NULLs first).
 func sortBufferedRows(rows []*Row, keys [][]format.Value) []*Row {
+	return sortBufferedRowsCollated(rows, keys, nil)
+}
+
+func sortBufferedRowsCollated(rows []*Row, keys [][]format.Value, collations []value.Collation) []*Row {
 	// Sort an index permutation so the parallel keys stay aligned with
 	// their rows.
 	idx := make([]int, len(rows))
@@ -203,7 +223,11 @@ func sortBufferedRows(rows []*Row, keys [][]format.Value) []*Row {
 			n = len(b)
 		}
 		for c := 0; c < n; c++ {
-			if cmp := value.Compare(a[c], b[c]); cmp != 0 {
+			coll := value.Binary
+			if c < len(collations) {
+				coll = collations[c]
+			}
+			if cmp := value.CompareCollated(a[c], b[c], coll); cmp != 0 {
 				return cmp < 0
 			}
 		}

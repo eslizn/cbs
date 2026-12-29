@@ -24,7 +24,7 @@ func TestDriver_VirtualTable_LifecycleAndReopen(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "vt.db")
 	{
-		db, _ := sql.Open("sqlite", path+"?mode=rw")
+		db, _ := sql.Open("sqlite", path+"?mode=rwc")
 		require.NoError(t, exec0(db, ctx, "CREATE VIRTUAL TABLE docs USING fts5(title, body)"))
 		require.NoError(t, exec0(db, ctx, "INSERT INTO docs VALUES ('hello', 'world')"))
 		require.NoError(t, exec0(db, ctx, "INSERT INTO docs VALUES ('second', 'doc')"))

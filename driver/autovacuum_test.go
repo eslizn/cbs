@@ -126,7 +126,7 @@ func TestDriver_AutoVacuumValues(t *testing.T) {
 func TestDriver_AutoVacuumDiskLayout(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "av.db")
-	db, err := sql.Open("sqlite", path+"?mode=rw")
+	db, err := sql.Open("sqlite", path+"?mode=rwc")
 	require.NoError(t, err)
 	defer db.Close()
 	ctx := context.Background()

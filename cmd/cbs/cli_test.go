@@ -72,3 +72,13 @@ func TestDaemonCommandRejectsInvalidLogLevel(t *testing.T) {
 		t.Fatalf("invalid log level error = %v", err)
 	}
 }
+
+func TestDaemonCommandRejectsInvalidBlockSize(t *testing.T) {
+	cmd := newCommand()
+	cmd.Writer = &bytes.Buffer{}
+	cmd.ErrWriter = &bytes.Buffer{}
+	err := cmd.Run(context.Background(), []string{"cbs", "daemon", "--block-size", "invalid", "--cache-dir", t.TempDir()})
+	if err == nil || !strings.Contains(err.Error(), "invalid block size") {
+		t.Fatalf("invalid block size error = %v", err)
+	}
+}

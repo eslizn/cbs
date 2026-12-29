@@ -195,6 +195,9 @@ func (b *Backend) Get(ctx context.Context, key string) (*backend.Object, error) 
 }
 
 func (b *Backend) GetIfNoneMatch(ctx context.Context, key string, etag backend.ETag) (*backend.Object, error) {
+	if etag == backend.ETagAny {
+		return b.Get(ctx, key)
+	}
 	if err := validateKey(key); err != nil {
 		return nil, err
 	}
@@ -246,9 +249,13 @@ func (b *Backend) PutIfMatch(ctx context.Context, key string, body io.Reader, op
 const maxUploadBytes = 100 * 1024 * 1024
 
 func (b *Backend) upload(ctx context.Context, key string, body io.Reader, opts backend.PutOptions, upsert bool) (backend.ETag, error) {
-	data, err := io.ReadAll(io.LimitReader(body, maxUploadBytes+1))
-	if err != nil {
-		return "", err
+	var data []byte
+	if body != nil {
+		var err error
+		data, err = io.ReadAll(io.LimitReader(body, maxUploadBytes+1))
+		if err != nil {
+			return "", err
+		}
 	}
 	if len(data) > maxUploadBytes {
 		return "", errors.New("cloudbase backend: object exceeds 100 MiB limit")
@@ -327,6 +334,10 @@ func (b *Backend) List(ctx context.Context, prefix string) iter.Seq2[backend.Obj
 	return func(yield func(backend.ObjectInfo, error) bool) {
 		cursor := ""
 		for {
+			if err := ctx.Err(); err != nil {
+				yield(backend.ObjectInfo{}, err)
+				return
+			}
 			payload := map[string]any{"prefix": b.keyOf(prefix), "limit": 1000, "with_delimiter": false}
 			if cursor != "" {
 				payload["cursor"] = cursor

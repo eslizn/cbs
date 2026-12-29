@@ -45,7 +45,7 @@ func lastCommitFrameEnd(t *testing.T, walPath string) int64 {
 func TestCrash_TornWALTail(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "crash.db")
-	dsn := path + "?mode=rw"
+	dsn := path + "?mode=rwc"
 	ctx := context.Background()
 
 	db, err := sql.Open("sqlite", dsn)
@@ -74,7 +74,7 @@ func TestCrash_TornWALTail(t *testing.T) {
 func TestCrash_GarbageWALTail(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "garbage.db")
-	dsn := path + "?mode=rw"
+	dsn := path + "?mode=rwc"
 	ctx := context.Background()
 
 	db, err := sql.Open("sqlite", dsn)
@@ -103,7 +103,7 @@ func TestCrash_GarbageWALTail(t *testing.T) {
 func TestCrash_MidFrameTruncation(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "mid.db")
-	dsn := path + "?mode=rw"
+	dsn := path + "?mode=rwc"
 
 	db, err := sql.Open("sqlite", dsn)
 	require.NoError(t, err)
@@ -134,7 +134,7 @@ func TestCrash_MidFrameTruncation(t *testing.T) {
 func TestCrash_MissingWAL(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "nowal.db")
-	dsn := path + "?mode=rw"
+	dsn := path + "?mode=rwc"
 
 	db, err := sql.Open("sqlite", dsn)
 	require.NoError(t, err)
@@ -162,7 +162,7 @@ func TestCrash_MissingWAL(t *testing.T) {
 func TestCrash_CorruptMainFile(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "corrupt.db")
-	dsn := path + "?mode=rw"
+	dsn := path + "?mode=rwc"
 
 	db, err := sql.Open("sqlite", dsn)
 	require.NoError(t, err)

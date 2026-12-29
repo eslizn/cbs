@@ -306,7 +306,7 @@ func TestBattery42_DriverMiscEdges(t *testing.T) {
 
 	dir := t.TempDir()
 	mainPath := filepath.Join(dir, "misc-main.db")
-	mdb, err := sqlOpen(t, mainPath+"?mode=rw")
+	mdb, err := sqlOpen(t, mainPath+"?mode=rwc")
 	require.NoError(t, err)
 	target := filepath.Join(dir, "misc-into.db")
 	batteryOK(t, mdb,

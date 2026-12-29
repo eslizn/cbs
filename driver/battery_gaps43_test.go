@@ -374,7 +374,7 @@ func TestBattery43_ExplainDMLEdges(t *testing.T) {
 
 	dir := t.TempDir()
 	other := filepath.Join(dir, "aux.db")
-	adb, err := sql.Open("sqlite", other+"?mode=rw")
+	adb, err := sql.Open("sqlite", other+"?mode=rwc")
 	require.NoError(t, err)
 	_, err = adb.Exec("CREATE TABLE o(x)")
 	require.NoError(t, err)
@@ -478,7 +478,7 @@ func TestBattery43_SavepointEdges(t *testing.T) {
 	// A read-only connection rejects SAVEPOINT.
 	dir := t.TempDir()
 	path := filepath.Join(dir, "ro.db")
-	w, err := sql.Open("sqlite", path+"?mode=rw")
+	w, err := sql.Open("sqlite", path+"?mode=rwc")
 	require.NoError(t, err)
 	_, err = w.Exec("CREATE TABLE t(a)")
 	require.NoError(t, err)

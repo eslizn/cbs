@@ -1,7 +1,6 @@
 package exec
 
 import (
-	"encoding/json"
 	"fmt"
 	"math"
 	"strconv"
@@ -32,13 +31,22 @@ func Compile(e ast.Expr) (Eval, error) {
 		// SlotIndex is the absolute slot in the (possibly joined) row;
 		// analyzer sets SlotIndex == ColIndex for single-source queries.
 		idx := v.Resolved.SlotIndex
+		alts := v.Resolved.AltSlots
 		if v.Resolved.Outer {
 			// Correlated reference: read from the enclosing query's row.
 			return func(_ *Row, eval *EvalContext) (format.Value, error) {
-				if eval == nil || eval.OuterRow == nil || idx >= len(eval.OuterRow.Values) {
+				if eval == nil || eval.OuterRow == nil {
 					return format.Value{Kind: format.ValueNull}, nil
 				}
-				return eval.OuterRow.Values[idx], nil
+				return readRowSlotWithAlts(eval.OuterRow.Values, idx, alts), nil
+			}, nil
+		}
+		if len(alts) > 0 {
+			return func(row *Row, _ *EvalContext) (format.Value, error) {
+				if row == nil {
+					return format.Value{Kind: format.ValueNull}, nil
+				}
+				return readRowSlotWithAlts(row.Values, idx, alts), nil
 			}, nil
 		}
 		return func(row *Row, _ *EvalContext) (format.Value, error) {
@@ -893,29 +901,57 @@ func compileBinary(op string, left, right Eval, affinity valuecmp.Affinity, coll
 			if err != nil {
 				return format.Value{}, err
 			}
-			if lv.Kind == format.ValueNull {
-				return format.Value{Kind: format.ValueNull}, nil
+			blob, ok, err := jsonbArgBlob(lv)
+			if err != nil {
+				return format.Value{}, err
 			}
-			// Parse left side as JSON.
-			var js interface{}
-			if err := json.Unmarshal(lv.Bytes, &js); err != nil {
+			if !ok {
 				return format.Value{Kind: format.ValueNull}, nil
 			}
 			rv, err := right(row, p)
 			if err != nil {
 				return format.Value{}, err
 			}
-			key := valueToText(rv)
-			// Navigate JSON to find the key.
-			val := jsonNavigate(js, key)
-			if val == nil {
+			if rv.Kind == format.ValueNull {
+				return format.Value{Kind: format.ValueNull}, nil
+			}
+			var node []byte
+			var found bool
+			switch rv.Kind {
+			case format.ValueInt:
+				if rv.Int < 0 {
+					return format.Value{Kind: format.ValueNull}, nil
+				}
+				node, found, err = jsonbExtractNodes(blob, fmt.Sprintf("$[%d]", rv.Int))
+			case format.ValueFloat:
+				return format.Value{Kind: format.ValueNull}, nil
+			default:
+				key := valueToText(rv)
+				switch {
+				case len(key) > 0 && key[0] == '$':
+					node, found, err = jsonbExtractNodes(blob, key)
+				case isAllASCIIDigits(key):
+					node, found, err = jsonbExtractNodes(blob, "$["+key+"]")
+				default:
+					res := jsonbLookup(blob, 0, []jsonbPathElem{{kind: jsonbPathKey, key: []byte(key), rawKey: true}}, 0, 0, nil)
+					if res.found {
+						if _, n, sz, ok2 := jsonbNode(blob, res.idx); ok2 {
+							node = append([]byte(nil), blob[res.idx:res.idx+n+sz]...)
+							found = true
+						}
+					}
+				}
+			}
+			if err != nil {
+				return format.Value{}, err
+			}
+			if !found {
 				return format.Value{Kind: format.ValueNull}, nil
 			}
 			if textOut {
-				return format.Value{Kind: format.ValueText,
-					Bytes: []byte(fmt.Sprint(val))}, nil
+				return jsonbNodeToValue(node, 0, false)
 			}
-			return jsonValueToFormat(val), nil
+			return jsonNormalizeBlob(format.Value{Kind: format.ValueBlob, Bytes: node})
 		}, nil
 	}
 	return nil, fmt.Errorf("%w: binary %s", ErrEvalUnsupportedExpr, op)
@@ -1020,6 +1056,21 @@ func comparisonSemantics(left, right ast.Expr) (valuecmp.Affinity, valuecmp.Coll
 	return affinity, valuecmp.Collation(rc)
 }
 
+func readRowSlotWithAlts(vals []format.Value, idx int, alts []int) format.Value {
+	if idx >= 0 && idx < len(vals) && vals[idx].Kind != format.ValueNull {
+		return vals[idx]
+	}
+	for _, alt := range alts {
+		if alt >= 0 && alt < len(vals) && vals[alt].Kind != format.ValueNull {
+			return vals[alt]
+		}
+	}
+	if idx >= 0 && idx < len(vals) {
+		return vals[idx]
+	}
+	return format.Value{Kind: format.ValueNull}
+}
+
 func expressionSemantics(expr ast.Expr) (valuecmp.Affinity, string) {
 	for {
 		if p, ok := expr.(*ast.ParenExpr); ok {
@@ -1034,6 +1085,17 @@ func expressionSemantics(expr ast.Expr) (valuecmp.Affinity, string) {
 	}
 	if col, ok := expr.(*ast.ColumnRef); ok && col.Resolved != nil {
 		return valuecmp.Affinity(col.Resolved.Affinity), col.Resolved.Collation
+	}
+	if fc, ok := expr.(*ast.FuncCall); ok {
+		if strings.EqualFold(fc.Name, "CAST") && len(fc.Args) == 2 {
+			if lit, ok := fc.Args[1].(*ast.Literal); ok {
+				return valuecmp.AffinityForDeclType(lit.Str), ""
+			}
+		}
+		if strings.EqualFold(fc.Name, "NULLIF") && len(fc.Args) >= 1 {
+			_, coll := expressionSemantics(fc.Args[0])
+			return valuecmp.AffinityNone, coll
+		}
 	}
 	return valuecmp.AffinityNone, ""
 }
@@ -1262,7 +1324,8 @@ func valueToText(v format.Value) string {
 	case format.ValueInt:
 		return strconv.FormatInt(v.Int, 10)
 	case format.ValueFloat:
-		return strconv.FormatFloat(v.Float, 'g', -1, 64)
+		text, _ := sqlitePrintf("%!.15g", []format.Value{v})
+		return text
 	}
 	return ""
 }
@@ -1503,16 +1566,30 @@ func CompileScalarSubqueryEval(subPlan Iterator) Eval {
 }
 
 // CompileInSubqueryEval creates an Eval that evaluates expr IN (subquery).
-// It compiles expr as an inner Eval, then at run time evaluates expr against
-// each row from the subPlan. Returns 1 (true) if any subquery row matches,
-// 0 (false) if none match, and NULL if no match but at least one subquery
-// row contained NULL.
 func CompileInSubqueryEval(expr ast.Expr, subPlan Iterator, not bool) Eval {
+	return CompileInSubqueryEvalWithSemantics(expr, subPlan, not, valuecmp.AffinityNone, "")
+}
+
+// CompileInSubqueryEvalWithSemantics evaluates expr [NOT] IN (subquery),
+// applying the combined SQLite comparison affinity and collation of expr and
+// the subquery's output column.
+func CompileInSubqueryEvalWithSemantics(expr ast.Expr, subPlan Iterator, not bool, subAffinity valuecmp.Affinity, subCollation string) Eval {
 	inner, err := Compile(expr)
 	if err != nil {
 		return func(_ *Row, _ *EvalContext) (format.Value, error) {
 			return format.Value{}, err
 		}
+	}
+	la, lc := expressionSemantics(expr)
+	var affinity valuecmp.Affinity
+	if isNumericAffinity(la) || isNumericAffinity(subAffinity) {
+		affinity = valuecmp.AffinityNumeric
+	} else if la == valuecmp.AffinityText || subAffinity == valuecmp.AffinityText {
+		affinity = valuecmp.AffinityText
+	}
+	collation := valuecmp.Collation(subCollation)
+	if lc != "" {
+		collation = valuecmp.Collation(lc)
 	}
 	return func(row *Row, params *EvalContext) (format.Value, error) {
 		if subPlan.Schema() == nil || len(subPlan.Schema().Names) != 1 {
@@ -1567,7 +1644,8 @@ func CompileInSubqueryEval(expr ast.Expr, subPlan Iterator, not bool) Eval {
 				hasNull = true
 				continue
 			}
-			if equalValues(x, subRow.Values[0]) {
+			lv, rv := applyComparisonAffinity(x, subRow.Values[0], affinity)
+			if valuecmp.CompareCollated(lv, rv, collation) == 0 {
 				matched = true
 				break
 			}
@@ -1588,37 +1666,16 @@ func CompileInSubqueryEval(expr ast.Expr, subPlan Iterator, not bool) Eval {
 	}
 }
 
-// jsonNavigate walks a parsed JSON value to find a key in an object,
-// or index into an array.
-func jsonNavigate(v interface{}, key string) interface{} {
-	if m, ok := v.(map[string]interface{}); ok {
-		return m[key]
+func isAllASCIIDigits(s string) bool {
+	if s == "" {
+		return false
 	}
-	return nil
-}
-
-// jsonValueToFormat converts a parsed JSON value to a format.Value.
-func jsonValueToFormat(v interface{}) format.Value {
-	switch x := v.(type) {
-	case nil:
-		return format.Value{Kind: format.ValueNull}
-	case bool:
-		if x {
-			return format.Value{Kind: format.ValueInt, Int: 1}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
 		}
-		return format.Value{Kind: format.ValueInt, Int: 0}
-	case float64:
-		if x == float64(int64(x)) {
-			return format.Value{Kind: format.ValueInt, Int: int64(x)}
-		}
-		return format.Value{Kind: format.ValueFloat, Float: x}
-	case string:
-		return format.Value{Kind: format.ValueText, Bytes: []byte(x)}
-	case map[string]interface{}, []interface{}:
-		b, _ := json.Marshal(x)
-		return format.Value{Kind: format.ValueText, Bytes: b}
 	}
-	return format.Value{Kind: format.ValueNull}
+	return true
 }
 
 // isRowExpr reports whether e is a parenthesised row value.

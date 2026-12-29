@@ -68,8 +68,8 @@ func openCBSFs(ctx context.Context, dsn *DSN) (*Conn, error) {
 	if dsn.DB == "" {
 		return nil, fmt.Errorf("%w: fs backend requires db=<dbname>", ErrInvalidDSN)
 	}
-	if dsn.Mode != "rw" && dsn.Mode != "ro" {
-		return nil, fmt.Errorf("%w: fs backend needs mode=rw or ro", ErrInvalidDSN)
+	if dsn.Mode != "rw" && dsn.Mode != "rwc" && dsn.Mode != "ro" {
+		return nil, fmt.Errorf("%w: fs backend needs mode=ro, rw, or rwc", ErrInvalidDSN)
 	}
 	if dsn.DaemonDir != "" {
 		return openCBSViaDaemon(ctx, dsn, "fs", "", dsn.Path, dsn.DaemonAuth)
@@ -88,8 +88,8 @@ func openCBSCloudBase(ctx context.Context, dsn *DSN) (*Conn, error) {
 	if dsn.CloudBaseBucketID == "" || dsn.DB == "" {
 		return nil, fmt.Errorf("%w: cloudbase backend requires bucket and db", ErrInvalidDSN)
 	}
-	if dsn.Mode != "rw" && dsn.Mode != "ro" {
-		return nil, fmt.Errorf("%w: cloudbase backend needs mode=rw or ro", ErrInvalidDSN)
+	if dsn.Mode != "rw" && dsn.Mode != "rwc" && dsn.Mode != "ro" {
+		return nil, fmt.Errorf("%w: cloudbase backend needs mode=ro, rw, or rwc", ErrInvalidDSN)
 	}
 	bk, err := tcbbk.New(tcbbk.Config{
 		EnvID: dsn.CloudBaseEnvID, BucketID: dsn.CloudBaseBucketID,
@@ -114,6 +114,13 @@ func openCBSCloudBase(ctx context.Context, dsn *DSN) (*Conn, error) {
 }
 
 func openCBSGCS(ctx context.Context, dsn *DSN) (*Conn, error) {
+	if dsn.DaemonDir != "" {
+		auth := dsn.GCSAccessToken
+		if auth == "" {
+			auth = dsn.DaemonAuth
+		}
+		return openCBSViaDaemon(ctx, dsn, "google", "", dsn.GCSBucket, auth)
+	}
 	bk, err := gcsbk.New(gcsbk.Config{Bucket: dsn.GCSBucket, KeyPrefix: dsn.KeyPrefix, AuthMethod: gcsbk.AccessTokenAuth{Token: dsn.GCSAccessToken}})
 	if err != nil {
 		return nil, err
@@ -122,6 +129,13 @@ func openCBSGCS(ctx context.Context, dsn *DSN) (*Conn, error) {
 }
 
 func openCBSAzure(ctx context.Context, dsn *DSN) (*Conn, error) {
+	if dsn.DaemonDir != "" {
+		auth := dsn.AzureAccountKey
+		if auth == "" {
+			auth = dsn.DaemonAuth
+		}
+		return openCBSViaDaemon(ctx, dsn, "azure", dsn.AzureAccountName, dsn.AzureContainer, auth)
+	}
 	bk, err := azurebk.New(azurebk.Config{AccountName: dsn.AzureAccountName, AccountKey: dsn.AzureAccountKey, Container: dsn.AzureContainer, KeyPrefix: dsn.KeyPrefix})
 	if err != nil {
 		return nil, err
@@ -153,8 +167,8 @@ func openCBSS3(ctx context.Context, dsn *DSN) (*Conn, error) {
 	if dsn.DB == "" {
 		return nil, fmt.Errorf("%w: s3 backend requires db=<dbname>", ErrInvalidDSN)
 	}
-	if dsn.Mode != "rw" && dsn.Mode != "ro" {
-		return nil, fmt.Errorf("%w: s3 backend needs mode=rw or ro", ErrInvalidDSN)
+	if dsn.Mode != "rw" && dsn.Mode != "rwc" && dsn.Mode != "ro" {
+		return nil, fmt.Errorf("%w: s3 backend needs mode=ro, rw, or rwc", ErrInvalidDSN)
 	}
 	if dsn.DaemonDir != "" {
 		account, auth, err := daemonS3Attach(dsn)
@@ -225,17 +239,19 @@ func openCBSContainer(ctx context.Context, dsn *DSN, bk backend.Backend, stateDi
 	// Reconcile any commit-state.json left over from a prior crash BEFORE
 	// we open the manifest -- the reconcile may pick up an etag the
 	// open path would otherwise treat as stale.
-	if dsn.Mode == "rw" {
+	writable := modeIsWritable(dsn.Mode)
+	allowCreate := modeAllowsCreate(dsn.Mode)
+	if writable {
 		if err := reconcileOnOpen(ctx, bk, stateDir, safeDB); err != nil {
 			return nil, fmt.Errorf("cbs: reconcile: %w", err)
 		}
 	}
 
-	man, err := loadOrInitManifest(ctx, bk, dsn.DB, dsn.Mode == "rw")
+	man, err := loadOrInitManifest(ctx, bk, dsn.DB, allowCreate)
 	if err != nil {
 		return nil, err
 	}
-	db := man.FindDBByName(dsn.DB)
+	db := man.FindActiveDBByName(dsn.DB)
 	if db == nil {
 		return nil, fmt.Errorf("%w: db %q not in container", ErrInvalidDSN, dsn.DB)
 	}
@@ -269,7 +285,7 @@ func openCBSContainer(ctx context.Context, dsn *DSN, bk backend.Backend, stateDi
 		return nil, fmt.Errorf("cbs: open bcv_kv: %w", kvErr)
 	}
 
-	if dsn.Mode == "rw" {
+	if writable {
 		tr, err := state.NewTracker(stateDir, safeDB)
 		if err != nil {
 			return nil, err
@@ -287,7 +303,7 @@ func openCBSContainer(ctx context.Context, dsn *DSN, bk backend.Backend, stateDi
 			_ = st.tracker.Close()
 		}
 	}
-	if dsn.Mode == "ro" {
+	if !writable {
 		cf, err = cbsvfs.OpenReadOnly(snap)
 	} else {
 		cf, err = cbsvfs.Open(snap, cbsvfs.Options{
@@ -306,9 +322,9 @@ func openCBSContainer(ctx context.Context, dsn *DSN, bk backend.Backend, stateDi
 	// non-empty database must fail instead of wiping existing cloud blocks.
 	var hdr *format.DBHeader
 	if len(db.BlocksOrig) == 0 {
-		if dsn.Mode != "rw" {
+		if !writable {
 			cleanupOpen()
-			return nil, fmt.Errorf("cbs: db %q is empty (open with mode=rw to initialise)", dsn.DB)
+			return nil, fmt.Errorf("cbs: db %q is empty (open with mode=rwc to initialise)", dsn.DB)
 		}
 		hdr, err = initEmptyCBSDB(ctx, cf)
 		if err != nil {
@@ -330,13 +346,14 @@ func openCBSContainer(ctx context.Context, dsn *DSN, bk backend.Backend, stateDi
 
 	conn := &Conn{hdr: hdr, cbs: st, management: &localManagementSource{state: st}, runtime: exec.NewRuntime()}
 
-	if dsn.Mode == "rw" {
+	if writable {
 		// WAL is local-only: we never upload it to cloud.
 		if err := os.MkdirAll(walDir, 0o700); err != nil {
 			cleanupOpen()
 			return nil, err
 		}
 		walPath := filepath.Join(walDir, sanitiseDirComponent(dsn.DB)+"-wal")
+		_ = os.Remove(walPath)
 		v := osvfs.New("")
 		wf, err := v.Open(ctx, walPath, vfs.OpenReadWrite|vfs.OpenCreate)
 		if err != nil {
@@ -396,12 +413,12 @@ func openCBSContainer(ctx context.Context, dsn *DSN, bk backend.Backend, stateDi
 	return conn, nil
 }
 
-// loadOrInitManifest reads manifest.bcv from the backend; if absent and rw
-// is true, writes a fresh manifest holding one empty db named dbName.
-func loadOrInitManifest(ctx context.Context, b backend.Backend, dbName string, rw bool) (*manifest.Manifest, error) {
+// loadOrInitManifest reads manifest.bcv from the backend; if absent and
+// allowCreate is true, writes a fresh manifest holding one empty db named dbName.
+func loadOrInitManifest(ctx context.Context, b backend.Backend, dbName string, allowCreate bool) (*manifest.Manifest, error) {
 	const maxAttempts = 5
 	for attempt := 0; attempt < maxAttempts; attempt++ {
-		man, err := tryLoadOrInitManifest(ctx, b, dbName, rw)
+		man, err := tryLoadOrInitManifest(ctx, b, dbName, allowCreate)
 		if err == nil {
 			return man, nil
 		}
@@ -417,7 +434,7 @@ func loadOrInitManifest(ctx context.Context, b backend.Backend, dbName string, r
 // tryLoadOrInitManifest is one attempt of loadOrInitManifest. On
 // concurrent races it returns backend.ErrPreconditionFailed so the
 // outer loop can retry.
-func tryLoadOrInitManifest(ctx context.Context, b backend.Backend, dbName string, rw bool) (*manifest.Manifest, error) {
+func tryLoadOrInitManifest(ctx context.Context, b backend.Backend, dbName string, allowCreate bool) (*manifest.Manifest, error) {
 	obj, err := b.Get(ctx, manifest.ManifestFile)
 	if err == nil {
 		defer obj.Body.Close()
@@ -430,9 +447,9 @@ func tryLoadOrInitManifest(ctx context.Context, b backend.Backend, dbName string
 			return nil, err
 		}
 		man.ETag = string(obj.ETag)
-		// Auto-create the db row if missing in rw mode. Use PutIfMatch
-		// so concurrent opens don't trample each other's MaxDbID.
-		if rw && man.FindDBByName(dbName) == nil {
+		// Auto-create the db row if missing when allowCreate is true (mode=rwc).
+		// Use PutIfMatch so concurrent opens don't trample each other's MaxDbID.
+		if allowCreate && man.FindActiveDBByName(dbName) == nil {
 			man.MaxDbID++
 			man.DBs = append(man.DBs, manifest.DB{
 				DbID: man.MaxDbID, Version: 1, Name: dbName,
@@ -455,8 +472,8 @@ func tryLoadOrInitManifest(ctx context.Context, b backend.Backend, dbName string
 	if !errors.Is(err, backend.ErrNotFound) {
 		return nil, err
 	}
-	if !rw {
-		return nil, fmt.Errorf("cbs: container has no manifest (open mode=rw to create)")
+	if !allowCreate {
+		return nil, fmt.Errorf("cbs: container has no manifest (open mode=rwc to create)")
 	}
 	man := &manifest.Manifest{
 		Version:   manifest.Version,
@@ -557,6 +574,44 @@ func initEmptyCBSDB(ctx context.Context, f *cbsvfs.File) (*format.DBHeader, erro
 	return format.DecodeDBHeader(first)
 }
 
+func (c *Conn) applyCBSSnapshot(ctx context.Context, mCloud *manifest.Manifest) error {
+	newDB := mCloud.FindActiveDBByName(c.cbs.dbName)
+	if newDB == nil {
+		return fmt.Errorf("cbs: db %q removed by another writer", c.cbs.dbName)
+	}
+
+	newSnap := &cbsvfs.Snapshot{
+		Manifest: mCloud,
+		DB:       newDB,
+		Cache:    c.cbs.provider,
+	}
+	if err := c.cbs.cbsFile.SwapSnapshot(newSnap); err != nil {
+		return err
+	}
+
+	if c.cbs.cache != nil {
+		keep := make(map[string]bool)
+		for di := range mCloud.DBs {
+			for _, id := range mCloud.DBs[di].BlocksOrig {
+				keep[id.String()] = true
+			}
+		}
+		c.cbs.cache.Retain(keep)
+	}
+	if page, err := c.pager.ReadPage(ctx, 1); err == nil && len(page) >= format.HeaderSize {
+		if hdr, err := format.DecodeDBHeader(page[:format.HeaderSize]); err == nil {
+			c.hdr = hdr
+		}
+	}
+	if c.cbs.kvStore != nil {
+		_ = c.cbs.kvStore.Reload(ctx)
+	} else if store, kvErr := kv.Open(ctx, c.cbs.backend); kvErr == nil {
+		c.cbs.kvStore = store
+	}
+	_ = c.reloadCatalog(ctx, c.pager, false)
+	return nil
+}
+
 // drainWALToCBS drains every committed WAL frame onto the backing
 // cbs.File, then triggers an upload + Reset of the WAL. Refreshes the
 // pager / catalog after the upload so subsequent reads see the new view.
@@ -570,6 +625,19 @@ func (c *Conn) drainWALToCBS(ctx context.Context) error {
 	if len(pages) == 0 {
 		return nil
 	}
+	abortDrain := func(err error) error {
+		c.cbs.cbsFile.DiscardDirty()
+		_ = c.wal.Reset(ctx)
+		if c.wpager != nil {
+			c.wpager.InvalidateCache()
+		}
+		if errors.Is(err, upload.ErrSnapshotConflict) || errors.Is(err, vfs.ErrBusySnapshot) || errors.Is(err, backend.ErrPreconditionFailed) {
+			if mCloud, _, fetchErr := upload.FetchManifest(ctx, c.cbs.backend); fetchErr == nil {
+				_ = c.applyCBSSnapshot(ctx, mCloud)
+			}
+		}
+		return err
+	}
 	pageSize := int(c.hdr.PageSize)
 	dbPages := c.wal.CommittedSize()
 	for _, pn := range pages {
@@ -578,26 +646,26 @@ func (c *Conn) drainWALToCBS(ctx context.Context) error {
 		}
 		buf, ok, err := c.wal.Read(ctx, pn)
 		if err != nil {
-			return err
+			return abortDrain(err)
 		}
 		if !ok {
 			continue
 		}
 		off := int64(pn-1) * int64(pageSize)
 		if _, err := c.cbs.cbsFile.WriteAt(ctx, buf, off); err != nil {
-			return err
+			return abortDrain(err)
 		}
 	}
 	if dbPages > 0 {
 		wantSize := int64(dbPages) * int64(pageSize)
 		if curSize, err := c.cbs.cbsFile.FileSize(ctx); err == nil && curSize > wantSize {
 			if err := c.cbs.cbsFile.Truncate(ctx, wantSize); err != nil {
-				return err
+				return abortDrain(err)
 			}
 		}
 	}
 	if err := c.cbs.cbsFile.Sync(ctx, vfs.SyncFull); err != nil {
-		return err
+		return abortDrain(err)
 	}
 	if err := c.wal.Reset(ctx); err != nil {
 		return err
@@ -665,7 +733,7 @@ func (c *Conn) reloadIfStale(ctx context.Context) error {
 	}
 	// Skip writers: their state machine is the uploader's responsibility,
 	// and a snapshot swap mid-write disrupts dirty-page accounting.
-	if c.wpager != nil {
+	if c.wpager != nil || c.openTx != nil || c.stmtTx != nil {
 		return nil
 	}
 	cur := c.cbs.cbsFile.CurrentSnapshot()
@@ -680,28 +748,5 @@ func (c *Conn) reloadIfStale(ctx context.Context) error {
 		return nil
 	}
 
-	newDB := mCloud.FindDBByName(c.cbs.dbName)
-	if newDB == nil {
-		return fmt.Errorf("cbs: db %q removed by another writer", c.cbs.dbName)
-	}
-
-	newSnap := &cbsvfs.Snapshot{
-		Manifest: mCloud,
-		DB:       newDB,
-		Cache:    c.cbs.provider,
-	}
-	if err := c.cbs.cbsFile.SwapSnapshot(newSnap); err != nil {
-		return err
-	}
-
-	keep := make(map[string]bool)
-	for di := range mCloud.DBs {
-		for _, id := range mCloud.DBs[di].BlocksOrig {
-			keep[id.String()] = true
-		}
-	}
-	c.cbs.cache.Retain(keep)
-
-	_ = c.reloadCatalog(ctx, c.pager, false)
-	return nil
+	return c.applyCBSSnapshot(ctx, mCloud)
 }

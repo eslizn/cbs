@@ -15,7 +15,7 @@ b, err := azure.New(azure.Config{
 `database/sql` DSN：
 
 ```text
-azure://<account-name>/<container>/<key-prefix>?db=app.db&mode=rw&account_key=<key>
+azure://<account-name>/<container>/<key-prefix>?db=app.db&mode=rwc&account_key=<key>
 ```
 
 host 对应 `AccountName`，路径第一段对应 `Container`，后续路径对应 `KeyPrefix`。

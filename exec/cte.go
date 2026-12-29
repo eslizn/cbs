@@ -116,16 +116,19 @@ type RecursiveCteScan struct {
 	anchorOpen bool
 	schema     *Schema
 
-	dedup      bool             // UNION (distinct) recursion
-	limit      int64            // total row cap (0 = unlimited)
-	affinities []value.Affinity // per-column affinities for dedup keys
+	dedup      bool              // UNION (distinct) recursion
+	limit      int64             // total row cap when hasLimit is true
+	hasLimit   bool              // true when a non-negative LIMIT caps output
+	affinities []value.Affinity  // per-column affinities for dedup keys
+	collations []value.Collation // per-column collations for dedup keys
 	seen       map[string]struct{}
 }
 
 // NewRecursiveCteScan creates a recursive CTE scanner. anchor runs once;
 // recursive repeats until fixpoint (no new rows). dedup selects UNION
 // (distinct) recursion vs UNION ALL queue recursion; limit caps the total
-// number of emitted rows (0 = unlimited).
+// number of emitted rows when > 0 (use SetLimit to distinguish LIMIT 0
+// from unlimited / negative LIMIT).
 func NewRecursiveCteScan(anchor, recursive Iterator, names []string, dedup bool, limit int64, affinities []value.Affinity) *RecursiveCteScan {
 	return &RecursiveCteScan{
 		Anchor:     anchor,
@@ -133,7 +136,33 @@ func NewRecursiveCteScan(anchor, recursive Iterator, names []string, dedup bool,
 		schema:     &Schema{Names: append([]string(nil), names...)},
 		dedup:      dedup,
 		limit:      limit,
+		hasLimit:   limit > 0,
 		affinities: affinities,
+	}
+}
+
+// SetLimit configures an explicit row cap. A negative limit disables the cap
+// (SQLite treats negative LIMIT as unbounded); limit == 0 with hasLimit == true
+// produces zero rows.
+func (r *RecursiveCteScan) SetLimit(limit int64, hasLimit bool) {
+	if !hasLimit || limit < 0 {
+		r.hasLimit = false
+		r.limit = 0
+		return
+	}
+	r.hasLimit = true
+	r.limit = limit
+}
+
+// SetCollations configures per-column collations for UNION (distinct) recursion.
+func (r *RecursiveCteScan) SetCollations(collations []string) {
+	if len(collations) == 0 {
+		r.collations = nil
+		return
+	}
+	r.collations = make([]value.Collation, len(collations))
+	for i, c := range collations {
+		r.collations[i] = value.Collation(c)
 	}
 }
 
@@ -158,6 +187,12 @@ func (r *RecursiveCteScan) Open(ctx context.Context) error {
 
 func (r *RecursiveCteScan) Next(ctx context.Context) (*Row, error) {
 	if !r.primed {
+		if r.hasLimit && r.limit == 0 {
+			err := r.Anchor.Close(ctx)
+			r.anchorOpen = false
+			r.primed = true
+			return nil, err
+		}
 		if r.dedup {
 			r.seen = make(map[string]struct{})
 		}
@@ -178,7 +213,7 @@ func (r *RecursiveCteScan) Next(ctx context.Context) (*Row, error) {
 			}
 			r.rows = append(r.rows, row)
 			r.seq = append(r.seq, row)
-			if r.limit > 0 && int64(len(r.rows)) >= r.limit {
+			if r.hasLimit && int64(len(r.rows)) >= r.limit {
 				break
 			}
 		}
@@ -189,7 +224,7 @@ func (r *RecursiveCteScan) Next(ctx context.Context) (*Row, error) {
 		r.anchorOpen = false
 
 		// Phase 2: iterate the queue to fixpoint.
-		for len(r.seq) > 0 && (r.limit == 0 || int64(len(r.rows)) < r.limit) {
+		for len(r.seq) > 0 && (!r.hasLimit || int64(len(r.rows)) < r.limit) {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
@@ -215,7 +250,7 @@ func (r *RecursiveCteScan) Next(ctx context.Context) (*Row, error) {
 				}
 				next = append(next, row)
 				r.rows = append(r.rows, row)
-				if r.limit > 0 && int64(len(r.rows)) >= r.limit {
+				if r.hasLimit && int64(len(r.rows)) >= r.limit {
 					break
 				}
 			}
@@ -246,16 +281,18 @@ func (r *RecursiveCteScan) recordSeen(row *Row) bool {
 }
 
 func (r *RecursiveCteScan) encodeKey(vals []format.Value) string {
-	if len(r.affinities) == 0 {
+	if len(r.affinities) == 0 && len(r.collations) == 0 {
 		return value.Key(vals)
 	}
 	coerced := make([]format.Value, len(vals))
 	for i, v := range vals {
 		if i < len(r.affinities) {
-			coerced[i] = value.ApplyAffinity(v, r.affinities[i])
-		} else {
-			coerced[i] = v
+			v = value.ApplyAffinity(v, r.affinities[i])
 		}
+		if i < len(r.collations) {
+			v = normalizeForCollation(v, r.collations[i])
+		}
+		coerced[i] = v
 	}
 	return value.Key(coerced)
 }

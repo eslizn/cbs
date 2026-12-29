@@ -353,7 +353,7 @@ func TestDriver_DropConstraint_ColumnLevelNamedCheck(t *testing.T) {
 func TestDriver_AddDropConstraint_PersistsAcrossReopen(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "ck.db")
-	dsn := path + "?mode=rw"
+	dsn := path + "?mode=rwc"
 	ctx := context.Background()
 
 	{

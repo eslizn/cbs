@@ -307,3 +307,23 @@ func TestReconcile_Section94_HashMismatch_StaysUnknown(t *testing.T) {
 // have a place to plug in.
 var _ = errors.Is
 var _ = io.EOF
+
+func TestCleanupStrayBlocks_PreservesDelBlocks(t *testing.T) {
+	ctx := context.Background()
+	bdir := t.TempDir()
+	b, err := fsbk.New(bdir)
+	require.NoError(t, err)
+	id := manifest.BlockID(bytes.Repeat([]byte{0xAB}, 24))
+	_, err = b.Put(ctx, id.Filename(), bytes.NewReader([]byte("blk")), backend.PutOptions{})
+	require.NoError(t, err)
+
+	ref := &manifest.Manifest{
+		Version: manifest.Version, BlockSize: 4096, NameBytes: 24,
+		DelBlocks: []manifest.GCEntry{{BlockID: id, Time: 1000}},
+	}
+	st := &State{BlocksUploaded: []BlockUpload{{ID: id.String()}}}
+	require.NoError(t, CleanupStrayBlocks(ctx, b, st, ref))
+	obj, err := b.Get(ctx, id.Filename())
+	require.NoError(t, err)
+	require.NoError(t, obj.Body.Close())
+}

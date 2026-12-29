@@ -59,4 +59,23 @@ func TestCloudBaseEdgeErrorsAndShortTTL(t *testing.T) {
 	require.ErrorIs(t, mapStatusError(http.StatusBadRequest, "OBJECT_NOT_EXIST", ""), backend.ErrNotFound)
 	require.ErrorIs(t, mapStatusError(http.StatusBadRequest, "OBJECT_ALREADY_EXIST", ""), backend.ErrPreconditionFailed)
 	require.Contains(t, mapStatusError(http.StatusBadGateway, "BAD_GW", "oops").Error(), "502")
+
+	_, err = b.GetIfNoneMatch(ctx, "missing", backend.ETagAny)
+	require.ErrorIs(t, err, backend.ErrNotFound)
+	_, err = b.Put(ctx, "missing", nil, backend.PutOptions{})
+	require.Error(t, err)
+	_, err = b.Put(ctx, "missing", tcbErrReader{}, backend.PutOptions{})
+	require.Error(t, err)
+
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	var listErr error
+	for _, lerr := range b.List(canceled, "") {
+		listErr = lerr
+	}
+	require.ErrorIs(t, listErr, context.Canceled)
 }
+
+type tcbErrReader struct{}
+
+func (tcbErrReader) Read([]byte) (int, error) { return 0, context.Canceled }

@@ -89,12 +89,16 @@ func (r *repl) run() {
 		buf.WriteString(line)
 		buf.WriteByte('\n')
 		s := strings.TrimSpace(buf.String())
-		if stmtComplete(s) {
-			for _, stmt := range splitStmts(s) {
+		stmts, complete, pending := scanSQL(s)
+		if complete {
+			for _, stmt := range stmts {
 				if stmt = strings.TrimSpace(stmt); stmt != "" {
 					r.execute(ctx, stmt)
 				}
 			}
+			buf.Reset()
+			lineEditor.SetPrompt("cbs> ")
+		} else if !pending && len(stmts) == 0 {
 			buf.Reset()
 			lineEditor.SetPrompt("cbs> ")
 		} else {

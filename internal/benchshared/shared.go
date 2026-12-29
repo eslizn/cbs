@@ -38,7 +38,7 @@ func TempFileDSN(b *testing.B) string {
 
 func CBSFSDSN(b *testing.B) string {
 	b.Helper()
-	return "s3:///" + b.TempDir() + "?mode=rw&db=app.db"
+	return "s3:///" + b.TempDir() + "?mode=rwc&db=app.db"
 }
 
 func BenchmarkInsertSingle(b *testing.B, open OpenFn, dsn string) {

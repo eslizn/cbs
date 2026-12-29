@@ -807,6 +807,9 @@ func (t *RTreeTable) chooseLeaf(cell rtCell, height int) *rtNode {
 			area := cellArea(c.coord)
 			grown := unionArea(c.coord, cell.coord, t.dims)
 			growth := grown - area
+			if math.IsNaN(growth) {
+				growth = math.Inf(1)
+			}
 			if bestIdx < 0 || growth < bestGrowth || (growth == bestGrowth && area < bestArea) {
 				bestIdx = i
 				bestGrowth = growth
@@ -951,6 +954,12 @@ func quadraticSplit(cells []rtCell, dims, minCells int) (left, right []rtCell) {
 			rArea := cellArea(rightBox)
 			dLeft := unionArea(leftBox, c.coord, dims) - lArea
 			dRight := unionArea(rightBox, c.coord, dims) - rArea
+			if math.IsNaN(dLeft) {
+				dLeft = math.Inf(1)
+			}
+			if math.IsNaN(dRight) {
+				dRight = math.Inf(1)
+			}
 			toLeft = dLeft < dRight ||
 				(dLeft == dRight && lArea < rArea) ||
 				(dLeft == dRight && lArea == rArea && len(left) <= len(right))

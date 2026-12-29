@@ -47,7 +47,7 @@ func (in *Inserter) Insert(ctx context.Context, rowID int64, payload []byte) err
 // rowID >= candidate, ending on the leaf where the row should land.
 func (in *Inserter) findLeafForRowID(ctx context.Context, rowID int64) (pager.PageNo, error) {
 	pgno := in.RootPage
-	for {
+	for depth := 0; depth < maxBTreeDepth; depth++ {
 		raw, err := in.Tx.Page(ctx, pgno)
 		if err != nil {
 			return 0, err
@@ -85,6 +85,7 @@ func (in *Inserter) findLeafForRowID(ctx context.Context, rowID int64) (pager.Pa
 		}
 		pgno = pager.PageNo(nextChild)
 	}
+	return 0, ErrInvalidRoot
 }
 
 // insertIntoLeaf encodes the cell and inserts it at the right position in
@@ -308,22 +309,7 @@ func freeOverflowChain(ctx context.Context, tx *pager.Tx, pageSize, reserved uin
 	if err != nil {
 		return nil // not a leaf cell (interior or malformed): nothing to free
 	}
-	pgno := cell.OverflowFirstPage
-	for pgno != 0 {
-		page, err := tx.Page(ctx, pager.PageNo(pgno))
-		if err != nil {
-			return err
-		}
-		next := uint32(0)
-		if len(page) >= 4 {
-			next = uint32(page[0])<<24 | uint32(page[1])<<16 | uint32(page[2])<<8 | uint32(page[3])
-		}
-		if err := tx.Free(ctx, pager.PageNo(pgno)); err != nil {
-			return err
-		}
-		pgno = next
-	}
-	return nil
+	return freeOverflowPages(ctx, tx, cell.OverflowFirstPage)
 }
 
 // descend walks from root, returning (leafPgno, ancestors). ancestors
@@ -331,7 +317,7 @@ func freeOverflowChain(ctx context.Context, tx *pager.Tx, pageSize, reserved uin
 func (de *Deleter) descend(ctx context.Context, rowID int64) (pager.PageNo, []pager.PageNo, error) {
 	pgno := de.RootPage
 	var ancestors []pager.PageNo
-	for {
+	for depth := 0; depth < maxBTreeDepth; depth++ {
 		raw, err := de.Tx.Page(ctx, pgno)
 		if err != nil {
 			return 0, nil, err
@@ -368,6 +354,7 @@ func (de *Deleter) descend(ctx context.Context, rowID int64) (pager.PageNo, []pa
 		}
 		pgno = pager.PageNo(nextChild)
 	}
+	return 0, nil, ErrInvalidRoot
 }
 
 // tryMergeLeaf checks if leafPgno is underfilled (< 1/3 of usable space)
@@ -396,8 +383,8 @@ func (de *Deleter) tryMergeLeaf(ctx context.Context, leafPgno pager.PageNo, ance
 		return nil
 	}
 
-	// Root leaf or empty leaf: nothing to merge.
-	if len(ancestors) == 0 || leafBT.CellCount == 0 {
+	// Root leaf: nothing to merge or free.
+	if len(ancestors) == 0 {
 		return nil
 	}
 
@@ -417,6 +404,17 @@ func (de *Deleter) tryMergeLeaf(ctx context.Context, leafPgno pager.PageNo, ance
 
 	// Find a sibling for this leaf in the parent.
 	leafIdx, siblingPgno, mode := findSiblingInParent(parentBT, leafPgno)
+	if leafBT.CellCount == 0 {
+		if siblingPgno == 0 || siblingPgno == leafPgno {
+			if len(ancestors) == 1 && parentBT.CellCount == 0 && pager.PageNo(parentBT.RightMost) == leafPgno {
+				clear(parentPage[parentHdrOff:usable])
+				_, _ = format.NewLeafPageWithReserved(format.LeafTable, parentPage, uint32(parentPgno), de.Reserved)
+				return de.Tx.Free(ctx, leafPgno)
+			}
+			return nil
+		}
+		return de.detachAndBalance(ctx, leafPgno, siblingPgno, leafIdx, mode, parentPage, parentBT, ancestors)
+	}
 	if siblingPgno == 0 || siblingPgno == leafPgno {
 		return nil
 	}
@@ -499,52 +497,231 @@ func (de *Deleter) tryMergeLeaf(ctx context.Context, leafPgno pager.PageNo, ance
 	}
 
 	// Update the parent: the merged cells live in the sibling.
-	parentPB := format.LoadPageBuilder(parentBT, parentPage)
-	switch mode {
-	case siblingViaCell:
-		// The leaf had a divider cell; drop it. The sibling stays
-		// referenced (as the next cell's left child, or as the parent's
-		// RightMost when the leaf was the last cell's child), and its
-		// divider rowid remains valid because every moved cell sorts
-		// below the sibling's rows.
-		if leafIdx >= 0 && leafIdx < int(parentPB.CellCount()) {
-			if err := parentPB.DeleteCell(leafIdx); err != nil {
-				return err
-			}
-		}
-		if err := de.Tx.Free(ctx, leafPgno); err != nil {
+	return de.detachAndBalance(ctx, leafPgno, siblingPgno, leafIdx, mode, parentPage, parentBT, ancestors)
+}
+
+func prepareChildForPage1(childRaw []byte, pageSize, reserved uint32) (src []byte, metaLen int, contentStart uint32, fits bool, err error) {
+	bt, err := format.DecodeBTreePage(childRaw, 2, 0)
+	if err != nil {
+		return nil, 0, 0, false, err
+	}
+	hdrSize := 8
+	if bt.Type.IsInterior() {
+		hdrSize = 12
+	}
+	metaLen = hdrSize + int(bt.CellCount)*2
+	if int(bt.CellContentStart) >= int(format.HeaderSize)+metaLen {
+		return childRaw, metaLen, bt.CellContentStart, true, nil
+	}
+	cp := append([]byte(nil), childRaw...)
+	pb := format.LoadPageBuilder(bt, cp)
+	if err := pb.Defragment(pageSize, reserved); err != nil {
+		return nil, 0, 0, false, err
+	}
+	if pb.FreeSpace() < int(format.HeaderSize) {
+		return nil, 0, 0, false, nil
+	}
+	return cp, metaLen, uint32(metaLen + pb.FreeSpace()), true, nil
+}
+
+func (de *Deleter) detachAndBalance(ctx context.Context, leafPgno, siblingPgno pager.PageNo, leafIdx int, mode siblingMode, parentPage []byte, parentBT *format.BTreePage, ancestors []pager.PageNo) error {
+	parentPgno := ancestors[len(ancestors)-1]
+	if len(ancestors) == 1 && parentPgno == 1 && parentBT.CellCount == 1 {
+		sibRaw, err := de.Tx.Page(ctx, siblingPgno)
+		if err != nil {
 			return err
 		}
-	case siblingIsRightMost:
-		// The leaf was the parent's rightmost child (no divider cell);
-		// its cells moved into the last cell's child, which becomes the
-		// new rightmost child. Drop the last divider cell so the merged
-		// subtree is referenced exactly once (as RightMost); keeping the
-		// cell would reach the same page through two paths and duplicate
-		// every row in the merged leaf.
-		if leafIdx >= 0 && leafIdx < int(parentPB.CellCount()) {
-			if err := parentPB.DeleteCell(leafIdx); err != nil {
-				return err
-			}
-		}
-		if err := parentPB.SetRightMost(uint32(siblingPgno)); err != nil {
+		_, _, _, fits, err := prepareChildForPage1(sibRaw, de.PageSize, de.Reserved)
+		if err != nil {
 			return err
 		}
-		// The emptied leaf is no longer reachable; return it to the
-		// freelist (callers delete while no cursor is active).
-		if err := de.Tx.Free(ctx, leafPgno); err != nil {
-			return err
+		if !fits {
+			return nil
 		}
 	}
-
+	parentPB := format.LoadPageBuilder(parentBT, parentPage)
+	_ = parentPB.DeleteCell(leafIdx)
+	if mode == siblingIsRightMost {
+		_ = parentPB.SetRightMost(uint32(siblingPgno))
+	}
+	if err := de.Tx.Free(ctx, leafPgno); err != nil {
+		return err
+	}
+	if parentPB.CellCount() == 0 {
+		return de.fixEmptyInterior(ctx, ancestors, siblingPgno)
+	}
 	return nil
+}
+
+func (de *Deleter) fixEmptyInterior(ctx context.Context, ancestors []pager.PageNo, onlyChild pager.PageNo) error {
+	usable := de.PageSize - de.Reserved
+	for level := len(ancestors) - 1; ; level-- {
+		curPgno := ancestors[level]
+		if level == 0 {
+			rootPage, err := de.Tx.DirtyPage(ctx, curPgno)
+			if err != nil {
+				return err
+			}
+			childRaw, err := de.Tx.Page(ctx, onlyChild)
+			if err != nil {
+				return err
+			}
+			if curPgno == 1 {
+				src, metaLen, contentStart, fits, err := prepareChildForPage1(childRaw, de.PageSize, de.Reserved)
+				if err != nil {
+					return err
+				}
+				if !fits {
+					return nil
+				}
+				clear(rootPage[format.HeaderSize:usable])
+				copy(rootPage[format.HeaderSize:int(format.HeaderSize)+metaLen], src[:metaLen])
+				copy(rootPage[contentStart:usable], src[contentStart:usable])
+			} else {
+				copy(rootPage[:usable], childRaw[:usable])
+			}
+			if err := updateMovedPageChildPtrmaps(ctx, de.Tx, curPgno, rootPage, de.PageSize, de.Reserved); err != nil {
+				return err
+			}
+			return de.Tx.Free(ctx, onlyChild)
+		}
+
+		gpPgno := ancestors[level-1]
+		gpPage, err := de.Tx.DirtyPage(ctx, gpPgno)
+		if err != nil {
+			return err
+		}
+		var gpHdrOff uint16
+		if gpPgno == 1 {
+			gpHdrOff = format.HeaderSize
+		}
+		gpBT, err := format.DecodeBTreePage(gpPage, uint32(gpPgno), gpHdrOff)
+		if err != nil {
+			return err
+		}
+		gpIdx, unclePgno, gpMode := findSiblingInParent(gpBT, curPgno)
+		if unclePgno == 0 || unclePgno == curPgno {
+			return nil
+		}
+		gpCell, _ := decodeInteriorCell(gpBT, gpIdx)
+		dividerRowID := gpCell.RowID
+
+		unclePage, err := de.Tx.DirtyPage(ctx, unclePgno)
+		if err != nil {
+			return err
+		}
+		uncleBT, err := format.DecodeBTreePage(unclePage, uint32(unclePgno), 0)
+		if err != nil {
+			return err
+		}
+		unclePB := format.LoadPageBuilder(uncleBT, unclePage)
+		var absorbCell []byte
+		if gpMode == siblingViaCell {
+			absorbCell = format.EncodeTableInteriorCell(uint32(onlyChild), dividerRowID).Bytes
+		} else {
+			absorbCell = format.EncodeTableInteriorCell(uncleBT.RightMost, dividerRowID).Bytes
+		}
+		minFree := len(absorbCell) + 2
+		if level == 1 && gpPgno == 1 && gpBT.CellCount == 1 {
+			minFree += int(format.HeaderSize)
+		}
+		if unclePB.FreeSpace() < minFree {
+			if err := unclePB.Defragment(de.PageSize, de.Reserved); err != nil {
+				return err
+			}
+		}
+		if unclePB.FreeSpace() >= minFree {
+			if gpMode == siblingViaCell {
+				_ = unclePB.InsertLeafCell(0, absorbCell)
+			} else {
+				_ = unclePB.InsertLeafCell(int(unclePB.CellCount()), absorbCell)
+				_ = unclePB.SetRightMost(uint32(onlyChild))
+			}
+			if err := de.Tx.PtrmapSet(ctx, onlyChild, pager.PtrmapBTree, uint32(unclePgno)); err != nil {
+				return err
+			}
+			gpPB := format.LoadPageBuilder(gpBT, gpPage)
+			_ = gpPB.DeleteCell(gpIdx)
+			if gpMode == siblingIsRightMost {
+				_ = gpPB.SetRightMost(uint32(unclePgno))
+			}
+			if err := de.Tx.Free(ctx, curPgno); err != nil {
+				return err
+			}
+			if gpPB.CellCount() == 0 {
+				onlyChild = unclePgno
+				continue
+			}
+			return nil
+		}
+
+		curPage, err := de.Tx.DirtyPage(ctx, curPgno)
+		if err != nil {
+			return err
+		}
+		curBT, err := format.DecodeBTreePage(curPage, uint32(curPgno), 0)
+		if err != nil {
+			return err
+		}
+		curPB := format.LoadPageBuilder(curBT, curPage)
+		_ = curPB.Defragment(de.PageSize, de.Reserved)
+		gpPB := format.LoadPageBuilder(gpBT, gpPage)
+
+		var (
+			movedChild      uint32
+			newDividerRowID int64
+			newGPLeftChild  uint32
+		)
+		if gpMode == siblingViaCell {
+			u0, _, _ := format.DecodeTableInteriorCell(unclePB.CellBytes(0))
+			movedChild = u0.LeftChild
+			newDividerRowID = u0.RowID
+			newGPLeftChild = uint32(curPgno)
+			_ = curPB.InsertLeafCell(0, format.EncodeTableInteriorCell(uint32(onlyChild), dividerRowID).Bytes)
+			_ = curPB.SetRightMost(movedChild)
+			_ = unclePB.DeleteCell(0)
+		} else {
+			lastIdx := int(unclePB.CellCount()) - 1
+			uLast, _, _ := format.DecodeTableInteriorCell(unclePB.CellBytes(lastIdx))
+			movedChild = unclePB.RightMost()
+			newDividerRowID = uLast.RowID
+			newGPLeftChild = uint32(unclePgno)
+			_ = curPB.InsertLeafCell(0, format.EncodeTableInteriorCell(movedChild, dividerRowID).Bytes)
+			_ = curPB.SetRightMost(uint32(onlyChild))
+			_ = unclePB.DeleteCell(lastIdx)
+			_ = unclePB.SetRightMost(uLast.LeftChild)
+		}
+
+		newGPCell := format.EncodeTableInteriorCell(newGPLeftChild, newDividerRowID).Bytes
+		_ = gpPB.DeleteCell(gpIdx)
+		if gpPB.FreeSpace() < len(newGPCell)+2 {
+			if err := gpPB.Defragment(de.PageSize, de.Reserved); err != nil {
+				return err
+			}
+		}
+		if err := gpPB.InsertLeafCell(gpIdx, newGPCell); err != nil {
+			return err
+		}
+		if err := de.Tx.PtrmapSet(ctx, pager.PageNo(movedChild), pager.PtrmapBTree, uint32(curPgno)); err != nil {
+			return err
+		}
+		return nil
+	}
 }
 
 // freeOverflowPages returns an overflow page chain starting at firstPgno to
 // the freelist.
 func freeOverflowPages(ctx context.Context, tx *pager.Tx, firstPgno uint32) error {
 	pgno := firstPgno
+	var visited map[uint32]struct{}
 	for pgno != 0 {
+		if visited == nil {
+			visited = make(map[uint32]struct{})
+		}
+		if _, seen := visited[pgno]; seen {
+			return format.ErrCellOverflow
+		}
+		visited[pgno] = struct{}{}
 		page, err := tx.Page(ctx, pager.PageNo(pgno))
 		if err != nil {
 			return err

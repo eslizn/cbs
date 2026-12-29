@@ -5,7 +5,7 @@
 // Usage:
 //
 //	cbs -s /path/to/file.db
-//	cbs --source s3:///path/to/container?db=app.db&mode=rw
+//	cbs --source s3:///path/to/container?db=app.db&mode=rwc
 //	cbs daemon [options]
 //
 // Meta-commands (dot-prefixed):
@@ -27,7 +27,6 @@ import (
 	"log/slog"
 	"os"
 	"strings"
-	"unicode"
 
 	_ "github.com/eslizn/cbs"
 	"github.com/eslizn/cbs/internal/logging"
@@ -66,26 +65,24 @@ func (r *repl) runScanner() {
 			continue
 		}
 
-		// Continuation prompt for multi-line input.
-		if buf.Len() > 0 {
-			fmt.Fprint(os.Stdout, "  ...> ")
-		}
-
 		buf.WriteString(line)
 		buf.WriteByte('\n')
 
-		// Execute when buffer ends with a complete statement.
 		s := strings.TrimSpace(buf.String())
-		if stmtComplete(s) {
-			stmts := splitStmts(s)
+		stmts, complete, pending := scanSQL(s)
+		if complete {
 			for _, sqlText := range stmts {
-				sqlText = strings.TrimSpace(sqlText)
-				if sqlText != "" {
+				if sqlText = strings.TrimSpace(sqlText); sqlText != "" {
 					r.execute(ctx, sqlText)
 				}
 			}
 			buf.Reset()
 			fmt.Fprint(os.Stdout, prompt)
+		} else if !pending && len(stmts) == 0 {
+			buf.Reset()
+			fmt.Fprint(os.Stdout, prompt)
+		} else {
+			fmt.Fprint(os.Stdout, "  ...> ")
 		}
 	}
 
@@ -124,24 +121,13 @@ func (r *repl) handleDot(ctx context.Context, line string) bool {
 		r.queryRows(ctx, "SELECT name FROM sqlite_schema WHERE type='table' ORDER BY name")
 	case ".schema":
 		if len(parts) > 1 {
-			name := parts[1]
-			// Only allow valid identifier characters to prevent SQL injection.
-			if !isValidIdent(name) {
-				fmt.Fprintf(os.Stdout, "Error: invalid table name %q\n", name)
-				return false
-			}
-			r.queryRows(ctx, fmt.Sprintf("SELECT sql FROM sqlite_schema WHERE name='%s'", name))
+			r.queryRows(ctx, "SELECT sql FROM sqlite_schema WHERE name=?", parts[1])
 		} else {
 			r.queryRows(ctx, "SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY name")
 		}
 	case ".indexes":
 		if len(parts) > 1 {
-			name := parts[1]
-			if !isValidIdent(name) {
-				fmt.Fprintf(os.Stdout, "Error: invalid table name %q\n", name)
-				return false
-			}
-			r.queryRows(ctx, fmt.Sprintf("SELECT name FROM sqlite_schema WHERE type='index' AND tbl_name='%s' ORDER BY name", name))
+			r.queryRows(ctx, "SELECT name FROM sqlite_schema WHERE type='index' AND tbl_name=? ORDER BY name", parts[1])
 		} else {
 			r.queryRows(ctx, "SELECT name, tbl_name FROM sqlite_schema WHERE type='index' ORDER BY tbl_name, name")
 		}
@@ -257,11 +243,14 @@ func hasTopLevelReturning(l *lexer.Lexer) bool {
 	}
 }
 
-// scanStmts scans s into individual statements respecting quotes, comments,
-// and CREATE TRIGGER ... BEGIN ... END blocks, and reports whether s ends
-// cleanly at a top-level statement terminator.
-func scanStmts(s string) ([]string, bool) {
-	var stmts []string
+func hasSQLTokens(s string) bool {
+	return lexer.New(s).Next().Kind != lexer.TokEOF
+}
+
+// scanSQL scans s into individual statements respecting quotes, comments,
+// and CREATE TRIGGER ... BEGIN ... END blocks, reporting whether s ends
+// cleanly at a top-level statement terminator and whether incomplete SQL remains.
+func scanSQL(s string) (stmts []string, complete bool, pending bool) {
 	var current strings.Builder
 
 	// Track per-statement trigger state so semicolons inside
@@ -390,10 +379,19 @@ func scanStmts(s string) ([]string, bool) {
 		}
 		current.WriteByte(ch)
 	}
-	if current.Len() > 0 {
+	if hasSQLTokens(current.String()) {
 		stmts = append(stmts, current.String())
 	}
-	complete := endedWithSemi && inQuote == 0 && !inBlockComment && !inTriggerBody
+	pending = inQuote != 0 || inBlockComment || inTriggerBody || hasSQLTokens(current.String())
+	complete = endedWithSemi && !pending
+	return stmts, complete, pending
+}
+
+// scanStmts scans s into individual statements respecting quotes, comments,
+// and CREATE TRIGGER ... BEGIN ... END blocks, and reports whether s ends
+// cleanly at a top-level statement terminator.
+func scanStmts(s string) ([]string, bool) {
+	stmts, complete, _ := scanSQL(s)
 	return stmts, complete
 }
 
@@ -410,8 +408,8 @@ func stmtComplete(s string) bool {
 	return complete
 }
 
-func (r *repl) queryRows(ctx context.Context, query string) {
-	rows, err := r.db.QueryContext(ctx, query)
+func (r *repl) queryRows(ctx context.Context, query string, args ...any) {
+	rows, err := r.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		fmt.Fprintf(os.Stdout, "Error: %v\n", err)
 		return
@@ -548,21 +546,6 @@ func encodePath(path string) string {
 		}
 	}
 	return b.String()
-}
-
-// isValidIdent reports whether s contains only valid SQL identifier
-// characters (letters, digits, underscores). Used to sanitise
-// meta-command arguments.
-func isValidIdent(s string) bool {
-	if s == "" {
-		return false
-	}
-	for _, r := range s {
-		if !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_' {
-			return false
-		}
-	}
-	return true
 }
 
 func printSep(w io.Writer, widths []int) {

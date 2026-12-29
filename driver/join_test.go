@@ -271,7 +271,7 @@ func TestInterop_M4_7_JoinDiff(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "join.db")
 
-	dsn := path + "?mode=rw"
+	dsn := path + "?mode=rwc"
 	db, err := sql.Open("sqlite", dsn)
 	require.NoError(t, err)
 	ctx := context.Background()

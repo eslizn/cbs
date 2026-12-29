@@ -6,6 +6,8 @@
 // DELETE, CREATE/DROP/ALTER TABLE, CREATE/DROP INDEX/VIEW/TRIGGER.
 package ast
 
+import "strings"
+
 // Stmt is the top-level kind for a parsed statement.
 type Stmt interface{ stmtNode() }
 
@@ -193,7 +195,7 @@ type InsertStmt struct {
 	Cols           []string
 	Rows           [][]Expr      // each inner slice is one row's expressions, len == len(Cols)
 	DefaultValues  bool          // INSERT INTO t DEFAULT VALUES
-	Select         *SelectStmt   // INSERT ... SELECT form; non-nil means Rows is nil
+	Select         Query         // INSERT ... SELECT form; non-nil means Rows is nil
 	Upsert         *UpsertClause // ON CONFLICT ... DO UPDATE
 	Returning      []ResultCol   // RETURNING clause
 	ConflictAction string        // INSERT OR REPLACE / ROLLBACK / ABORT / FAIL / IGNORE / REPLACE INTO
@@ -251,7 +253,7 @@ type CreateTableStmt struct {
 	Temp         bool // CREATE TEMP TABLE
 	Cols         []ColumnDef
 	Constraints  []TableConstraint // table-level constraints (PRIMARY KEY, UNIQUE, CHECK, FOREIGN KEY)
-	AsSelect     *SelectStmt       // CREATE TABLE ... AS SELECT (CTAS)
+	AsSelect     Query             // CREATE TABLE ... AS SELECT (CTAS)
 	WithoutRowid bool              // WITHOUT ROWID
 	Strict       bool              // STRICT
 	SQL          string            // Original SQL text, used to populate sqlite_schema.sql
@@ -537,6 +539,99 @@ func (u *UnionStmt) TrimFirstMember() *UnionStmt {
 	return rest
 }
 
+// SplitRecursiveCTE splits u at the first member (index >= 1) that references
+// cteName in its FROM clause when joined by UNION or UNION ALL. Leading
+// non-self-referencing members form the anchor (either a single *SelectStmt or
+// a *UnionStmt), and trailing members form the recursive *UnionStmt (carrying
+// u's terminal OrderBy/Limit/Offset). If no trailing member references cteName
+// (or member 0 already references cteName, or the split operator is INTERSECT/
+// EXCEPT), ok is false.
+func (u *UnionStmt) SplitRecursiveCTE(cteName string) (anchor Query, rest *UnionStmt, all bool, ok bool) {
+	members, ops := u.Members()
+	if len(ops) == 0 || selectRefsTable(members[0], cteName) {
+		return nil, nil, false, false
+	}
+	splitIdx := -1
+	for i := 1; i < len(members); i++ {
+		if selectRefsTable(members[i], cteName) {
+			splitIdx = i
+			break
+		}
+	}
+	if splitIdx < 1 {
+		return nil, nil, false, false
+	}
+	op := ops[splitIdx-1]
+	if op != "UNION" && op != "UNION ALL" {
+		return nil, nil, false, false
+	}
+	if splitIdx == 1 {
+		anchor = members[0]
+	} else {
+		var anc *UnionStmt
+		for i := 0; i < splitIdx; i++ {
+			var mOp string
+			var mAll bool
+			if i > 0 {
+				mOp = ops[i-1]
+				if mOp == "UNION ALL" {
+					mOp = "UNION"
+					mAll = true
+				}
+			}
+			anc = &UnionStmt{Left: anc, Right: members[i], Op: mOp, All: mAll}
+		}
+		anchor = anc
+	}
+	for i := splitIdx; i < len(members); i++ {
+		var mOp string
+		var mAll bool
+		if i > splitIdx {
+			mOp = ops[i-1]
+			if mOp == "UNION ALL" {
+				mOp = "UNION"
+				mAll = true
+			}
+		}
+		rest = &UnionStmt{Left: rest, Right: members[i], Op: mOp, All: mAll}
+	}
+	rest.OrderBy = u.OrderBy
+	rest.Limit = u.Limit
+	rest.Offset = u.Offset
+	return anchor, rest, op == "UNION ALL", true
+}
+
+func selectRefsTable(s *SelectStmt, name string) bool {
+	if s == nil || s.From == nil {
+		return false
+	}
+	return fromRefsTable(s.From, name)
+}
+
+func fromRefsTable(fi FromItem, name string) bool {
+	switch v := fi.(type) {
+	case *TableRef:
+		return v.Schema == "" && strings.EqualFold(v.Name, name)
+	case *ParenJoinRef:
+		return fromRefsTable(v.Inner, name)
+	case *JoinExpr:
+		return fromRefsTable(v.Left, name) || fromRefsTable(v.Right, name)
+	case *SubqueryRef:
+		switch q := v.Query.(type) {
+		case *SelectStmt:
+			return selectRefsTable(q, name)
+		case *UnionStmt:
+			ms, _ := q.Members()
+			for _, m := range ms {
+				if selectRefsTable(m, name) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 // IndexKey is one key expression in a CREATE INDEX statement.
 type IndexKey struct {
 	Column  string // simple column name (empty when Expr is set)
@@ -652,6 +747,7 @@ type ResolvedColumn struct {
 	Name       string // case-preserved
 	Affinity   uint8  // analyzer.Affinity values
 	Collation  string // resolved column collation; empty means BINARY
+	AltSlots   []int  // fallback slots when primary SlotIndex is NULL (FULL JOIN USING/NATURAL)
 }
 
 // BinaryOp is a two-operand expression. Op is a SQL operator string ("+",

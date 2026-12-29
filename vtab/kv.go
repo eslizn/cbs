@@ -83,9 +83,14 @@ func (t *kvTable) Open(ctx context.Context) (Cursor, error) {
 	}
 	var entries []kvEntry
 	err := t.store.Range(ctx, "", func(key, value []byte) error {
+		var valCopy []byte
+		if value != nil {
+			valCopy = make([]byte, len(value))
+			copy(valCopy, value)
+		}
 		entries = append(entries, kvEntry{
 			key:   append([]byte(nil), key...),
-			value: append([]byte(nil), value...),
+			value: valCopy,
 		})
 		return nil
 	})
@@ -103,9 +108,13 @@ func (t *kvTable) Open(ctx context.Context) (Cursor, error) {
 			t.keyToRowID[k] = rowID
 			t.rows[rowID] = k
 		}
+		val := format.Value{Kind: format.ValueNull}
+		if e.value != nil {
+			val = format.Value{Kind: format.ValueText, Bytes: e.value}
+		}
 		rows = append(rows, Row{RowID: rowID, Values: []format.Value{
 			{Kind: format.ValueText, Bytes: e.key},
-			{Kind: format.ValueText, Bytes: e.value},
+			val,
 		}})
 	}
 	t.mu.Unlock()
@@ -178,20 +187,46 @@ func (t *kvTable) Commit() error {
 }
 
 func (t *kvTable) Rollback() error {
+	t.mu.Lock()
+	clear(t.rows)
+	clear(t.keyToRowID)
+	t.mu.Unlock()
+	t.store.Discard()
 	return t.store.Reload(context.Background())
+}
+
+func (t *kvTable) Savepoint(kind, name string) error {
+	switch kind {
+	case "savepoint":
+		t.store.Savepoint(name)
+	case "rollbackto":
+		t.mu.Lock()
+		clear(t.rows)
+		clear(t.keyToRowID)
+		t.mu.Unlock()
+		t.store.RollbackTo(name)
+	case "release":
+		t.store.Release(name)
+	}
+	return nil
 }
 
 func kvValues(row []format.Value) (string, []byte, error) {
 	if len(row) < 2 || row[0].Kind != format.ValueText {
 		return "", nil, errors.New("vtab: bcv_kv requires TEXT name and value")
 	}
-	if row[1].Kind != format.ValueText && row[1].Kind != format.ValueBlob {
-		return "", nil, errors.New("vtab: bcv_kv requires TEXT or BLOB value")
-	}
 	if len(row[0].Bytes) == 0 {
 		return "", nil, errors.New("vtab: bcv_kv name must not be empty")
 	}
-	return string(row[0].Bytes), append([]byte(nil), row[1].Bytes...), nil
+	if row[1].Kind == format.ValueNull {
+		return string(row[0].Bytes), nil, nil
+	}
+	if row[1].Kind != format.ValueText && row[1].Kind != format.ValueBlob {
+		return "", nil, errors.New("vtab: bcv_kv requires TEXT or BLOB value")
+	}
+	val := make([]byte, len(row[1].Bytes))
+	copy(val, row[1].Bytes)
+	return string(row[0].Bytes), val, nil
 }
 
 type kvCursor struct {

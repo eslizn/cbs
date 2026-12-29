@@ -510,7 +510,7 @@ func TestSyntax_VacuumRoundtrip(t *testing.T) {
 	require.NoError(t, db.QueryRowContext(ctx, "SELECT count(*) FROM t").Scan(&n))
 	require.Equal(t, int64(3), n)
 	// VACUUM INTO an existing file must fail.
-	target := dsn[:len(dsn)-len("?mode=rw")] + "-copy.db"
+	target := dsn[:len(dsn)-len("?mode=rwc")] + "-copy.db"
 	require.NoError(t, exec0(db, ctx, "VACUUM INTO '"+target+"'"))
 	require.Error(t, exec0(db, ctx, "VACUUM INTO '"+target+"'"))
 }
@@ -692,7 +692,7 @@ func TestSyntax_ExpressionIndex(t *testing.T) {
 
 func TestSyntax_MemoryDatabase(t *testing.T) {
 	// Test in-memory database via temp file (emulates :memory:)
-	dsn := t.TempDir() + "/mem.db?mode=rw"
+	dsn := t.TempDir() + "/mem.db?mode=rwc"
 	db, _ := sql.Open("sqlite", dsn)
 	defer db.Close()
 	ctx := context.Background()

@@ -88,7 +88,7 @@ func TestBattery36_JSONEachEdges(t *testing.T) {
 // RELEASE commit paths.
 func TestBattery36_TxEdges(t *testing.T) {
 	dir := t.TempDir()
-	db, err := sqlOpen(t, dir+"/tx.db?mode=rw")
+	db, err := sqlOpen(t, dir+"/tx.db?mode=rwc")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -155,7 +155,7 @@ func TestBattery36_AttachEdges(t *testing.T) {
 	dir := t.TempDir()
 	aux := filepath.ToSlash(filepath.Join(dir, "aux.db"))
 	// Pre-create the attached database with a table and rows.
-	auxDB, err := sqlOpen(t, aux+"?mode=rw")
+	auxDB, err := sqlOpen(t, aux+"?mode=rwc")
 	if err != nil {
 		t.Fatal(err)
 	}

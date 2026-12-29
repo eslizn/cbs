@@ -4,7 +4,7 @@
 
 > **中文** | [English](README_EN.md)
 
-纯 Go 实现的 Cloud Backed SQLite，提供标准 `database/sql` 驱动，支持本地文件、内存数据库，以及 S3/文件系统容器。项目保持 SQLite 文件格式兼容，并通过 OCC、WAL 和块存储支持云端数据库场景。
+纯 Go 实现的 Cloud Backed SQLite，提供标准 `database/sql` 驱动，支持本地文件、内存数据库，以及本地目录、S3、CloudBase、GCS、Azure 容器。项目保持 SQLite 文件格式兼容，并通过 OCC、WAL 和块存储支持云端数据库场景。
 
 ## 快速开始
 
@@ -27,11 +27,15 @@ _, err = db.Exec("INSERT INTO users(name) VALUES(?)", "alice")
 常用 DSN：
 
 ```text
-/path/to/file.db                                      本地 SQLite 文件
-:memory:                                               内存数据库
-s3:///path/to/container?db=name&mode=rw               本地目录容器
-s3://key:secret@s3.region.amazonaws.com/bkt?db=name   S3 容器
-s3:///path/to/container?db=name&daemon=/path/to/cache daemon 只读容器
+/path/to/file.db                                          本地 SQLite 文件
+file:/path/to/file.db?mode=rwc                            本地 SQLite URI（不存在时创建；mode=rw 仅打开已有库）
+:memory:                                                  内存数据库
+s3:///path/to/container?db=name&mode=rwc                  本地目录容器（不存在时创建；mode=rw 仅打开已有库）
+s3://key:secret@s3.region.amazonaws.com/bkt?db=name       S3 容器
+tcb://secret-id:secret-key@endpoint/bucket/name           CloudBase 容器
+gcs://bucket?db=name&access_token=...                     GCS 容器
+azure://account/container?db=name&account_key=...         Azure 容器
+s3:///path/to/container?db=name&daemon=/path/to/cache     daemon 只读容器
 ```
 
 启动共享缓存 daemon：

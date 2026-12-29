@@ -109,8 +109,8 @@ func New(ctx context.Context, cfg Config) (*Backend, error) {
 		o.UsePathStyle = cfg.UsePathStyle
 	})
 
-	prefix := cfg.KeyPrefix
-	if prefix != "" && !strings.HasSuffix(prefix, "/") {
+	prefix := strings.Trim(cfg.KeyPrefix, "/")
+	if prefix != "" {
 		prefix += "/"
 	}
 
@@ -197,6 +197,9 @@ func (b *Backend) Get(ctx context.Context, key string) (*backend.Object, error) 
 }
 
 func (b *Backend) GetIfNoneMatch(ctx context.Context, key string, ifNoneMatch backend.ETag) (*backend.Object, error) {
+	if ifNoneMatch == backend.ETagAny {
+		return b.Get(ctx, key)
+	}
 	if err := validateKey(key); err != nil {
 		return nil, err
 	}
@@ -241,11 +244,18 @@ func (b *Backend) GetIfNoneMatch(ctx context.Context, key string, ifNoneMatch ba
 	}, nil
 }
 
+func readS3Body(body io.Reader) ([]byte, error) {
+	if body == nil {
+		return nil, nil
+	}
+	return io.ReadAll(body)
+}
+
 func (b *Backend) Put(ctx context.Context, key string, body io.Reader, opts backend.PutOptions) (backend.ETag, error) {
 	if err := validateKey(key); err != nil {
 		return "", err
 	}
-	data, err := io.ReadAll(body)
+	data, err := readS3Body(body)
 	if err != nil {
 		return "", err
 	}
@@ -265,7 +275,7 @@ func (b *Backend) PutIfMatch(ctx context.Context, key string, body io.Reader, op
 	if err := validateKey(key); err != nil {
 		return "", err
 	}
-	data, err := io.ReadAll(body)
+	data, err := readS3Body(body)
 	if err != nil {
 		return "", err
 	}
@@ -330,7 +340,11 @@ func (b *Backend) DeleteIfMatch(ctx context.Context, key string, ifMatch backend
 		Key:     aws.String(b.keyOf(key)),
 		IfMatch: aws.String(quoteETag(string(ifMatch))),
 	})
-	return mapErr(err)
+	mapped := mapErr(err)
+	if errors.Is(mapped, backend.ErrNotFound) {
+		return backend.ErrPreconditionFailed
+	}
+	return mapped
 }
 
 // List enumerates objects whose key (after the prefix is stripped) starts
@@ -368,7 +382,7 @@ func (b *Backend) List(ctx context.Context, prefix string) iter.Seq2[backend.Obj
 					return
 				}
 			}
-			if out.IsTruncated == nil || !*out.IsTruncated {
+			if out.IsTruncated == nil || !*out.IsTruncated || deref(out.NextContinuationToken) == "" {
 				return
 			}
 			continuationToken = out.NextContinuationToken

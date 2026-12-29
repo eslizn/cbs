@@ -52,7 +52,7 @@ func TestInterop_M6_4_DistinctDiff(t *testing.T) {
 	}
 	dir := t.TempDir()
 	path := filepath.Join(dir, "dist.db")
-	dsn := path + "?mode=rw"
+	dsn := path + "?mode=rwc"
 	db, _ := sql.Open("sqlite", dsn)
 	ctx := context.Background()
 	require.NoError(t, exec0(db, ctx, "CREATE TABLE t(v INTEGER, s TEXT)"))

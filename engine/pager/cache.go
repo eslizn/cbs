@@ -152,6 +152,11 @@ func (pc *pageCache) steal(pgno PageNo) []byte {
 		delete(pc.pages, pgno)
 		pc.lru.Remove(e.elem)
 		pc.bytes -= int64(len(e.buf))
+		if e.parsed != nil {
+			dup := make([]byte, len(e.buf))
+			copy(dup, e.buf)
+			return dup
+		}
 		return e.buf
 	}
 	return nil

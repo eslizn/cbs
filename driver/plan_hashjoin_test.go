@@ -43,10 +43,13 @@ func TestHashJoinFitsMemory(t *testing.T) {
 	}))
 }
 
-func TestIsMainTableRef(t *testing.T) {
-	require.True(t, isMainTableRef(&ast.TableRef{}))
-	require.True(t, isMainTableRef(&ast.TableRef{Schema: "MAIN"}))
-	require.False(t, isMainTableRef(&ast.TableRef{Schema: "aux"}))
+func TestIsRegularTable(t *testing.T) {
+	require.False(t, isRegularTable(nil))
+	require.True(t, isRegularTable(&analyzer.Table{RootPage: 2}))
+	require.False(t, isRegularTable(&analyzer.Table{RootPage: 2, Virtual: true}))
+	require.False(t, isRegularTable(&analyzer.Table{RootPage: 2, CTEQuery: &ast.SelectStmt{}}))
+	require.False(t, isRegularTable(&analyzer.Table{RootPage: 2, Values: [][]ast.Expr{{}}}))
+	require.False(t, isRegularTable(&analyzer.Table{RootPage: 0}))
 }
 
 func TestColumnValueEvalBounds(t *testing.T) {

@@ -110,7 +110,7 @@ func TestInterop_M4_14_CteDiff(t *testing.T) {
 	}
 	dir := t.TempDir()
 	path := filepath.Join(dir, "cte.db")
-	dsn := path + "?mode=rw"
+	dsn := path + "?mode=rwc"
 	db, err := sql.Open("sqlite", dsn)
 	require.NoError(t, err)
 	defer db.Close()

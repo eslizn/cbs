@@ -19,7 +19,7 @@ import (
 func cbsDSN(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
-	return "s3:///" + strings.TrimLeft(filepath.ToSlash(dir), "/") + "?mode=rw&db=app.db"
+	return "s3:///" + strings.TrimLeft(filepath.ToSlash(dir), "/") + "?mode=rwc&db=app.db"
 }
 
 func openSQLDB(t *testing.T) *sql.DB {

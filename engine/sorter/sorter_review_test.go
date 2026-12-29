@@ -282,3 +282,42 @@ func TestSorter_DiskSpillAndErrors(t *testing.T) {
 	sTmpErr.entries = []Entry{{Key: []format.Value{{Kind: format.ValueInt, Int: 1}}, Payload: []byte("a")}}
 	require.Error(t, sTmpErr.spillDisk(ctx))
 }
+
+func TestSorter_SpilledEntriesSurviveCloseAndReuse(t *testing.T) {
+	ctx := context.Background()
+	wp, tx := newReviewPagerTx(t)
+	wp.SetSecureDelete(true)
+
+	s := New(tx, 4096, 0, 64)
+	for i := 5; i >= 1; i-- {
+		payload := bytes.Repeat([]byte{byte('A' + i)}, 40)
+		require.NoError(t, s.Insert(ctx, Entry{
+			Key:     []format.Value{{Kind: format.ValueInt, Int: int64(i)}},
+			Payload: payload,
+		}))
+	}
+	require.NoError(t, s.Sort(ctx))
+	var out []Entry
+	for {
+		e, err := s.Next(ctx)
+		require.NoError(t, err)
+		if e == nil {
+			break
+		}
+		out = append(out, *e)
+	}
+	require.NoError(t, s.Close(ctx))
+	// Reallocate pages from freelist and overwrite them to confirm returned slices were cloned.
+	for range 4 {
+		_, buf, err := tx.Allocate(ctx)
+		require.NoError(t, err)
+		for j := range buf {
+			buf[j] = 0xFF
+		}
+	}
+	require.Len(t, out, 5)
+	for idx, e := range out {
+		wantByte := byte('A' + idx + 1)
+		require.Equal(t, bytes.Repeat([]byte{wantByte}, 40), e.Payload)
+	}
+}

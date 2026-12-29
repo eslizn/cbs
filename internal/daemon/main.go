@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net"
 	"os"
 	"path/filepath"
@@ -52,6 +53,7 @@ func RunContext(ctx context.Context, args []string, stderr io.Writer) error {
 	port := flags.Int("port", 0, "TCP port (default: first available port from 22002)")
 	cacheSize := flags.String("cachesize", "1G", "maximum cache size (for example 1G or 512M)")
 	cacheDir := flags.String("cache-dir", DefaultCacheDirectory(), "shared cache directory")
+	blockSizeFlag := flags.String("block-size", "", "cache block size (for example 4M or 64K; empty auto-adopts from first attached container, default 4M)")
 	fsRoot := flags.String("fs-root", "", "allowed root directory for storage=fs containers (empty disables storage=fs)")
 	logLevel := flags.String("log-level", "info", "log level: debug, info, warn, or error")
 	if err := flags.Parse(args); err != nil {
@@ -72,6 +74,13 @@ func RunContext(ctx context.Context, args []string, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
+	var blockSize int64
+	if *blockSizeFlag != "" {
+		blockSize, err = parseBlockSize(*blockSizeFlag)
+		if err != nil {
+			return err
+		}
+	}
 	listener, actualAddr, err := listen(*addr, *port)
 	if err != nil {
 		return err
@@ -79,7 +88,11 @@ func RunContext(ctx context.Context, args []string, stderr io.Writer) error {
 	defer listener.Close()
 	factory := newBackendFactory(*fsRoot)
 	openDB := func(ctx context.Context, path string) (*sql.DB, error) {
-		db, err := sql.Open("sqlite", path+"?mode=rwc")
+		dsn := path
+		if !strings.Contains(dsn, "?") {
+			dsn += "?mode=rwc"
+		}
+		db, err := sql.Open("sqlite", dsn)
 		if err != nil {
 			return nil, err
 		}
@@ -90,7 +103,7 @@ func RunContext(ctx context.Context, args []string, stderr io.Writer) error {
 		}
 		return db, nil
 	}
-	svc, err := service.New(ctx, dir, 4*1024*1024, size, openDB, factory)
+	svc, err := service.New(ctx, dir, blockSize, size, openDB, factory)
 	if err != nil {
 		return err
 	}
@@ -130,6 +143,9 @@ func logDaemonStarted(logger *slog.Logger, addr, dir string) {
 }
 
 func listen(addr string, port int) (net.Listener, string, error) {
+	if port < 0 || port > 65535 {
+		return nil, "", fmt.Errorf("invalid port %d", port)
+	}
 	if port > 0 {
 		address := net.JoinHostPort(addr, strconv.Itoa(port))
 		listener, err := net.Listen("tcp4", address)
@@ -167,6 +183,14 @@ func parseSize(value string) (int64, error) {
 		return 0, fmt.Errorf("invalid cache size %q", value)
 	}
 	return n * unit, nil
+}
+
+func parseBlockSize(value string) (int64, error) {
+	n, err := parseSize(value)
+	if err != nil || n > math.MaxUint32 || n%512 != 0 {
+		return 0, fmt.Errorf("invalid block size %q", value)
+	}
+	return n, nil
 }
 
 func newBackendFactory(fsRoot string) service.BackendFactory {

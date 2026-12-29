@@ -39,6 +39,12 @@ type PageBuilder struct {
 // raw must be a zero-initialised []byte of length pageSize. The caller
 // later places this raw onto disk via pager.Tx.DirtyPage / WriteAt.
 func NewLeafPage(pt PageType, raw []byte, pgno uint32) (*PageBuilder, error) {
+	return NewLeafPageWithReserved(pt, raw, pgno, 0)
+}
+
+// NewLeafPageWithReserved returns a freshly initialised empty leaf page whose
+// usable cell content area ends below the reserved trailer of reservedPerPage bytes.
+func NewLeafPageWithReserved(pt PageType, raw []byte, pgno, reservedPerPage uint32) (*PageBuilder, error) {
 	if !pt.IsLeaf() {
 		return nil, ErrUnknownPageType
 	}
@@ -52,7 +58,7 @@ func NewLeafPage(pt PageType, raw []byte, pgno uint32) (*PageBuilder, error) {
 		headerOff:        hdrOff,
 		cellPtrStart:     hdrOff + 8, // leaf header is 8 bytes
 		cellCount:        0,
-		cellContentStart: uint32(len(raw)), // empty = entire page free below cellPtr area
+		cellContentStart: uint32(len(raw)) - reservedPerPage,
 	}
 	pb.writeHeader()
 	return pb, nil
@@ -226,14 +232,15 @@ func (pb *PageBuilder) Defragment(pageSize, reservedPerPage uint32) error {
 		cells[i] = buf
 	}
 
-	// Zero out the cell content area (everything after cellPtrEnd).
+	usable := uint32(len(pb.raw)) - reservedPerPage
+	// Zero out the usable cell content area (preserving reserved trailer bytes).
 	cellPtrEnd := int(pb.cellPtrStart) + int(pb.cellCount)*2
-	for j := cellPtrEnd; j < len(pb.raw); j++ {
+	for j := cellPtrEnd; j < int(usable); j++ {
 		pb.raw[j] = 0
 	}
 
-	// Rewrite cells from the high end downward.
-	contentStart := uint32(len(pb.raw))
+	// Rewrite cells from the high end of the usable region downward.
+	contentStart := usable
 	for i := int(pb.cellCount) - 1; i >= 0; i-- {
 		contentStart -= uint32(len(cells[i]))
 		copy(pb.raw[contentStart:contentStart+uint32(len(cells[i]))], cells[i])

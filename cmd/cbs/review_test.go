@@ -3,6 +3,9 @@ package main
 import (
 	"context"
 	"database/sql"
+	"io"
+	"os"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -55,4 +58,70 @@ func TestCBSCLI_ReviewHelpers(t *testing.T) {
 	comps, _ = c.Do([]rune(".help x"), len([]rune(".help x")))
 	require.Nil(t, comps)
 	require.Nil(t, (&sqlCompleter{}).schemaObjectCandidates())
+}
+
+func TestCBSCLI_Batch4Review(t *testing.T) {
+	// normalizeREPLDSN defaults to mode=rwc, preserves explicit mode=rw, and leaves daemon DSNs untouched.
+	daemonDSN := "s3:///tmp/c?db=app.db&daemon=/tmp/cache"
+	require.Equal(t, daemonDSN, normalizeREPLDSN(daemonDSN))
+	require.Equal(t, "s3:///tmp/c?db=app.db&mode=rwc", normalizeREPLDSN("s3:///tmp/c?db=app.db"))
+	require.Equal(t, "s3:///tmp/c?db=app.db&mode=rw", normalizeREPLDSN("s3:///tmp/c?db=app.db&mode=rw"))
+	require.Equal(t, "/tmp/app.db?mode=rwc", normalizeREPLDSN("/tmp/app.db"))
+
+	// runDaemonCommand rejects out-of-range ports.
+	for _, badPort := range []string{"-1", "65536"} {
+		cmd := newCommand()
+		cmd.Writer = io.Discard
+		cmd.ErrWriter = io.Discard
+		err := cmd.Run(context.Background(), []string{"cbs", "daemon", "--port", badPort})
+		require.ErrorContains(t, err, "invalid port")
+	}
+
+	// scanSQL ignores comment/whitespace-only trailing fragments and marks blank/comment-only non-pending.
+	stmts, complete, pending := scanSQL("SELECT 1; -- trailing comment")
+	require.Len(t, stmts, 1)
+	require.True(t, complete)
+	require.False(t, pending)
+
+	stmts, complete, pending = scanSQL("-- only comment")
+	require.Empty(t, stmts)
+	require.False(t, complete)
+	require.False(t, pending)
+
+	stmts, complete, pending = scanSQL("SELECT 1;")
+	require.Len(t, stmts, 1)
+	require.True(t, complete)
+	require.False(t, pending)
+
+	// Parameterized .schema / .indexes and runScanner prompts.
+	db, err := sql.Open("sqlite", ":memory:")
+	require.NoError(t, err)
+	defer db.Close()
+	_, err = db.ExecContext(context.Background(), `CREATE TABLE "my-tbl" (id INT)`)
+	require.NoError(t, err)
+	_, err = db.ExecContext(context.Background(), `CREATE INDEX "idx-my" ON "my-tbl"(id)`)
+	require.NoError(t, err)
+
+	origIn, origOut := os.Stdin, os.Stdout
+	inR, inW, err := os.Pipe()
+	require.NoError(t, err)
+	outR, outW, err := os.Pipe()
+	require.NoError(t, err)
+	os.Stdin, os.Stdout = inR, outW
+	defer func() {
+		os.Stdin, os.Stdout = origIn, origOut
+	}()
+
+	_, err = inW.WriteString("\n-- comment\nSELECT\n1;\n.schema my-tbl\n.indexes my-tbl\n.quit\n")
+	require.NoError(t, err)
+	require.NoError(t, inW.Close())
+
+	(&repl{db: db}).runScanner()
+	require.NoError(t, outW.Close())
+	outBytes, err := io.ReadAll(outR)
+	require.NoError(t, err)
+	out := string(outBytes)
+	require.True(t, strings.Contains(out, "  ...> "), out)
+	require.True(t, strings.Contains(out, "my-tbl"), out)
+	require.True(t, strings.Contains(out, "idx-my"), out)
 }

@@ -19,7 +19,7 @@ import (
 // iteration count for stable comparisons across runs.
 func BenchmarkInsert_FsContainer_Single(b *testing.B) {
 	dir := b.TempDir()
-	dsn := cbsDSN(dir, "rw", "app.db")
+	dsn := cbsDSN(dir, "rwc", "app.db")
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		b.Fatal(err)
@@ -51,7 +51,7 @@ func BenchmarkInsert_FsContainer_Single(b *testing.B) {
 // with a warm cache: build N rows once, then loop SELECT.
 func BenchmarkSelect_FsContainer_FullScan(b *testing.B) {
 	dir := b.TempDir()
-	dsn := cbsDSN(dir, "rw", "app.db")
+	dsn := cbsDSN(dir, "rwc", "app.db")
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		b.Fatal(err)
@@ -100,10 +100,10 @@ func BenchmarkSelect_FsContainer_FullScan(b *testing.B) {
 // container. Reports inserts/sec across both writers.
 func BenchmarkInsert_FsContainer_TwoWriters(b *testing.B) {
 	dir := b.TempDir()
-	dbA, _ := sql.Open("sqlite", cbsDSN(dir, "rw", "a.db"))
+	dbA, _ := sql.Open("sqlite", cbsDSN(dir, "rwc", "a.db"))
 	dbA.SetMaxOpenConns(1)
 	defer dbA.Close()
-	dbB, _ := sql.Open("sqlite", cbsDSN(dir, "rw", "b.db"))
+	dbB, _ := sql.Open("sqlite", cbsDSN(dir, "rwc", "b.db"))
 	dbB.SetMaxOpenConns(1)
 	defer dbB.Close()
 

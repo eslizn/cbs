@@ -5,8 +5,10 @@ import (
 	"database/sql"
 	"fmt"
 	"os"
+	"os/signal"
 	"strconv"
 	"strings"
+	"syscall"
 
 	daemonapp "github.com/eslizn/cbs/internal/daemon"
 	cli "github.com/urfave/cli/v3"
@@ -36,6 +38,7 @@ func newCommand() *cli.Command {
 					&cli.IntFlag{Name: "port", Aliases: []string{"p"}, Value: 0, Usage: "TCP port; 0 selects the first available port in 22002-23001"},
 					&cli.StringFlag{Name: "cachesize", Aliases: []string{"c"}, Value: "1G", Usage: "maximum shared cache size, for example 1G or 512M"},
 					&cli.StringFlag{Name: "cache-dir", Aliases: []string{"d"}, Value: daemonapp.DefaultCacheDirectory(), Usage: "shared cache directory"},
+					&cli.StringFlag{Name: "block-size", Aliases: []string{"b"}, Value: "", Usage: "cache block size, for example 4M or 64K (empty auto-adopts from first container, default 4M)"},
 					&cli.StringFlag{Name: "fs-root", Value: "", Usage: "allowed root directory for storage=fs containers (empty disables storage=fs)"},
 				},
 				Action: runDaemonCommand,
@@ -54,36 +57,45 @@ func quietUsageError(_ context.Context, _ *cli.Command, err error, _ bool) error
 	return err
 }
 
-func runDaemonCommand(_ context.Context, cmd *cli.Command) error {
+func runDaemonCommand(ctx context.Context, cmd *cli.Command) error {
 	if cmd.NArg() != 0 {
 		return fmt.Errorf("daemon cache directory must be provided with --cache-dir/-d")
 	}
+	port := cmd.Int("port")
+	if port < 0 || port > 65535 {
+		return fmt.Errorf("invalid port %d: must be between 0 and 65535", port)
+	}
 	args := []string{
 		"-addr", cmd.String("addr"),
-		"-port", strconv.Itoa(cmd.Int("port")),
+		"-port", strconv.Itoa(port),
 		"-cachesize", cmd.String("cachesize"),
 		"-cache-dir", cmd.String("cache-dir"),
 		"-log-level", cmd.String("log-level"),
 	}
+	if bs := cmd.String("block-size"); bs != "" {
+		args = append(args, "-block-size", bs)
+	}
 	if fsRoot := cmd.String("fs-root"); fsRoot != "" {
 		args = append(args, "-fs-root", fsRoot)
 	}
-	return daemonapp.Run(args, cmd.Root().ErrWriter)
+	sigCtx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return daemonapp.RunContext(sigCtx, args, cmd.Root().ErrWriter)
 }
 
 func normalizeREPLDSN(dsn string) string {
 	// URI schemes (s3://, tcb://, gcs://, azure://, file:...) and local paths
 	// that already carry query parameters must not be re-percent-encoded.
 	if strings.Contains(dsn, "://") || strings.HasPrefix(dsn, "file:") || strings.Contains(dsn, "?") {
-		if !hasQueryParam(dsn, "mode") {
+		if !hasQueryParam(dsn, "mode") && !hasQueryParam(dsn, "daemon") {
 			if strings.Contains(dsn, "?") {
-				return dsn + "&mode=rw"
+				return dsn + "&mode=rwc"
 			}
-			return dsn + "?mode=rw"
+			return dsn + "?mode=rwc"
 		}
 		return dsn
 	}
-	return encodePath(dsn) + "?mode=rw"
+	return encodePath(dsn) + "?mode=rwc"
 }
 
 func hasQueryParam(dsn, key string) bool {

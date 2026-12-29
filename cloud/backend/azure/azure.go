@@ -55,8 +55,8 @@ func New(cfg Config) (*Backend, error) {
 		return nil, errors.New("azure backend: Container is required")
 	}
 
-	prefix := cfg.KeyPrefix
-	if prefix != "" && !strings.HasSuffix(prefix, "/") {
+	prefix := strings.Trim(cfg.KeyPrefix, "/")
+	if prefix != "" {
 		prefix += "/"
 	}
 
@@ -280,6 +280,9 @@ func (b *Backend) Get(ctx context.Context, key string) (*backend.Object, error) 
 
 // GetIfNoneMatch retrieves an object only if its ETag differs from ifNoneMatch.
 func (b *Backend) GetIfNoneMatch(ctx context.Context, key string, ifNoneMatch backend.ETag) (*backend.Object, error) {
+	if ifNoneMatch == backend.ETagAny {
+		return b.Get(ctx, key)
+	}
 	if err := validateKey(key); err != nil {
 		return nil, err
 	}
@@ -338,12 +341,19 @@ func (b *Backend) GetIfNoneMatch(ctx context.Context, key string, ifNoneMatch ba
 	}, nil
 }
 
+func readAzureBody(body io.Reader) ([]byte, error) {
+	if body == nil {
+		return nil, nil
+	}
+	return io.ReadAll(body)
+}
+
 // Put uploads an object.
 func (b *Backend) Put(ctx context.Context, key string, body io.Reader, opts backend.PutOptions) (backend.ETag, error) {
 	if err := validateKey(key); err != nil {
 		return "", err
 	}
-	data, err := io.ReadAll(body)
+	data, err := readAzureBody(body)
 	if err != nil {
 		return "", err
 	}
@@ -375,7 +385,7 @@ func (b *Backend) PutIfMatch(ctx context.Context, key string, body io.Reader, op
 	if err := validateKey(key); err != nil {
 		return "", err
 	}
-	data, err := io.ReadAll(body)
+	data, err := readAzureBody(body)
 	if err != nil {
 		return "", err
 	}

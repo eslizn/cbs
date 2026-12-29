@@ -219,6 +219,9 @@ func CleanupStrayBlocks(ctx context.Context, b backend.Backend,
 				live[id.String()] = struct{}{}
 			}
 		}
+		for _, gc := range ref.DelBlocks {
+			live[gc.BlockID.String()] = struct{}{}
+		}
 	}
 	var first error
 	for _, b0 := range state.BlocksUploaded {

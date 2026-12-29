@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql/driver"
 	"fmt"
+	"math"
 	"reflect"
 	"strconv"
 	"strings"
@@ -159,7 +160,7 @@ func buildPlan(mainPgr pager.Pager, attached map[string]*attachedDB, a *analyzer
 			return nil, err
 		}
 		idx := 0
-		joined, err := buildFromItem(mainPgr, attached, a.JoinTree, a.Sources, a.ColumnOffsets, &idx, params, cteScans, limitIsSmall(a.Stmt.Limit))
+		joined, err := buildFromItem(mainPgr, attached, a.JoinTree, a.Sources, a.ColumnOffsets, &idx, params, cteScans, limitIsSmall(a.Stmt.Limit), a.Stmt.Where)
 		if err != nil {
 			return nil, err
 		}
@@ -200,64 +201,9 @@ func buildPlan(mainPgr pager.Pager, attached map[string]*attachedDB, a *analyzer
 		// full WHERE is still applied as a residual filter, so
 		// correctness does not depend on the module's acceptance.
 		if tbl.Virtual {
-			// Table-valued function: FROM func(arg1, arg2, ...). The
-			// argument expressions are evaluated once per statement
-			// execution here (OpenCursor is called per scan).
-			if len(tbl.FuncArgs) > 0 {
-				scan, err := buildVtabIterator(tbl, params, 0)
-				if err != nil {
-					return nil, err
-				}
-				it = scan
-				residualWhere = a.Stmt.Where
-				goto vtabDone
-			}
-			vt, ok := tbl.VirtualTbl.(vtab.Table)
-			if !ok || vt == nil {
-				return nil, fmt.Errorf("driver: virtual table %s has no module", tbl.Name)
-			}
-			scan := &exec.VtabScan{Table: tbl, Params: params}
-			if len(tbl.HiddenColumns) > 0 {
-				scan.MatchIndex = 0
-			}
-			// Offer constraints to BestIndex; modules that accept them and
-			// implement ConstrainedOpener build a pruned cursor.
-			var vtabInfo vtab.IndexInfo
-			useConstraints := false
-			if bi, ok := vt.(vtab.BestIndexer); ok && a.Stmt.Where != nil {
-				vtabInfo = collectVtabConstraints(tbl, a.Stmt.Where)
-				// Evaluate MATCH patterns now (params are bound at this
-				// point) and hand the text to the module.
-				if matches, err := evalVtabMatches(tbl, a.Stmt.Where, params); err != nil {
-					return nil, err
-				} else {
-					vtabInfo.Matches = matches
-				}
-				if err := bi.BestIndex(&vtabInfo); err != nil {
-					return nil, fmt.Errorf("driver: vtab best-index: %w", err)
-				}
-				for _, u := range vtabInfo.Used {
-					if u {
-						useConstraints = true
-						break
-					}
-				}
-				if vtabInfo.MatchUsed {
-					useConstraints = true
-				}
-			}
-			if co, ok := vt.(vtab.ConstrainedOpener); ok && useConstraints {
-				info := vtabInfo
-				scan.OpenCursor = func() (vtab.Cursor, error) {
-					return co.OpenWithConstraints(evalContextOrBackground(params), &info)
-				}
-			} else {
-				scan.OpenCursor = func() (vtab.Cursor, error) {
-					return vt.Open(evalContextOrBackground(params))
-				}
-			}
-			if analyzer.HasRowID(tbl) {
-				scan.ConfigureRowID(analyzer.RowIDAlias(tbl))
+			scan, err := buildVtabIterator(tbl, params, 0, a.Stmt.Where)
+			if err != nil {
+				return nil, err
 			}
 			it = scan
 			residualWhere = a.Stmt.Where
@@ -343,21 +289,11 @@ vtabDone:
 		// slots produced by the WindowSort chain above.
 		exprs := make([]exec.Eval, len(a.OutputCols))
 		for i, rc := range a.OutputCols {
-			if fc, ok := rc.Expr.(*ast.FuncCall); ok && fc.Over != nil {
-				slot := winSlot[fc]
-				exprs[i] = func(row *exec.Row, _ *exec.EvalContext) (format.Value, error) {
-					if row == nil || slot >= len(row.Values) {
-						return format.Value{Kind: format.ValueNull}, nil
-					}
-					return row.Values[slot], nil
-				}
-			} else {
-				ev, err := exec.Compile(rc.Expr)
-				if err != nil {
-					return nil, err
-				}
-				exprs[i] = ev
+			ev, err := exec.Compile(rewriteWindowExpr(rc.Expr, winSlot))
+			if err != nil {
+				return nil, err
 			}
+			exprs[i] = ev
 		}
 		// The outer ORDER BY applies AFTER the window computation (the
 		// window may reorder rows). The full row — source columns plus
@@ -366,7 +302,7 @@ vtabDone:
 		if len(a.Stmt.OrderBy) > 0 {
 			keys := make([]exec.SortKey, len(a.Stmt.OrderBy))
 			for i, ot := range a.Stmt.OrderBy {
-				ev, err := exec.Compile(ot.Expr)
+				ev, err := exec.Compile(rewriteWindowExpr(ot.Expr, winSlot))
 				if err != nil {
 					return nil, err
 				}
@@ -415,7 +351,9 @@ vtabDone:
 	}
 
 	if a.Stmt.Distinct {
-		it = exec.NewDistinct(it)
+		d := exec.NewDistinct(it)
+		d.SetCollations(analyzer.OutputCollations(a))
+		it = d
 	}
 
 	if len(a.Stmt.OrderBy) == 0 && params != nil && params.Runtime != nil {
@@ -539,18 +477,67 @@ func buildCteScans(mainPgr pager.Pager, attached map[string]*attachedDB, sources
 			if err != nil {
 				return nil, fmt.Errorf("driver: building recursive CTE anchor %s: %w", tbl.Name, err)
 			}
-			recPlan, err := buildPlan(mainPgr, attached, tbl.CTERecursiveAnalyzed, params, tbl)
+			recA := *tbl.CTERecursiveAnalyzed
+			termUnion := recA.Union
+			if termUnion != nil {
+				uCopy := *termUnion
+				uCopy.OrderBy = nil
+				uCopy.Limit = nil
+				uCopy.Offset = nil
+				recA.Union = &uCopy
+				recA.UnionOrderSlots = nil
+			}
+			recPlan, err := buildPlan(mainPgr, attached, &recA, params, tbl)
 			if err != nil {
 				return nil, fmt.Errorf("driver: building recursive CTE %s: %w", tbl.Name, err)
 			}
-			// UNION (distinct) recursion vs UNION ALL queue recursion;
-			// the recursive term's LIMIT caps total rows.
+			// UNION (distinct) recursion vs UNION ALL queue recursion.
 			dedup := !tbl.CTERecursiveAll
-			limit := int64(0)
-			if q, ok := tbl.CTERecursiveQuery.(*ast.UnionStmt); ok && q.Limit != nil {
-				limit = evalConstLimit(q.Limit, params)
+			rcs := exec.NewRecursiveCteScan(anchorPlan, recPlan, columnNames(tbl), dedup, 0, tblAffinities(tbl))
+			rcs.SetCollations(tblCollations(tbl))
+			if termUnion != nil && len(termUnion.OrderBy) == 0 && termUnion.Limit != nil && termUnion.Offset == nil {
+				lim, err := evalIntExpr(termUnion.Limit, params)
+				if err != nil {
+					return nil, err
+				}
+				rcs.SetLimit(lim, true)
+				out[i] = rcs
+				continue
 			}
-			out[i] = exec.NewRecursiveCteScan(anchorPlan, recPlan, columnNames(tbl), dedup, limit, tblAffinities(tbl))
+			var iter exec.Iterator = rcs
+			if termUnion != nil && len(termUnion.OrderBy) > 0 {
+				anchorMembers := tbl.CTEAnalyzed.UnionMembers
+				if len(anchorMembers) == 0 {
+					anchorMembers = []*analyzer.Analyzed{tbl.CTEAnalyzed}
+				}
+				keys := make([]exec.SortKey, len(termUnion.OrderBy))
+				for oi, ot := range termUnion.OrderBy {
+					slot := tbl.CTERecursiveAnalyzed.UnionOrderSlots[oi]
+					keys[oi] = exec.SortKey{
+						Eval:       columnValueEval(slot),
+						Desc:       ot.Desc,
+						NullsFirst: ot.NullsFirst,
+						NullsSet:   ot.NullsSet,
+						Collation:  resolveCompoundOrderCollation(ot.Expr, slot, anchorMembers),
+					}
+				}
+				iter = &exec.Sort{Child: iter, Keys: keys, Params: params}
+			}
+			if termUnion != nil && termUnion.Limit != nil {
+				lim, err := evalIntExpr(termUnion.Limit, params)
+				if err != nil {
+					return nil, err
+				}
+				var off int64
+				if termUnion.Offset != nil {
+					off, err = evalIntExpr(termUnion.Offset, params)
+					if err != nil {
+						return nil, err
+					}
+				}
+				iter = &exec.Limit{Child: iter, N: lim, Offset: off}
+			}
+			out[i] = iter
 			continue
 		}
 		plan, err := buildPlan(mainPgr, attached, tbl.CTEAnalyzed, params, nil)
@@ -562,17 +549,16 @@ func buildCteScans(mainPgr pager.Pager, attached map[string]*attachedDB, sources
 	return out, nil
 }
 
-// evalConstLimit evaluates a LIMIT expression that may reference params.
-func evalConstLimit(e ast.Expr, params *exec.EvalContext) int64 {
+func evalIntExpr(e ast.Expr, params *exec.EvalContext) (int64, error) {
 	ev, err := exec.Compile(e)
 	if err != nil {
-		return 0
+		return 0, err
 	}
 	v, err := ev(nil, params)
 	if err != nil {
-		return 0
+		return 0, err
 	}
-	return intOrZero(v)
+	return intOrZero(v), nil
 }
 
 // tblAffinities returns the CTE table's column affinities (typed from the
@@ -583,6 +569,14 @@ func tblAffinities(tbl *analyzer.Table) []value.Affinity {
 		affs[i] = value.Affinity(c.Affinity)
 	}
 	return affs
+}
+
+func tblCollations(tbl *analyzer.Table) []string {
+	colls := make([]string, len(tbl.Columns))
+	for i, c := range tbl.Columns {
+		colls[i] = c.Collation
+	}
+	return colls
 }
 
 func columnNames(tbl *analyzer.Table) []string {
@@ -606,8 +600,8 @@ func evalContextOrBackground(params *exec.EvalContext) context.Context {
 // per statement execution here — outside the cursor factory, which is
 // invoked on every Open — and the evaluated values are captured by the
 // closure. sourceIndex is the analyzer source index of tbl (used to
-// register FTS5 MATCH state).
-func buildVtabIterator(tbl *analyzer.Table, params *exec.EvalContext, sourceIndex int) (*exec.VtabScan, error) {
+// register FTS5 MATCH state and scope BestIndex constraints).
+func buildVtabIterator(tbl *analyzer.Table, params *exec.EvalContext, sourceIndex int, where ast.Expr) (*exec.VtabScan, error) {
 	scan := &exec.VtabScan{Table: tbl, Params: params}
 	if sourceIndex >= 0 && len(tbl.HiddenColumns) > 0 {
 		scan.MatchIndex = sourceIndex
@@ -645,8 +639,37 @@ func buildVtabIterator(tbl *analyzer.Table, params *exec.EvalContext, sourceInde
 		if !ok || vt == nil {
 			return nil, fmt.Errorf("driver: virtual table %s has no module", tbl.Name)
 		}
-		scan.OpenCursor = func() (vtab.Cursor, error) {
-			return vt.Open(evalContextOrBackground(params))
+		var vtabInfo vtab.IndexInfo
+		useConstraints := false
+		if bi, ok := vt.(vtab.BestIndexer); ok && where != nil {
+			vtabInfo = collectVtabConstraints(tbl, sourceIndex, where)
+			matches, err := evalVtabMatches(tbl, sourceIndex, where, params)
+			if err != nil {
+				return nil, err
+			}
+			vtabInfo.Matches = matches
+			if err := bi.BestIndex(&vtabInfo); err != nil {
+				return nil, fmt.Errorf("driver: vtab best-index: %w", err)
+			}
+			for _, u := range vtabInfo.Used {
+				if u {
+					useConstraints = true
+					break
+				}
+			}
+			if vtabInfo.MatchUsed {
+				useConstraints = true
+			}
+		}
+		if co, ok := vt.(vtab.ConstrainedOpener); ok && useConstraints {
+			info := vtabInfo
+			scan.OpenCursor = func() (vtab.Cursor, error) {
+				return co.OpenWithConstraints(evalContextOrBackground(params), &info)
+			}
+		} else {
+			scan.OpenCursor = func() (vtab.Cursor, error) {
+				return vt.Open(evalContextOrBackground(params))
+			}
 		}
 	}
 	if analyzer.HasRowID(tbl) {
@@ -655,28 +678,193 @@ func buildVtabIterator(tbl *analyzer.Table, params *exec.EvalContext, sourceInde
 	return scan, nil
 }
 
-// hasWindowCalls reports whether any projection expression is a window
-// function call.
-func hasWindowCalls(a *analyzer.Analyzed) bool {
+func collectWindowCalls(e ast.Expr, seen map[*ast.FuncCall]bool, dst *[]*ast.FuncCall) {
+	switch v := e.(type) {
+	case nil:
+		return
+	case *ast.FuncCall:
+		if v.Over != nil {
+			if !seen[v] {
+				seen[v] = true
+				*dst = append(*dst, v)
+			}
+			return
+		}
+		for _, a := range v.Args {
+			collectWindowCalls(a, seen, dst)
+		}
+		collectWindowCalls(v.Filter, seen, dst)
+		for _, ot := range v.OrderBy {
+			collectWindowCalls(ot.Expr, seen, dst)
+		}
+	case *ast.UnaryOp:
+		collectWindowCalls(v.Expr, seen, dst)
+	case *ast.BinaryOp:
+		collectWindowCalls(v.Left, seen, dst)
+		collectWindowCalls(v.Right, seen, dst)
+	case *ast.IsNullExpr:
+		collectWindowCalls(v.Expr, seen, dst)
+	case *ast.IsDistinctFromExpr:
+		collectWindowCalls(v.Left, seen, dst)
+		collectWindowCalls(v.Right, seen, dst)
+	case *ast.InListExpr:
+		collectWindowCalls(v.Expr, seen, dst)
+		for _, x := range v.Values {
+			collectWindowCalls(x, seen, dst)
+		}
+	case *ast.BetweenExpr:
+		collectWindowCalls(v.Expr, seen, dst)
+		collectWindowCalls(v.Lower, seen, dst)
+		collectWindowCalls(v.Upper, seen, dst)
+	case *ast.LikeExpr:
+		collectWindowCalls(v.Expr, seen, dst)
+		collectWindowCalls(v.Pattern, seen, dst)
+		collectWindowCalls(v.Escape, seen, dst)
+	case *ast.MatchExpr:
+		collectWindowCalls(v.Expr, seen, dst)
+		collectWindowCalls(v.Pattern, seen, dst)
+	case *ast.CaseExpr:
+		collectWindowCalls(v.CaseExpr, seen, dst)
+		for i := range v.Whens {
+			collectWindowCalls(v.Whens[i].When, seen, dst)
+			collectWindowCalls(v.Whens[i].Then, seen, dst)
+		}
+		collectWindowCalls(v.Else, seen, dst)
+	case *ast.CollateExpr:
+		collectWindowCalls(v.Expr, seen, dst)
+	case *ast.RowExpr:
+		for _, x := range v.Values {
+			collectWindowCalls(x, seen, dst)
+		}
+	case *ast.ParenExpr:
+		collectWindowCalls(v.Expr, seen, dst)
+	}
+}
+
+func collectAllWindowCalls(a *analyzer.Analyzed) []*ast.FuncCall {
+	seen := make(map[*ast.FuncCall]bool)
+	var out []*ast.FuncCall
 	for _, rc := range a.OutputCols {
-		if fc, ok := rc.Expr.(*ast.FuncCall); ok && fc.Over != nil {
-			return true
+		collectWindowCalls(rc.Expr, seen, &out)
+	}
+	if a.Stmt != nil {
+		for _, ot := range a.Stmt.OrderBy {
+			collectWindowCalls(ot.Expr, seen, &out)
 		}
 	}
-	return false
+	return out
+}
+
+func rewriteWindowExpr(e ast.Expr, winSlot map[*ast.FuncCall]int) ast.Expr {
+	if e == nil || len(winSlot) == 0 {
+		return e
+	}
+	switch v := e.(type) {
+	case *ast.FuncCall:
+		if slot, ok := winSlot[v]; ok {
+			return &ast.ColumnRef{Column: v.Name, Resolved: &ast.ResolvedColumn{SlotIndex: slot}}
+		}
+		clone := *v
+		clone.Args = make([]ast.Expr, len(v.Args))
+		for i, a := range v.Args {
+			clone.Args[i] = rewriteWindowExpr(a, winSlot)
+		}
+		clone.Filter = rewriteWindowExpr(v.Filter, winSlot)
+		return &clone
+	case *ast.UnaryOp:
+		clone := *v
+		clone.Expr = rewriteWindowExpr(v.Expr, winSlot)
+		return &clone
+	case *ast.BinaryOp:
+		clone := *v
+		clone.Left = rewriteWindowExpr(v.Left, winSlot)
+		clone.Right = rewriteWindowExpr(v.Right, winSlot)
+		return &clone
+	case *ast.IsNullExpr:
+		clone := *v
+		clone.Expr = rewriteWindowExpr(v.Expr, winSlot)
+		return &clone
+	case *ast.IsDistinctFromExpr:
+		clone := *v
+		clone.Left = rewriteWindowExpr(v.Left, winSlot)
+		clone.Right = rewriteWindowExpr(v.Right, winSlot)
+		return &clone
+	case *ast.InListExpr:
+		clone := *v
+		clone.Expr = rewriteWindowExpr(v.Expr, winSlot)
+		clone.Values = make([]ast.Expr, len(v.Values))
+		for i, x := range v.Values {
+			clone.Values[i] = rewriteWindowExpr(x, winSlot)
+		}
+		return &clone
+	case *ast.BetweenExpr:
+		clone := *v
+		clone.Expr = rewriteWindowExpr(v.Expr, winSlot)
+		clone.Lower = rewriteWindowExpr(v.Lower, winSlot)
+		clone.Upper = rewriteWindowExpr(v.Upper, winSlot)
+		return &clone
+	case *ast.LikeExpr:
+		clone := *v
+		clone.Expr = rewriteWindowExpr(v.Expr, winSlot)
+		clone.Pattern = rewriteWindowExpr(v.Pattern, winSlot)
+		clone.Escape = rewriteWindowExpr(v.Escape, winSlot)
+		return &clone
+	case *ast.MatchExpr:
+		clone := *v
+		clone.Expr = rewriteWindowExpr(v.Expr, winSlot)
+		clone.Pattern = rewriteWindowExpr(v.Pattern, winSlot)
+		return &clone
+	case *ast.CaseExpr:
+		clone := *v
+		clone.CaseExpr = rewriteWindowExpr(v.CaseExpr, winSlot)
+		clone.Whens = make([]ast.CaseWhen, len(v.Whens))
+		for i := range v.Whens {
+			clone.Whens[i] = ast.CaseWhen{
+				When: rewriteWindowExpr(v.Whens[i].When, winSlot),
+				Then: rewriteWindowExpr(v.Whens[i].Then, winSlot),
+			}
+		}
+		clone.Else = rewriteWindowExpr(v.Else, winSlot)
+		return &clone
+	case *ast.CollateExpr:
+		clone := *v
+		clone.Expr = rewriteWindowExpr(v.Expr, winSlot)
+		return &clone
+	case *ast.RowExpr:
+		clone := *v
+		clone.Values = make([]ast.Expr, len(v.Values))
+		for i, x := range v.Values {
+			clone.Values[i] = rewriteWindowExpr(x, winSlot)
+		}
+		return &clone
+	case *ast.ParenExpr:
+		clone := *v
+		clone.Expr = rewriteWindowExpr(v.Expr, winSlot)
+		return &clone
+	}
+	return e
+}
+
+func resolveExprCollations(exprs []ast.Expr, sources []*analyzer.Table) []string {
+	colls := make([]string, len(exprs))
+	for i, e := range exprs {
+		colls[i] = resolveCollation(e, sources)
+	}
+	return colls
+}
+
+// hasWindowCalls reports whether any projection or ORDER BY expression
+// contains a window function call.
+func hasWindowCalls(a *analyzer.Analyzed) bool {
+	return len(collectAllWindowCalls(a)) > 0
 }
 
 // buildWindowChains appends one WindowSort per distinct OVER clause over
 // the child iterator and returns the new iterator plus the column slot
 // of each window FuncCall in the resulting row layout.
 func buildWindowChains(child exec.Iterator, a *analyzer.Analyzed, params *exec.EvalContext) (exec.Iterator, map[*ast.FuncCall]int, error) {
-	var winCalls []*ast.FuncCall
+	winCalls := collectAllWindowCalls(a)
 	winSlot := make(map[*ast.FuncCall]int)
-	for _, rc := range a.OutputCols {
-		if fc, ok := rc.Expr.(*ast.FuncCall); ok && fc.Over != nil {
-			winCalls = append(winCalls, fc)
-		}
-	}
 	it := child
 	if len(winCalls) == 0 {
 		return it, winSlot, nil
@@ -707,6 +895,7 @@ func buildWindowChains(child exec.Iterator, a *analyzer.Analyzed, params *exec.E
 			winSlot[fc] = slot + i
 		}
 		ws := exec.NewWindowSort(it, g.over, funcs, params)
+		ws.SetPartitionCollations(resolveExprCollations(g.over.PartitionBy, a.Sources))
 		ws.SetOrderCollations(resolveOrderCollations(g.over.OrderBy, a.Sources))
 		it = ws
 		slot += len(g.calls)
@@ -720,10 +909,22 @@ func buildWindowChains(child exec.Iterator, a *analyzer.Analyzed, params *exec.E
 // applied to the whole result.
 func buildCompoundPlan(mainPgr pager.Pager, attached map[string]*attachedDB, a *analyzer.Analyzed, params *exec.EvalContext, exclude *analyzer.Table) (exec.Iterator, error) {
 	u := a.Union
+	hasLimit := u.Limit != nil
+	var limV format.Value
+	if hasLimit {
+		limEval, err := exec.Compile(u.Limit)
+		if err != nil {
+			return nil, err
+		}
+		limV, err = limEval(nil, params)
+		if err != nil {
+			return nil, err
+		}
+	}
 	// SQLite 3.54.0+: a UNION chain with LIMIT 1 (and no ORDER BY / OFFSET)
 	// can stream as UNION ALL because at most one row is returned.
 	unionLimitOne := false
-	if len(u.OrderBy) == 0 && u.Limit != nil && u.Offset == nil {
+	if len(u.OrderBy) == 0 && hasLimit && u.Offset == nil && limV.Kind == format.ValueInt && limV.Int == 1 {
 		allUnion := len(a.UnionOps) > 0
 		for _, op := range a.UnionOps {
 			if op != "UNION" && op != "UNION ALL" {
@@ -731,13 +932,7 @@ func buildCompoundPlan(mainPgr pager.Pager, attached map[string]*attachedDB, a *
 				break
 			}
 		}
-		if allUnion {
-			if limEval, err := exec.Compile(u.Limit); err == nil {
-				if limV, err := limEval(nil, params); err == nil && limV.Kind == format.ValueInt && limV.Int == 1 {
-					unionLimitOne = true
-				}
-			}
-		}
+		unionLimitOne = allUnion
 	}
 
 	var it exec.Iterator
@@ -758,6 +953,7 @@ func buildCompoundPlan(mainPgr pager.Pager, attached map[string]*attachedDB, a *
 			} else {
 				uOp := exec.NewUnionAll(it, mplan, true)
 				uOp.SetAffinities(a.UnionAffinities)
+				uOp.SetCollations(a.UnionCollations)
 				it = uOp
 			}
 		case "UNION ALL":
@@ -765,10 +961,12 @@ func buildCompoundPlan(mainPgr pager.Pager, attached map[string]*attachedDB, a *
 		case "INTERSECT":
 			so := exec.NewSetOp(it, mplan, exec.SetOpIntersect)
 			so.SetAffinities(a.UnionAffinities)
+			so.SetCollations(a.UnionCollations)
 			it = so
 		case "EXCEPT":
 			so := exec.NewSetOp(it, mplan, exec.SetOpExcept)
 			so.SetAffinities(a.UnionAffinities)
+			so.SetCollations(a.UnionCollations)
 			it = so
 		default:
 			return nil, fmt.Errorf("driver: unknown compound operator %q", op)
@@ -802,15 +1000,7 @@ func buildCompoundPlan(mainPgr pager.Pager, attached map[string]*attachedDB, a *
 		}
 		it = &exec.Sort{Child: it, Keys: keys, Params: params}
 	}
-	if u.Limit != nil {
-		limEval, err := exec.Compile(u.Limit)
-		if err != nil {
-			return nil, err
-		}
-		limV, err := limEval(nil, params)
-		if err != nil {
-			return nil, err
-		}
+	if hasLimit {
 		var off int64
 		if u.Offset != nil {
 			offEval, err := exec.Compile(u.Offset)
@@ -858,7 +1048,7 @@ func buildValuesScan(tbl *analyzer.Table, params *exec.EvalContext) (exec.Iterat
 	return exec.NewValuesScan(rows, colNames), nil
 }
 
-func buildFromItem(mainPgr pager.Pager, attached map[string]*attachedDB, fi ast.FromItem, tables []*analyzer.Table, offsets []int, idx *int, params *exec.EvalContext, cteScans []exec.Iterator, preferIndexJoin bool) (exec.Iterator, error) {
+func buildFromItem(mainPgr pager.Pager, attached map[string]*attachedDB, fi ast.FromItem, tables []*analyzer.Table, offsets []int, idx *int, params *exec.EvalContext, cteScans []exec.Iterator, preferIndexJoin bool, where ast.Expr) (exec.Iterator, error) {
 	switch v := fi.(type) {
 	case *ast.SubqueryRef:
 		tbl := tables[*idx]
@@ -894,7 +1084,7 @@ func buildFromItem(mainPgr pager.Pager, attached map[string]*attachedDB, fi ast.
 		// table-valued functions) scan through the module cursor instead
 		// of a disk-backed B-Tree.
 		if tbl.Virtual {
-			return buildVtabIterator(tbl, params, pos)
+			return buildVtabIterator(tbl, params, pos, where)
 		}
 		colNames := make([]string, len(tbl.Columns))
 		for i, c := range tbl.Columns {
@@ -920,9 +1110,15 @@ func buildFromItem(mainPgr pager.Pager, attached map[string]*attachedDB, fi ast.
 		if v.Type == ast.JoinRight {
 			physLeft, physRight = v.Right, v.Left
 		}
+		leftWhere, rightWhere := where, where
+		if v.Type == ast.JoinLeft || v.Type == ast.JoinRight {
+			rightWhere = nil
+		} else if v.Type == ast.JoinFull {
+			leftWhere, rightWhere = nil, nil
+		}
 
 		leftStart := *idx
-		leftIt, err := buildFromItem(mainPgr, attached, physLeft, tables, offsets, idx, params, cteScans, preferIndexJoin)
+		leftIt, err := buildFromItem(mainPgr, attached, physLeft, tables, offsets, idx, params, cteScans, preferIndexJoin, leftWhere)
 		if err != nil {
 			return nil, err
 		}
@@ -942,36 +1138,38 @@ func buildFromItem(mainPgr pager.Pager, attached map[string]*attachedDB, fi ast.
 			}
 		}
 
-		// 1. Try HashJoin for a bounded main-database equi-join.  File-backed
+		// 1. Try HashJoin for a bounded regular-table equi-join.  File-backed
 		// statements now hold a stable WAL snapshot, so repeated build-side
 		// reads are no longer subject to a live WAL refresh.  Keep the
 		// file-backed case bounded because HashJoin has no spill path yet.
 		isInnerJoin := v.Type == ast.JoinInner
-		if rightIt == nil && isInnerJoin && v.On != nil && rightStart < len(offsets) {
+		if rightIt == nil && isInnerJoin && v.On != nil && rightStart < len(offsets) && leftStart < len(tables) && rightStart < len(tables) {
 			lBase := offsets[leftStart]
 			rBase := offsets[rightStart]
 			if lKeys, rKeys, can := exec.CanHashJoin(v.On, lBase, rBase); can {
-				lTable, leftIsMain := physLeft.(*ast.TableRef)
-				rTable, rightIsMain := physRight.(*ast.TableRef)
-				if leftIsMain && rightIsMain && isMainTableRef(lTable) && isMainTableRef(rTable) && hashJoinFitsMemory(mainPgr) {
-					rightIt, err := buildFromItem(mainPgr, attached, physRight, tables, offsets, idx, params, cteScans, preferIndexJoin)
+				_, leftIsTable := physLeft.(*ast.TableRef)
+				_, rightIsTable := physRight.(*ast.TableRef)
+				if leftIsTable && rightIsTable && isRegularTable(tables[leftStart]) && isRegularTable(tables[rightStart]) && hashJoinFitsMemory(pagerForTable(tables[rightStart], mainPgr, attached)) {
+					rightIt, err := buildFromItem(mainPgr, attached, physRight, tables, offsets, idx, params, cteScans, preferIndexJoin, rightWhere)
 					if err != nil {
 						return nil, err
 					}
-					return exec.NewHashJoin(leftIt, rightIt, lKeys, rKeys), nil
+					hj := exec.NewHashJoin(leftIt, rightIt, lKeys, rKeys)
+					hj.SetKeyAffinities(exec.HashJoinKeyAffinities(v.On))
+					return hj, nil
 				}
 			}
 		}
 
-		// Large main-database equi-joins without a usable index take the
+		// Large regular-table equi-joins without a usable index take the
 		// external sort/merge path below.  It bounds build memory by using the
 		// existing spilling Sort operator instead of retaining all right rows.
 		mergeLeftKey, mergeRightKey := -1, -1
-		if v.Type == ast.JoinInner && v.On != nil && rightStart < len(offsets) {
+		if v.Type == ast.JoinInner && v.On != nil && rightStart < len(offsets) && leftStart < len(tables) && rightStart < len(tables) {
 			if lKeys, rKeys, can := exec.CanHashJoin(v.On, offsets[leftStart], offsets[rightStart]); can && len(lKeys) == 1 {
-				lTable, leftIsMain := physLeft.(*ast.TableRef)
-				rTable, rightIsMain := physRight.(*ast.TableRef)
-				if leftIsMain && rightIsMain && isMainTableRef(lTable) && isMainTableRef(rTable) && !hashJoinFitsMemory(mainPgr) {
+				_, leftIsTable := physLeft.(*ast.TableRef)
+				_, rightIsTable := physRight.(*ast.TableRef)
+				if leftIsTable && rightIsTable && isRegularTable(tables[leftStart]) && isRegularTable(tables[rightStart]) && !hashJoinFitsMemory(pagerForTable(tables[rightStart], mainPgr, attached)) {
 					mergeLeftKey, mergeRightKey = lKeys[0], rKeys[0]
 				}
 			}
@@ -993,17 +1191,23 @@ func buildFromItem(mainPgr pager.Pager, attached map[string]*attachedDB, fi ast.
 			}
 		}
 		if rightIt == nil && mergeLeftKey >= 0 {
-			rightIt, err = buildFromItem(mainPgr, attached, physRight, tables, offsets, idx, params, cteScans, preferIndexJoin)
+			rightIt, err = buildFromItem(mainPgr, attached, physRight, tables, offsets, idx, params, cteScans, preferIndexJoin, rightWhere)
 			if err != nil {
 				return nil, err
 			}
-			leftSort := &exec.Sort{Child: leftIt, Keys: []exec.SortKey{{Eval: columnValueEval(mergeLeftKey)}}, Params: params}
-			rightSort := &exec.Sort{Child: rightIt, Keys: []exec.SortKey{{Eval: columnValueEval(mergeRightKey)}}, Params: params}
-			return exec.NewMergeJoin(leftSort, rightSort, mergeLeftKey, mergeRightKey), nil
+			aff := value.AffinityNone
+			if affs := exec.HashJoinKeyAffinities(v.On); len(affs) > 0 {
+				aff = affs[0]
+			}
+			leftSort := &exec.Sort{Child: leftIt, Keys: []exec.SortKey{{Eval: columnValueEvalWithAffinity(mergeLeftKey, aff)}}, Params: params}
+			rightSort := &exec.Sort{Child: rightIt, Keys: []exec.SortKey{{Eval: columnValueEvalWithAffinity(mergeRightKey, aff)}}, Params: params}
+			mj := exec.NewMergeJoin(leftSort, rightSort, mergeLeftKey, mergeRightKey)
+			mj.SetKeyAffinity(aff)
+			return mj, nil
 		}
 		// 3. Fall back to full table scan on right side.
 		if rightIt == nil {
-			rightIt, err = buildFromItem(mainPgr, attached, physRight, tables, offsets, idx, params, cteScans, preferIndexJoin)
+			rightIt, err = buildFromItem(mainPgr, attached, physRight, tables, offsets, idx, params, cteScans, preferIndexJoin, rightWhere)
 			if err != nil {
 				return nil, err
 			}
@@ -1017,7 +1221,7 @@ func buildFromItem(mainPgr pager.Pager, attached map[string]*attachedDB, fi ast.
 		leftOuter := v.Type == ast.JoinLeft || v.Type == ast.JoinRight || fullOuter
 		return exec.NewNestedLoopJoin(leftIt, rightIt, pred, leftOuter, fullOuter, params), nil
 	case *ast.ParenJoinRef:
-		return buildFromItem(mainPgr, attached, v.Inner, tables, offsets, idx, params, cteScans, preferIndexJoin)
+		return buildFromItem(mainPgr, attached, v.Inner, tables, offsets, idx, params, cteScans, preferIndexJoin, where)
 	}
 	return nil, fmt.Errorf("driver: unsupported FromItem %T", fi)
 }
@@ -1031,11 +1235,19 @@ func limitIsSmall(e ast.Expr) bool {
 }
 
 func columnValueEval(index int) exec.Eval {
+	return columnValueEvalWithAffinity(index, value.AffinityNone)
+}
+
+func columnValueEvalWithAffinity(index int, aff value.Affinity) exec.Eval {
 	return func(row *exec.Row, _ *exec.EvalContext) (format.Value, error) {
 		if index < 0 || index >= len(row.Values) {
 			return format.Value{Kind: format.ValueNull}, nil
 		}
-		return row.Values[index], nil
+		v := row.Values[index]
+		if aff != value.AffinityNone && aff != value.AffinityBlob {
+			v = value.ApplyAffinity(v, aff)
+		}
+		return v, nil
 	}
 }
 
@@ -1054,8 +1266,8 @@ func hashJoinFitsMemory(pgr pager.Pager) bool {
 	return uint64(pages)*uint64(pgr.PageSize()) <= maxFileHashJoinBytes
 }
 
-func isMainTableRef(table *ast.TableRef) bool {
-	return table.Schema == "" || strings.EqualFold(table.Schema, "main")
+func isRegularTable(tbl *analyzer.Table) bool {
+	return tbl != nil && !tbl.Virtual && tbl.CTEQuery == nil && len(tbl.Values) == 0 && tbl.RootPage != 0
 }
 
 // chooseInnerIndexJoin looks for an equality-prefix on the inner table's
@@ -1442,6 +1654,10 @@ func exprStructurallyEqual(a, b ast.Expr) bool {
 		if !ok {
 			return false
 		}
+		if (left.Resolved != nil && (left.Resolved.Outer || left.Resolved.TableIndex != 0)) ||
+			(right.Resolved != nil && (right.Resolved.Outer || right.Resolved.TableIndex != 0)) {
+			return false
+		}
 		return strings.EqualFold(left.Column, right.Column)
 	case *ast.Literal:
 		right, ok := b.(*ast.Literal)
@@ -1606,7 +1822,7 @@ func buildAggPipeline(child exec.Iterator, a *analyzer.Analyzed, params *exec.Ev
 		if idx, ok := aggIndex[fc]; ok {
 			return idx, nil
 		}
-		spec, err := makeAggSpec(fc)
+		spec, err := makeAggSpec(fc, a.Sources)
 		if err != nil {
 			return 0, err
 		}
@@ -1773,7 +1989,7 @@ func buildAggPipeline(child exec.Iterator, a *analyzer.Analyzed, params *exec.Ev
 }
 
 // makeAggSpec turns an aggregate FuncCall into the exec-layer spec.
-func makeAggSpec(fc *ast.FuncCall) (exec.AggSpec, error) {
+func makeAggSpec(fc *ast.FuncCall, sources []*analyzer.Table) (exec.AggSpec, error) {
 	var filterEval exec.Eval
 	if fc.Filter != nil {
 		var err error
@@ -1849,6 +2065,9 @@ func makeAggSpec(fc *ast.FuncCall) (exec.AggSpec, error) {
 			}
 			spec.OrderBy = append(spec.OrderBy, ke)
 			spec.OrderDesc = append(spec.OrderDesc, ot.Desc)
+			spec.OrderNullsFirst = append(spec.OrderNullsFirst, ot.NullsFirst)
+			spec.OrderNullsSet = append(spec.OrderNullsSet, ot.NullsSet)
+			spec.OrderCollations = append(spec.OrderCollations, resolveCollation(ot.Expr, sources))
 		}
 		return spec, nil
 	}
@@ -2430,14 +2649,28 @@ func walkPrepareExists(e ast.Expr, cat *analyzer.Catalog, mainPgr pager.Pager, a
 			clone.Distinct = false
 			q = &clone
 		}
-		subPlan, err := prepareSubqueryPlan(q, &v.Analyzed, "IN", cat, mainPgr, attached, params, outer)
+		analyzedPtr := &v.Analyzed
+		if q != v.Query {
+			var localAnalyzed any
+			analyzedPtr = &localAnalyzed
+		}
+		subPlan, err := prepareSubqueryPlan(q, analyzedPtr, "IN", cat, mainPgr, attached, params, outer)
 		if err != nil {
 			return err
 		}
 		if subPlan.Schema() == nil || len(subPlan.Schema().Names) != 1 {
 			return fmt.Errorf("sub-select returns %d columns - expected 1", subPlanSchemaLen(subPlan))
 		}
-		v.Eval = exec.CompileInSubqueryEval(v.Expr, subPlan, v.Not)
+		subA := (*analyzedPtr).(*analyzer.Analyzed)
+		subAff := value.AffinityNone
+		if affs := analyzer.ColumnAffinities(subA); len(affs) > 0 {
+			subAff = value.Affinity(affs[0])
+		}
+		subColl := ""
+		if colls := analyzer.OutputCollations(subA); len(colls) > 0 {
+			subColl = colls[0]
+		}
+		v.Eval = exec.CompileInSubqueryEvalWithSemantics(v.Expr, subPlan, v.Not, subAff, subColl)
 		return nil
 	case *ast.UnaryOp:
 		return walkPrepareExists(v.Expr, cat, mainPgr, attached, params, outer)
@@ -2592,7 +2825,7 @@ func overClausesEqual(a, b *ast.OverClause) bool {
 	for i := range a.OrderBy {
 		oa := a.OrderBy[i]
 		ob := b.OrderBy[i]
-		if oa.Desc != ob.Desc {
+		if oa.Desc != ob.Desc || oa.NullsFirst != ob.NullsFirst || oa.NullsSet != ob.NullsSet {
 			return false
 		}
 		if !exprsEqual(oa.Expr, ob.Expr) {
@@ -2641,7 +2874,7 @@ func exprsEqual(a, b ast.Expr) bool {
 // `col = const` / `col IS const` / `col <op> const` terms for the
 // virtual table's BestIndex hook. Only single-column references to the
 // vtab's own columns with constant right sides are offered.
-func collectVtabConstraints(tbl *analyzer.Table, where ast.Expr) vtab.IndexInfo {
+func collectVtabConstraints(tbl *analyzer.Table, sourceIndex int, where ast.Expr) vtab.IndexInfo {
 	info := vtab.IndexInfo{}
 	colIdx := make(map[string]int, len(tbl.Columns))
 	for i, c := range tbl.Columns {
@@ -2654,7 +2887,7 @@ func collectVtabConstraints(tbl *analyzer.Table, where ast.Expr) vtab.IndexInfo 
 			switch v.Op {
 			case "=", "==", "IS", "<", "<=", ">", ">=":
 				cr, ok := v.Left.(*ast.ColumnRef)
-				if !ok || cr.Resolved == nil {
+				if !ok || cr.Resolved == nil || cr.Resolved.Outer || cr.Resolved.TableIndex != sourceIndex {
 					return
 				}
 				idx, ok := colIdx[strings.ToLower(cr.Column)]
@@ -2694,7 +2927,7 @@ func collectVtabConstraints(tbl *analyzer.Table, where ast.Expr) vtab.IndexInfo 
 // parameters at prepare time (SQLite evaluates FTS MATCH arguments when
 // the statement is prepared). Column is -1 for a table-name MATCH (the
 // hidden cursor-id column) and the declared column index otherwise.
-func evalVtabMatches(tbl *analyzer.Table, where ast.Expr, params *exec.EvalContext) ([]vtab.MatchConstraint, error) {
+func evalVtabMatches(tbl *analyzer.Table, sourceIndex int, where ast.Expr, params *exec.EvalContext) ([]vtab.MatchConstraint, error) {
 	var matches []vtab.MatchConstraint
 	var walk func(e ast.Expr) error
 	walk = func(e ast.Expr) error {
@@ -2708,7 +2941,7 @@ func evalVtabMatches(tbl *analyzer.Table, where ast.Expr, params *exec.EvalConte
 				}
 				expr = pe.Expr
 			}
-			if cr, ok := expr.(*ast.ColumnRef); ok && cr.Resolved != nil && cr.Resolved.TableIndex == 0 {
+			if cr, ok := expr.(*ast.ColumnRef); ok && cr.Resolved != nil && !cr.Resolved.Outer && cr.Resolved.TableIndex == sourceIndex {
 				col := -1
 				if cr.Resolved.ColIndex >= 0 && cr.Resolved.ColIndex < len(tbl.Columns) {
 					col = cr.Resolved.ColIndex
@@ -2837,10 +3070,14 @@ func constWhereBool(e ast.Expr) (val bool, ok bool) {
 		return false, false
 	}
 	switch lit.Kind {
+	case ast.LitTrue:
+		return true, true
+	case ast.LitFalse:
+		return false, true
 	case ast.LitInt:
 		return lit.Int != 0, true
 	case ast.LitFloat:
-		return lit.Float != 0, true
+		return !math.IsNaN(lit.Float) && lit.Float != 0, true
 	}
 	return false, false
 }

@@ -10,7 +10,7 @@ b, err := fs.New("/var/lib/cbs/objects")
 `database/sql` DSN：
 
 ```text
-s3:///var/lib/cbs/objects?db=app.db&mode=rw
+s3:///var/lib/cbs/objects?db=app.db&mode=rwc
 ```
 
 这里的 `s3:///` 是历史兼容的 CBS FS scheme，不代表使用 S3。

@@ -15,7 +15,7 @@ import (
 func openLocalRW(t *testing.T) *sql.DB {
 	t.Helper()
 	dir := t.TempDir()
-	dsn := dir + "/agg.db?mode=rw"
+	dsn := dir + "/agg.db?mode=rwc"
 	db, err := sql.Open("sqlite", dsn)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Close() })

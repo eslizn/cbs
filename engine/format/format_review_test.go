@@ -33,4 +33,40 @@ func TestFormat_PtrmapAndSchemaReviewEdges(t *testing.T) {
 		return cycPage, nil
 	}, []byte("a"), 2, 100, 16)
 	require.ErrorIs(t, err, ErrCellOverflow)
+
+	// SerialType.Size overflow beyond MaxInt32 returns -1.
+	hugeSerial := SerialType(12 + 2*(uint64(1)<<32))
+	require.Equal(t, -1, hugeSerial.Size())
+
+	// NewLeafPageWithReserved & Defragment preserve reserved trailer bytes.
+	raw := make([]byte, 512)
+	for i := 512 - 32; i < 512; i++ {
+		raw[i] = 0xAA
+	}
+	pb, err := NewLeafPageWithReserved(LeafTable, raw, 2, 32)
+	require.NoError(t, err)
+	c1 := EncodeTableLeafCell(1, 20, make([]byte, 20), 0)
+	c2 := EncodeTableLeafCell(2, 20, make([]byte, 20), 0)
+	require.NoError(t, pb.InsertLeafCell(0, c1.Bytes))
+	require.NoError(t, pb.InsertLeafCell(1, c2.Bytes))
+	require.NoError(t, pb.DeleteCell(0))
+	require.NoError(t, pb.Defragment(512, 32))
+	for i := 512 - 32; i < 512; i++ {
+		require.Equal(t, byte(0xAA), raw[i])
+	}
+	bt, err := DecodeBTreePage(raw, 2, 0)
+	require.NoError(t, err)
+	require.LessOrEqual(t, int(bt.CellContentStart)+len(c2.Bytes), 512-32)
+
+	// LoadSchema detects cyclic interior pages on sqlite_schema.
+	schemaPage1 := make([]byte, 4096)
+	hdr := &DBHeader{PageSize: 4096, WriteVersion: FileFormatWAL, ReadVersion: FileFormatWAL, SchemaFormat: 4, TextEncoding: UTF8}
+	require.NoError(t, hdr.Encode(schemaPage1[:HeaderSize]))
+	schemaPage1[HeaderSize] = byte(InteriorTable)
+	binary.BigEndian.PutUint16(schemaPage1[HeaderSize+5:HeaderSize+7], 4096)
+	binary.BigEndian.PutUint32(schemaPage1[HeaderSize+8:HeaderSize+12], 1) // cycle to page 1
+	_, err = LoadSchema(func(pgno uint32) ([]byte, error) {
+		return schemaPage1, nil
+	}, UTF8, 4096, 0)
+	require.ErrorIs(t, err, ErrCorruptCellPointer)
 }

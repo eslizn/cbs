@@ -161,7 +161,7 @@ func (in *IndexInserter) descend(ctx context.Context, keyRec format.Record) (pag
 		return in.Tx.Page(ctx, pager.PageNo(p))
 	}
 
-	for {
+	for depth := 0; depth < maxBTreeDepth; depth++ {
 		raw, err := in.Tx.Page(ctx, pgno)
 		if err != nil {
 			return 0, nil, err
@@ -209,6 +209,7 @@ func (in *IndexInserter) descend(ctx context.Context, keyRec format.Record) (pag
 		}
 		pgno = pager.PageNo(nextChild)
 	}
+	return 0, nil, ErrInvalidRoot
 }
 
 // insertIntoLeafIndexNoSplit places one record on the given leaf without
@@ -436,20 +437,14 @@ func (in *IndexInserter) splitLeafIndex(ctx context.Context, oldPgno pager.PageN
 		}
 	}
 
-	// Re-init old leaf (preserving page-1 header if oldPgno == 1).
-	clear(dirty[hdrOff:])
-	pbOld, err := format.NewLeafPage(format.LeafIndex, dirty, uint32(oldPgno))
-	if err != nil {
-		return nil, 0, err
-	}
+	// Re-init old leaf (preserving page-1 header if oldPgno == 1 and any reserved trailer).
+	clear(dirty[int(hdrOff) : len(dirty)-int(in.Reserved)])
+	pbOld, _ := format.NewLeafPageWithReserved(format.LeafIndex, dirty, uint32(oldPgno), in.Reserved)
 	if err := in.rewriteLeafEntries(ctx, pbOld, left, oldPgno, false); err != nil {
 		return nil, 0, err
 	}
 
-	pbNew, err := format.NewLeafPage(format.LeafIndex, newRaw, uint32(newLeafPgno))
-	if err != nil {
-		return nil, 0, err
-	}
+	pbNew, _ := format.NewLeafPageWithReserved(format.LeafIndex, newRaw, uint32(newLeafPgno), in.Reserved)
 	if err := in.rewriteLeafEntries(ctx, pbNew, right, newLeafPgno, true); err != nil {
 		return nil, 0, err
 	}
@@ -534,8 +529,8 @@ func (in *IndexInserter) growRootIndex(ctx context.Context, oldRootPgno pager.Pa
 		return err
 	}
 
-	clear(oldRootDirty)
-	pbRoot, err := newInteriorPage(format.InteriorIndex, oldRootDirty, uint32(oldRootPgno))
+	clear(oldRootDirty[:len(oldRootDirty)-int(in.Reserved)])
+	pbRoot, err := newInteriorPageWithReserved(format.InteriorIndex, oldRootDirty, uint32(oldRootPgno), in.Reserved)
 	if err != nil {
 		return err
 	}
@@ -765,8 +760,8 @@ func writeInteriorIndexPage(raw []byte, pgno uint32, rightMost uint32,
 	if pgno == 1 {
 		hdrOff = int(format.HeaderSize)
 	}
-	clear(raw[hdrOff:])
 	usable := uint32(len(raw)) - reserved
+	clear(raw[hdrOff:usable])
 	csb := usable
 	if csb == 65536 {
 		csb = 0

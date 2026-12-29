@@ -35,7 +35,7 @@ func TestFault_Rebase_RecoversFromPreconditionFailure(t *testing.T) {
 	ctx := context.Background()
 
 	// --- Phase 1: Writer A creates initial data ---
-	dbA, err := sql.Open("sqlite", cbsDSN(dir, "rw", "app.db"))
+	dbA, err := sql.Open("sqlite", cbsDSN(dir, "rwc", "app.db"))
 	require.NoError(t, err)
 	defer dbA.Close()
 
@@ -47,7 +47,7 @@ func TestFault_Rebase_RecoversFromPreconditionFailure(t *testing.T) {
 	require.NoError(t, dbA.Close())
 
 	// --- Phase 2: Writer B opens and writes, simulating rebase scenario ---
-	dbB, err := sql.Open("sqlite", cbsDSN(dir, "rw", "app.db"))
+	dbB, err := sql.Open("sqlite", cbsDSN(dir, "rwc", "app.db"))
 	require.NoError(t, err)
 	defer dbB.Close()
 
@@ -62,7 +62,7 @@ func TestFault_Rebase_RecoversFromPreconditionFailure(t *testing.T) {
 	require.NoError(t, dbB.Close())
 
 	// --- Phase 3: Re-open and verify all data persisted ---
-	dbC, err := sql.Open("sqlite", cbsDSN(dir, "rw", "app.db"))
+	dbC, err := sql.Open("sqlite", cbsDSN(dir, "rwc", "app.db"))
 	require.NoError(t, err)
 	defer dbC.Close()
 
@@ -76,7 +76,7 @@ func TestFault_Cleanup_SurvivesBlockDeleteErrors(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
 
-	db, err := sql.Open("sqlite", cbsDSN(dir, "rw", "app.db"))
+	db, err := sql.Open("sqlite", cbsDSN(dir, "rwc", "app.db"))
 	require.NoError(t, err)
 	defer db.Close()
 

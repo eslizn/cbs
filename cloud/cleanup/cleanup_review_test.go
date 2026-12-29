@@ -238,6 +238,7 @@ func TestCollectManifestVersions(t *testing.T) {
 					manifest.ManifestFile + ".",
 					manifest.ManifestFile + ".1.tmp",
 					manifest.ManifestFile + ".abc",
+					manifest.ManifestFile + ".999999999999999999999",
 					manifest.ManifestFile + ".42",
 					manifest.ManifestFile + ".7",
 				}

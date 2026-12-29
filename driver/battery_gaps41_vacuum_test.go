@@ -10,7 +10,7 @@ import (
 func TestBattery41_VacuumIntoReindex(t *testing.T) {
 	dir := t.TempDir()
 	mainPath := filepath.Join(dir, "vac-main.db")
-	db, err := sqlOpen(t, mainPath+"?mode=rw")
+	db, err := sqlOpen(t, mainPath+"?mode=rwc")
 	if err != nil {
 		t.Fatal(err)
 	}

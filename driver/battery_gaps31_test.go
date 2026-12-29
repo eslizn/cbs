@@ -125,18 +125,25 @@ func TestBattery31_JoinForms(t *testing.T) {
 }
 
 // TestBattery31_UpsertTargets covers ON CONFLICT with unique indexes and
-// partial conflict targets plus upsert WHERE on the target row.
+// upsert WHERE on the target row, plus rejecting partial unique indexes
+// for unconditional conflict targets.
 func TestBattery31_UpsertTargets(t *testing.T) {
 	db := batteryDB(t)
 	batteryOK(t, db,
 		"CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER, b TEXT)",
-		"CREATE UNIQUE INDEX t_a ON t(a) WHERE a > 0",
+		"CREATE UNIQUE INDEX t_a ON t(a)",
 		"INSERT INTO t VALUES (1, 10, 'x'), (2, 20, 'y')",
 		"INSERT INTO t VALUES (3, 10, 'z') ON CONFLICT(a) DO UPDATE SET b = excluded.b",
 		"INSERT INTO t VALUES (4, 30, 'w') ON CONFLICT(id) DO UPDATE SET b = excluded.b WHERE t.b != excluded.b",
 		"INSERT INTO t VALUES (5, 40, 'v') ON CONFLICT DO NOTHING",
 	)
 	batteryVal(t, db, "SELECT b FROM t WHERE a = 10", "z")
+	batteryOK(t, db,
+		"CREATE TABLE p(id INTEGER PRIMARY KEY, a INTEGER, b TEXT)",
+		"CREATE UNIQUE INDEX p_a ON p(a) WHERE a > 0",
+		"INSERT INTO p VALUES (1, 10, 'x')",
+	)
+	batteryErr(t, db, "INSERT INTO p VALUES (2, 10, 'z') ON CONFLICT(a) DO UPDATE SET b = excluded.b", "UNIQUE constraint failed")
 	batteryOK(t, db,
 		"CREATE TABLE u(id INTEGER PRIMARY KEY, v TEXT UNIQUE)",
 		"INSERT INTO u VALUES (1, 'a')",

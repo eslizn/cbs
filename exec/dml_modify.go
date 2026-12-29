@@ -33,6 +33,47 @@ type DeleteExec struct {
 	TriggerTables     []string
 	RecursiveTriggers bool
 	TriggerDepth      int
+	OnReturning       func(rowID int64, values []format.Value)
+}
+
+func rowWithHiddenRowID(table *analyzer.Table, values []format.Value, rowID int64) *Row {
+	evalVals := make([]format.Value, len(values)+1)
+	copy(evalVals, values)
+	evalVals[len(values)] = format.Value{Kind: format.ValueInt, Int: rowID}
+	return &Row{Values: evalVals}
+}
+
+func seekRowByRowID(ctx context.Context, tx *pager.Tx, table *analyzer.Table, rowID int64) ([]format.Value, bool, error) {
+	cur := btree.NewTableCursor(tx.AsReader(), pager.PageNo(table.RootPage))
+	defer cur.Close()
+	if err := cur.SeekRowID(ctx, rowID); err != nil {
+		return nil, false, err
+	}
+	if !cur.Valid() {
+		return nil, false, nil
+	}
+	row, err := decodeTableRow(cur.Payload(), table, rowID)
+	if err != nil {
+		return nil, false, err
+	}
+	return CloneValues(row.Values), true, nil
+}
+
+func seekWithoutRowIDByPK(ctx context.Context, tx *pager.Tx, table *analyzer.Table, pk []format.Value) ([]format.Value, bool, error) {
+	cur := btree.NewIndexCursor(tx.AsReader(), pager.PageNo(table.RootPage))
+	cur.KeySpecs = withoutRowIDKeySpecs(table)
+	defer cur.Close()
+	if err := cur.SeekGE(ctx, pk); err != nil {
+		return nil, false, err
+	}
+	if !cur.Valid() || btree.CompareRecordPrefix(cur.Key(), pk, cur.KeySpecs) != 0 {
+		return nil, false, nil
+	}
+	vals, err := decodeWithoutRowIDRecord(table, cur.Key())
+	if err != nil {
+		return nil, false, err
+	}
+	return CloneValues(vals), true, nil
 }
 
 func (de *DeleteExec) Run(ctx context.Context) (ExecResult, error) {
@@ -64,7 +105,7 @@ func (de *DeleteExec) Run(ctx context.Context) (ExecResult, error) {
 	var victims []victim
 	// Parent-side FK actions need the deleted row's key values even when this
 	// table has neither a secondary index nor a WHERE predicate.
-	needOldVals := len(de.Table.Indexes) > 0 || de.Where != nil || len(de.Triggers) > 0 || (de.FK.Enabled && de.Catalog != nil)
+	needOldVals := len(de.Table.Indexes) > 0 || de.Where != nil || len(de.Triggers) > 0 || (de.FK.Enabled && de.Catalog != nil) || de.OnReturning != nil
 	for cur.Valid() {
 		matches := true
 		var row *Row
@@ -75,7 +116,7 @@ func (de *DeleteExec) Run(ctx context.Context) (ExecResult, error) {
 			}
 			row = r
 			if de.Where != nil {
-				v, err := de.Where(row, de.Params)
+				v, err := de.Where(rowWithHiddenRowID(de.Table, row.Values, cur.RowID()), de.Params)
 				if err != nil {
 					return ExecResult{}, err
 				}
@@ -97,12 +138,23 @@ func (de *DeleteExec) Run(ctx context.Context) (ExecResult, error) {
 	var affected int64
 	var indirect int64
 	for _, v := range victims {
+		vals := v.vals
+		if needOldVals {
+			live, found, err := seekRowByRowID(ctx, de.Tx, de.Table, v.rowID)
+			if err != nil {
+				return ExecResult{RowsAffected: affected, IndirectChanges: indirect}, err
+			}
+			if !found {
+				continue
+			}
+			vals = live
+		}
 		// BEFORE DELETE triggers see OLD only; RAISE(IGNORE) keeps the row.
 		if len(de.Triggers) > 0 && (de.RecursiveTriggers || !containsFoldName(de.TriggerTables, de.Table.Name)) {
 			before := selectTriggers(de.Triggers, ast.TriggerBefore, ast.TriggerDelete, nil)
 			if len(before) > 0 {
 				changes, err := fireTriggers(ctx, de.Tx, de.Catalog, de.Table, before,
-					triggerRowRefs{oldVals: v.vals, oldRowID: v.rowID, hasOldRowID: true}, v.rowID, de.Params, de.PageSize, de.Reserved, de.FK, de.TriggerTables, de.TriggerDepth, de.RecursiveTriggers)
+					triggerRowRefs{oldVals: vals, oldRowID: v.rowID, hasOldRowID: true}, v.rowID, de.Params, de.PageSize, de.Reserved, de.FK, de.TriggerTables, de.TriggerDepth, de.RecursiveTriggers)
 				if err != nil {
 					if errors.Is(err, errTriggerIgnore) {
 						// BEFORE-trigger RAISE(IGNORE) keeps this row and the
@@ -112,16 +164,28 @@ func (de *DeleteExec) Run(ctx context.Context) (ExecResult, error) {
 					return ExecResult{RowsAffected: affected, IndirectChanges: indirect}, err
 				}
 				indirect += changes
+				live, found, err := seekRowByRowID(ctx, de.Tx, de.Table, v.rowID)
+				if err != nil {
+					return ExecResult{RowsAffected: affected, IndirectChanges: indirect}, err
+				}
+				if !found {
+					continue
+				}
+				vals = live
 			}
 		}
 		// Remove secondary-index entries first (they reference oldVals).
 		for _, idx := range de.Table.Indexes {
-			includes, err := indexIncludesRow(de.Table, idx, v.vals, de.Params)
+			includes, err := indexIncludesRow(de.Table, idx, vals, de.Params)
 			if err != nil {
 				return ExecResult{}, err
 			}
 			if !includes {
 				continue
+			}
+			keyRec, err := buildIndexKeyRecord(de.Table, idx, vals, v.rowID, de.Params)
+			if err != nil {
+				return ExecResult{}, err
 			}
 			id := &btree.IndexDeleter{
 				Tx:       de.Tx,
@@ -130,7 +194,7 @@ func (de *DeleteExec) Run(ctx context.Context) (ExecResult, error) {
 				Reserved: de.Reserved,
 				KeySpecs: indexKeySpecs(de.Table, idx),
 			}
-			if err := id.Delete(ctx, buildIndexKeyRecord(de.Table, idx, v.vals, v.rowID)); err != nil {
+			if err := id.Delete(ctx, keyRec); err != nil {
 				return ExecResult{}, err
 			}
 		}
@@ -138,10 +202,13 @@ func (de *DeleteExec) Run(ctx context.Context) (ExecResult, error) {
 			return ExecResult{}, err
 		}
 		// handle FK actions on parent delete (CASCADE, SET NULL, RESTRICT).
-		if de.FK.Enabled && v.vals != nil && de.Catalog != nil {
-			if err := onParentDelete(ctx, de.Tx, de.Catalog, de.Table, v.vals, de.PageSize, de.Reserved, de.FK); err != nil {
+		if de.FK.Enabled && vals != nil && de.Catalog != nil {
+			if err := onParentDelete(ctx, de.Tx, de.Catalog, de.Table, vals, de.PageSize, de.Reserved, de.FK); err != nil {
 				return ExecResult{}, err
 			}
+		}
+		if de.OnReturning != nil {
+			de.OnReturning(v.rowID, CloneValues(vals))
 		}
 		affected++
 		// AFTER DELETE triggers.
@@ -149,7 +216,7 @@ func (de *DeleteExec) Run(ctx context.Context) (ExecResult, error) {
 			after := selectTriggers(de.Triggers, ast.TriggerAfter, ast.TriggerDelete, nil)
 			if len(after) > 0 {
 				changes, err := fireTriggers(ctx, de.Tx, de.Catalog, de.Table, after,
-					triggerRowRefs{oldVals: v.vals, oldRowID: v.rowID, hasOldRowID: true}, v.rowID, de.Params, de.PageSize, de.Reserved, de.FK, de.TriggerTables, de.TriggerDepth, de.RecursiveTriggers)
+					triggerRowRefs{oldVals: vals, oldRowID: v.rowID, hasOldRowID: true}, v.rowID, de.Params, de.PageSize, de.Reserved, de.FK, de.TriggerTables, de.TriggerDepth, de.RecursiveTriggers)
 				if err != nil {
 					if errors.Is(err, errTriggerIgnore) {
 						return ExecResult{RowsAffected: affected, IndirectChanges: indirect}, nil
@@ -164,6 +231,10 @@ func (de *DeleteExec) Run(ctx context.Context) (ExecResult, error) {
 }
 
 func (de *DeleteExec) runWithoutRowID(ctx context.Context) (ExecResult, error) {
+	pkOrdinals, err := withoutRowIDPrimaryKeyOrdinals(de.Table)
+	if err != nil {
+		return ExecResult{}, err
+	}
 	cur := btree.NewIndexCursor(de.Tx.AsReader(), pager.PageNo(de.Table.RootPage))
 	defer cur.Close()
 	if err := cur.First(ctx); err != nil {
@@ -193,6 +264,20 @@ func (de *DeleteExec) runWithoutRowID(ctx context.Context) (ExecResult, error) {
 	var affected int64
 	var indirect int64
 	for _, vals := range victims {
+		pk := make([]format.Value, len(pkOrdinals))
+		for i, ordinal := range pkOrdinals {
+			if ordinal >= 0 && ordinal < len(vals) {
+				pk[i] = vals[ordinal]
+			}
+		}
+		live, found, err := seekWithoutRowIDByPK(ctx, de.Tx, de.Table, pk)
+		if err != nil {
+			return ExecResult{RowsAffected: affected, IndirectChanges: indirect}, err
+		}
+		if !found {
+			continue
+		}
+		vals = live
 		// BEFORE DELETE triggers see OLD only; RAISE(IGNORE) keeps the row.
 		if len(de.Triggers) > 0 && (de.RecursiveTriggers || !containsFoldName(de.TriggerTables, de.Table.Name)) {
 			before := selectTriggers(de.Triggers, ast.TriggerBefore, ast.TriggerDelete, nil)
@@ -206,6 +291,14 @@ func (de *DeleteExec) runWithoutRowID(ctx context.Context) (ExecResult, error) {
 					return ExecResult{RowsAffected: affected, IndirectChanges: indirect}, err
 				}
 				indirect += changes
+				live, found, err := seekWithoutRowIDByPK(ctx, de.Tx, de.Table, pk)
+				if err != nil {
+					return ExecResult{RowsAffected: affected, IndirectChanges: indirect}, err
+				}
+				if !found {
+					continue
+				}
+				vals = live
 			}
 		}
 		for _, idx := range de.Table.Indexes {
@@ -216,8 +309,12 @@ func (de *DeleteExec) runWithoutRowID(ctx context.Context) (ExecResult, error) {
 			if !includes {
 				continue
 			}
+			keyRec, err := buildIndexKeyRecord(de.Table, idx, vals, 0, de.Params)
+			if err != nil {
+				return ExecResult{}, err
+			}
 			if err := (&btree.IndexDeleter{Tx: de.Tx, RootPage: pager.PageNo(idx.RootPage), PageSize: de.PageSize, Reserved: de.Reserved, KeySpecs: indexKeySpecs(de.Table, idx)}).
-				Delete(ctx, buildIndexKeyRecord(de.Table, idx, vals, 0)); err != nil {
+				Delete(ctx, keyRec); err != nil {
 				return ExecResult{}, err
 			}
 		}
@@ -233,6 +330,9 @@ func (de *DeleteExec) runWithoutRowID(ctx context.Context) (ExecResult, error) {
 			if err := onParentDelete(ctx, de.Tx, de.Catalog, de.Table, vals, de.PageSize, de.Reserved, de.FK); err != nil {
 				return ExecResult{}, err
 			}
+		}
+		if de.OnReturning != nil {
+			de.OnReturning(0, CloneValues(vals))
 		}
 		affected++
 		// AFTER DELETE triggers.
@@ -269,6 +369,8 @@ type UpdateExec struct {
 	// RowIDs restricts the update to a preselected set (used by UPSERT).
 	// Empty means all rows accepted by Where.
 	RowIDs map[int64]struct{}
+	// PKs restricts WITHOUT ROWID updates to a preselected set of primary keys (used by UPSERT).
+	PKs [][]format.Value
 	// UPDATE ... FROM support: Join yields joined rows laid out as
 	// [target cols..., target rowid, from cols...]. When non-nil, RunJoin
 	// is used instead of the table cursor.
@@ -284,6 +386,7 @@ type UpdateExec struct {
 	TriggerTables     []string
 	RecursiveTriggers bool
 	TriggerDepth      int
+	OnReturning       func(rowID int64, values []format.Value)
 }
 
 // UpdateSet pairs a column ordinal with its new-value evaluator.
@@ -336,12 +439,13 @@ func (ue *UpdateExec) Run(ctx context.Context) (ExecResult, error) {
 			cur.Close()
 			return ExecResult{}, err
 		}
+		evalRow := rowWithHiddenRowID(ue.Table, row.Values, cur.RowID())
 		matches := true
 		if len(ue.RowIDs) > 0 {
 			_, matches = ue.RowIDs[cur.RowID()]
 		}
 		if matches && ue.Where != nil {
-			v, err := ue.Where(row, ue.Params)
+			v, err := ue.Where(evalRow, ue.Params)
 			if err != nil {
 				cur.Close()
 				return ExecResult{}, err
@@ -352,7 +456,7 @@ func (ue *UpdateExec) Run(ctx context.Context) (ExecResult, error) {
 			oldVals := CloneValues(row.Values)
 			newVals := CloneValues(row.Values)
 			for _, s := range ue.Sets {
-				nv, err := s.Eval(row, ue.Params)
+				nv, err := s.Eval(evalRow, ue.Params)
 				if err != nil {
 					cur.Close()
 					return ExecResult{}, err
@@ -419,6 +523,14 @@ func (ue *UpdateExec) applyWork(ctx context.Context, work []updateWorkItem) (Exe
 	var updated int64
 	var indirect int64
 	for _, w := range work {
+		live, found, err := seekRowByRowID(ctx, ue.Tx, ue.Table, w.rowID)
+		if err != nil {
+			return ExecResult{RowsAffected: updated, IndirectChanges: indirect}, err
+		}
+		if !found {
+			continue
+		}
+		w.oldVals = live
 		rowIDConstraint := rowIDConflict(ctx, ue.Tx, ue.Table, w.newRowID, &w.rowID, ue.ConflictAction)
 		if rowIDConstraint.Err != nil {
 			switch rowIDConstraint.Err.Action {
@@ -432,7 +544,7 @@ func (ue *UpdateExec) applyWork(ctx context.Context, work []updateWorkItem) (Exe
 				return ExecResult{RowsAffected: updated, IndirectChanges: indirect}, rowIDConstraint.Err
 			}
 		}
-		constraint := validateRowConstraints(ctx, ue.Tx, ue.Table, w.newVals, ue.ConflictAction, w.rowID, ue.Params)
+		constraint := validateRowConstraintsWithRowID(ctx, ue.Tx, ue.Table, w.newVals, ue.ConflictAction, w.rowID, nil, w.newRowID, ue.Params)
 		if constraint.Err != nil {
 			switch constraint.Err.Action {
 			case ConflictIgnore:
@@ -464,6 +576,14 @@ func (ue *UpdateExec) applyWork(ctx context.Context, work []updateWorkItem) (Exe
 					return ExecResult{RowsAffected: updated, IndirectChanges: indirect}, err
 				}
 				indirect += changes
+				live, found, err := seekRowByRowID(ctx, ue.Tx, ue.Table, w.rowID)
+				if err != nil {
+					return ExecResult{RowsAffected: updated, IndirectChanges: indirect}, err
+				}
+				if !found {
+					continue
+				}
+				w.oldVals = live
 			}
 		}
 		// Precompute secondary-index changes so indexes (especially expression
@@ -493,10 +613,16 @@ func (ue *UpdateExec) applyWork(ctx context.Context, work []updateWorkItem) (Exe
 				}
 				var oldKey, newKey []byte
 				if oldInc {
-					oldKey = buildIndexKeyRecord(ue.Table, idx, w.oldVals, w.rowID)
+					oldKey, err = buildIndexKeyRecord(ue.Table, idx, w.oldVals, w.rowID, ue.Params)
+					if err != nil {
+						return ExecResult{}, err
+					}
 				}
 				if newInc {
-					newKey = buildIndexKeyRecord(ue.Table, idx, w.newVals, w.newRowID)
+					newKey, err = buildIndexKeyRecord(ue.Table, idx, w.newVals, w.newRowID, ue.Params)
+					if err != nil {
+						return ExecResult{}, err
+					}
 				}
 				if oldInc && newInc && bytes.Equal(oldKey, newKey) {
 					continue // unchanged index key (including unchanged expression index value)
@@ -551,6 +677,9 @@ func (ue *UpdateExec) applyWork(ctx context.Context, work []updateWorkItem) (Exe
 			if err := onParentUpdate(ctx, ue.Tx, ue.Catalog, ue.Table, w.oldVals, w.newVals, ue.PageSize, ue.Reserved, ue.FK); err != nil {
 				return ExecResult{RowsAffected: updated, IndirectChanges: indirect}, err
 			}
+		}
+		if ue.OnReturning != nil {
+			ue.OnReturning(w.newRowID, CloneValues(w.newVals))
 		}
 		updated++
 		// AFTER UPDATE triggers.
@@ -647,6 +776,10 @@ func (ue *UpdateExec) RunJoin(ctx context.Context) (ExecResult, error) {
 }
 
 func (ue *UpdateExec) runWithoutRowID(ctx context.Context) (ExecResult, error) {
+	pkOrdinals, err := withoutRowIDPrimaryKeyOrdinals(ue.Table)
+	if err != nil {
+		return ExecResult{}, err
+	}
 	cur := btree.NewIndexCursor(ue.Tx.AsReader(), pager.PageNo(ue.Table.RootPage))
 	if err := cur.First(ctx); err != nil {
 		cur.Close()
@@ -665,7 +798,22 @@ func (ue *UpdateExec) runWithoutRowID(ctx context.Context) (ExecResult, error) {
 		}
 		row := &Row{Values: rowVals}
 		matches := true
-		if ue.Where != nil {
+		if len(ue.PKs) > 0 {
+			pk := make([]format.Value, len(pkOrdinals))
+			for i, ordinal := range pkOrdinals {
+				if ordinal >= 0 && ordinal < len(rowVals) {
+					pk[i] = rowVals[ordinal]
+				}
+			}
+			matches = false
+			for _, target := range ue.PKs {
+				if len(target) == len(pk) && compareValuesPrefix(target, pk) == 0 {
+					matches = true
+					break
+				}
+			}
+		}
+		if matches && ue.Where != nil {
 			v, err := ue.Where(row, ue.Params)
 			if err != nil {
 				cur.Close()
@@ -709,10 +857,6 @@ func (ue *UpdateExec) runWithoutRowID(ctx context.Context) (ExecResult, error) {
 	}
 	cur.Close()
 
-	pkOrdinals, err := withoutRowIDPrimaryKeyOrdinals(ue.Table)
-	if err != nil {
-		return ExecResult{}, err
-	}
 	primary := &btree.IndexInserter{
 		Tx:         ue.Tx,
 		RootPage:   pager.PageNo(ue.Table.RootPage),
@@ -729,6 +873,14 @@ func (ue *UpdateExec) runWithoutRowID(ctx context.Context) (ExecResult, error) {
 		if err != nil {
 			return ExecResult{}, err
 		}
+		live, found, err := seekWithoutRowIDByPK(ctx, ue.Tx, ue.Table, oldPK)
+		if err != nil {
+			return ExecResult{RowsAffected: updated, IndirectChanges: indirect}, err
+		}
+		if !found {
+			continue
+		}
+		w.oldVals = live
 		constraint := validateRowConstraintsEx(ctx, ue.Tx, ue.Table, w.newVals, ue.ConflictAction, 0, oldPK, ue.Params)
 		if constraint.Err != nil {
 			switch constraint.Err.Action {
@@ -761,6 +913,14 @@ func (ue *UpdateExec) runWithoutRowID(ctx context.Context) (ExecResult, error) {
 					return ExecResult{RowsAffected: updated, IndirectChanges: indirect}, err
 				}
 				indirect += changes
+				live, found, err := seekWithoutRowIDByPK(ctx, ue.Tx, ue.Table, oldPK)
+				if err != nil {
+					return ExecResult{RowsAffected: updated, IndirectChanges: indirect}, err
+				}
+				if !found {
+					continue
+				}
+				w.oldVals = live
 			}
 		}
 		type wrIdxPlan struct {
@@ -787,10 +947,16 @@ func (ue *UpdateExec) runWithoutRowID(ctx context.Context) (ExecResult, error) {
 				}
 				var oldKey, newKey []byte
 				if oldInc {
-					oldKey = buildIndexKeyRecord(ue.Table, idx, w.oldVals, 0)
+					oldKey, err = buildIndexKeyRecord(ue.Table, idx, w.oldVals, 0, ue.Params)
+					if err != nil {
+						return ExecResult{}, err
+					}
 				}
 				if newInc {
-					newKey = buildIndexKeyRecord(ue.Table, idx, w.newVals, 0)
+					newKey, err = buildIndexKeyRecord(ue.Table, idx, w.newVals, 0, ue.Params)
+					if err != nil {
+						return ExecResult{}, err
+					}
 				}
 				if oldInc && newInc && bytes.Equal(oldKey, newKey) {
 					continue
@@ -893,6 +1059,9 @@ func (ue *UpdateExec) runWithoutRowID(ctx context.Context) (ExecResult, error) {
 			if err := onParentUpdate(ctx, ue.Tx, ue.Catalog, ue.Table, w.oldVals, w.newVals, ue.PageSize, ue.Reserved, ue.FK); err != nil {
 				return ExecResult{RowsAffected: updated, IndirectChanges: indirect}, err
 			}
+		}
+		if ue.OnReturning != nil {
+			ue.OnReturning(0, CloneValues(w.newVals))
 		}
 		updated++
 		// AFTER UPDATE triggers.

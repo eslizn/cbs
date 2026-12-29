@@ -267,7 +267,16 @@ func (p *Parser) parseQuery() (ast.Query, error) {
 		return nil, exprDepthError(MaxExprDepth)
 	}
 	if p.peek().Kind == lexer.TokKeyword && p.peek().UpperValue() == "WITH" {
-		return p.parseWithSelect()
+		st, err := p.parseWithSelect()
+		if err != nil {
+			return nil, err
+		}
+		switch st.(type) {
+		case *ast.SelectStmt, *ast.UnionStmt:
+			return st, nil
+		default:
+			return nil, p.errorf("expected SELECT after WITH")
+		}
 	}
 	first, err := p.parseSelectCore()
 	if err != nil {
@@ -449,16 +458,15 @@ func (p *Parser) parseOneCTE() (*ast.CTE, error) {
 	case *ast.SelectStmt:
 		cte.Query = body
 	case *ast.UnionStmt:
-		members, ops := body.Members()
-		if !p.recursiveCtes || len(ops) == 0 || (ops[0] != "UNION" && ops[0] != "UNION ALL") {
-			cte.Query = body
-			break
+		if p.recursiveCtes {
+			if anchor, rec, all, ok := body.SplitRecursiveCTE(cte.Name); ok {
+				cte.Query = anchor
+				cte.RecursiveQuery = rec
+				cte.RecursiveAll = all
+				break
+			}
 		}
-		cte.Query = members[0]
-		cte.RecursiveQuery = body.TrimFirstMember()
-		// The operator between the anchor and the recursive term selects
-		// UNION ALL (queue) vs UNION (distinct) recursion.
-		cte.RecursiveAll = ops[0] == "UNION ALL"
+		cte.Query = body
 	}
 	if !p.match(lexer.TokRParen) {
 		return nil, p.errorf("expected ')' after CTE subquery")
@@ -473,6 +481,8 @@ func (p *Parser) parseSelectBodyCore() (*ast.SelectStmt, error) {
 
 	if p.matchKeyword("DISTINCT") {
 		s.Distinct = true
+	} else {
+		p.matchKeyword("ALL")
 	}
 	cols, err := p.parseResultCols()
 	if err != nil {
@@ -1198,7 +1208,7 @@ func (p *Parser) parseExpr(minBP int) (ast.Expr, error) {
 				}
 				var esc ast.Expr
 				if p.matchKeyword("ESCAPE") {
-					esc, err = p.parseExpr(bp + 1)
+					esc, err = p.parseExpr(bpCompare + 1)
 					if err != nil {
 						return nil, err
 					}
@@ -1280,7 +1290,7 @@ func (p *Parser) parseExpr(minBP int) (ast.Expr, error) {
 					}
 					var esc ast.Expr
 					if p.matchKeyword("ESCAPE") {
-						esc, err = p.parseExpr(bp + 1)
+						esc, err = p.parseExpr(bpCompare + 1)
 						if err != nil {
 							return nil, err
 						}
@@ -1901,6 +1911,8 @@ func (p *Parser) parseFuncCallAfterIdent(name lexer.Token) (ast.Expr, error) {
 	}
 	if p.matchKeyword("DISTINCT") {
 		fc.Distinct = true
+	} else {
+		p.matchKeyword("ALL")
 	}
 	for {
 		e, err := p.parseExpr(0)

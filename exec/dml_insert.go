@@ -44,6 +44,7 @@ type InsertExec struct {
 	RecursiveTriggers bool
 	TriggerDepth      int
 	InsertedRowIDs    []int64
+	OnReturning       func(rowID int64, values []format.Value)
 }
 
 // Open executes the insert. We use SplittingInserter so rows that cause
@@ -247,7 +248,7 @@ func (ie *InsertExec) Run(ctx context.Context) (ExecResult, error) {
 			}
 		}
 
-		constraint = validateRowConstraints(ctx, ie.Tx, ie.Table, values, ie.ConflictAction, 0, ie.Params)
+		constraint = validateRowConstraintsWithRowID(ctx, ie.Tx, ie.Table, values, ie.ConflictAction, 0, nil, rowID, ie.Params)
 		if constraint.Err != nil {
 			if ie.ConflictHandler != nil && (constraint.Err.Err.ExtendedCode == errs.ConstraintUnique ||
 				constraint.Err.Err.ExtendedCode == errs.ConstraintPrimaryKey) {
@@ -299,9 +300,16 @@ func (ie *InsertExec) Run(ctx context.Context) (ExecResult, error) {
 			if !includes {
 				continue
 			}
-			if err := idxInserters[i].Insert(ctx, buildIndexKeyRecord(ie.Table, ie.Table.Indexes[i], values, rowID)); err != nil {
+			keyRec, err := buildIndexKeyRecord(ie.Table, ie.Table.Indexes[i], values, rowID, ie.Params)
+			if err != nil {
 				return ExecResult{RowsAffected: affected, LastInsertID: lastRowID, LastInsertIDValid: lastRowIDValid, IndirectChanges: indirect}, err
 			}
+			if err := idxInserters[i].Insert(ctx, keyRec); err != nil {
+				return ExecResult{RowsAffected: affected, LastInsertID: lastRowID, LastInsertIDValid: lastRowIDValid, IndirectChanges: indirect}, err
+			}
+		}
+		if ie.OnReturning != nil {
+			ie.OnReturning(rowID, CloneValues(values))
 		}
 		// execute AFTER INSERT triggers for this table.
 		if len(ie.Triggers) > 0 && (ie.RecursiveTriggers || !containsFoldName(ie.TriggerTables, ie.Table.Name)) {
@@ -429,6 +437,19 @@ func (ie *InsertExec) runWithoutRowID(ctx context.Context) (ExecResult, error) {
 
 		constraint := validateRowConstraints(ctx, ie.Tx, ie.Table, values, ie.ConflictAction, 0, ie.Params)
 		if constraint.Err != nil {
+			if ie.ConflictHandler != nil && (constraint.Err.Err.ExtendedCode == errs.ConstraintUnique ||
+				constraint.Err.Err.ExtendedCode == errs.ConstraintPrimaryKey) {
+				changes, handled, err := ie.ConflictHandler(ctx, values, MutationConflict{
+					Error: constraint.Err, PKs: constraint.ConflictingPKs, Index: constraint.Index,
+				})
+				if err != nil {
+					return ExecResult{RowsAffected: affected, IndirectChanges: indirect}, err
+				}
+				if handled {
+					affected += changes
+					continue
+				}
+			}
 			switch constraint.Err.Action {
 			case ConflictIgnore:
 				continue
@@ -450,6 +471,26 @@ func (ie *InsertExec) runWithoutRowID(ctx context.Context) (ExecResult, error) {
 				action := normalizeConflictAction(ie.ConflictAction, "")
 				conflictErr := newConflictError(action, errs.ConstraintPrimaryKey,
 					fmt.Sprintf("UNIQUE constraint failed: %s", withoutRowIDConflictName(ie.Table, pkOrdinals)))
+				if ie.ConflictHandler != nil {
+					pk := make([]format.Value, len(pkOrdinals))
+					for i, ord := range pkOrdinals {
+						if ord >= 0 && ord < len(values) {
+							pk[i] = values[ord]
+						}
+					}
+					changes, handled, handlerErr := ie.ConflictHandler(ctx, values, MutationConflict{
+						Error: conflictErr,
+						PKs:   [][]format.Value{pk},
+						Index: &analyzer.Index{PrimaryKey: true, Columns: pkOrdinals},
+					})
+					if handlerErr != nil {
+						return ExecResult{RowsAffected: affected, IndirectChanges: indirect}, handlerErr
+					}
+					if handled {
+						affected += changes
+						continue
+					}
+				}
 				switch conflictErr.Action {
 				case ConflictIgnore:
 					continue
@@ -481,9 +522,16 @@ func (ie *InsertExec) runWithoutRowID(ctx context.Context) (ExecResult, error) {
 			if !includes {
 				continue
 			}
-			if err := idxInserters[i].Insert(ctx, buildIndexKeyRecord(ie.Table, ie.Table.Indexes[i], values, 0)); err != nil {
+			keyRec, err := buildIndexKeyRecord(ie.Table, ie.Table.Indexes[i], values, 0, ie.Params)
+			if err != nil {
 				return ExecResult{RowsAffected: affected, IndirectChanges: indirect}, err
 			}
+			if err := idxInserters[i].Insert(ctx, keyRec); err != nil {
+				return ExecResult{RowsAffected: affected, IndirectChanges: indirect}, err
+			}
+		}
+		if ie.OnReturning != nil {
+			ie.OnReturning(0, CloneValues(values))
 		}
 		if len(ie.Triggers) > 0 && (ie.RecursiveTriggers || !containsFoldName(ie.TriggerTables, ie.Table.Name)) {
 			after := selectTriggers(ie.Triggers, ast.TriggerAfter, ast.TriggerInsert, nil)
@@ -551,8 +599,12 @@ func deleteWithoutRowIDByPKValues(ctx context.Context, tx *pager.Tx, table *anal
 		if !includes {
 			continue
 		}
+		keyRec, err := buildIndexKeyRecord(table, index, existing, 0, nil)
+		if err != nil {
+			return err
+		}
 		if err := (&btree.IndexDeleter{Tx: tx, RootPage: pager.PageNo(index.RootPage), PageSize: pageSize, Reserved: reserved, KeySpecs: indexKeySpecs(table, index)}).
-			Delete(ctx, buildIndexKeyRecord(table, index, existing, 0)); err != nil {
+			Delete(ctx, keyRec); err != nil {
 			return err
 		}
 	}

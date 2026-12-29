@@ -216,7 +216,12 @@ func (ce *CreateIndexExec) Run(ctx context.Context) (ExecResult, error) {
 				return ExecResult{}, err
 			}
 			if includes {
-				if err := inserter.Insert(ctx, buildIndexKeyRecordCols(ce.Table, ce.ColOrdinals, ce.Keys, rowVals, 0)); err != nil {
+				keyRec, err := buildIndexKeyRecordCols(ce.Table, ce.ColOrdinals, ce.Keys, rowVals, 0, nil)
+				if err != nil {
+					idxCur.Close()
+					return ExecResult{}, err
+				}
+				if err := inserter.Insert(ctx, keyRec); err != nil {
 					idxCur.Close()
 					return ExecResult{}, err
 				}
@@ -245,7 +250,12 @@ func (ce *CreateIndexExec) Run(ctx context.Context) (ExecResult, error) {
 				return ExecResult{}, err
 			}
 			if includes {
-				err := inserter.Insert(ctx, buildIndexKeyRecordCols(ce.Table, ce.ColOrdinals, ce.Keys, row.Values, cur.RowID()))
+				keyRec, err := buildIndexKeyRecordCols(ce.Table, ce.ColOrdinals, ce.Keys, row.Values, cur.RowID(), nil)
+				if err != nil {
+					cur.Close()
+					return ExecResult{}, err
+				}
+				err = inserter.Insert(ctx, keyRec)
 				if err != nil {
 					cur.Close()
 					return ExecResult{}, err
@@ -316,25 +326,17 @@ func (ce *CreateIndexExec) Run(ctx context.Context) (ExecResult, error) {
 // buildIndexKeyRecord constructs the SQLite record payload for a
 // secondary-index entry: indexed columns / expressions followed by the rowid
 // (rowid tables) or the WITHOUT ROWID primary-key suffix.
-func buildIndexKeyRecord(table *analyzer.Table, index *analyzer.Index, rowValues []format.Value, rowID int64) []byte {
+func buildIndexKeyRecord(table *analyzer.Table, index *analyzer.Index, rowValues []format.Value, rowID int64, evalContext *EvalContext) ([]byte, error) {
 	if index == nil {
-		return format.EncodeRecord(nil)
+		return format.EncodeRecord(nil), nil
 	}
-	payload, err := buildSecondaryIndexKeyRecord(table, index.Columns, index.Keys, rowValues, rowID, nil)
-	if err != nil {
-		return format.EncodeRecord(nil)
-	}
-	return payload
+	return buildSecondaryIndexKeyRecord(table, index.Columns, index.Keys, rowValues, rowID, evalContext)
 }
 
 // buildIndexKeyRecordCols is used when only column ordinals are available
 // (autoindex creation before an analyzer.Index exists).
-func buildIndexKeyRecordCols(table *analyzer.Table, colOrdinals []int, keys []ast.IndexKey, rowValues []format.Value, rowID int64) []byte {
-	payload, err := buildSecondaryIndexKeyRecord(table, colOrdinals, keys, rowValues, rowID, nil)
-	if err != nil {
-		return format.EncodeRecord(nil)
-	}
-	return payload
+func buildIndexKeyRecordCols(table *analyzer.Table, colOrdinals []int, keys []ast.IndexKey, rowValues []format.Value, rowID int64, evalContext *EvalContext) ([]byte, error) {
+	return buildSecondaryIndexKeyRecord(table, colOrdinals, keys, rowValues, rowID, evalContext)
 }
 
 // CreateTriggerExec inserts a row into sqlite_schema for a CREATE TRIGGER

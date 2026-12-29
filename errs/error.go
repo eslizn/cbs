@@ -175,7 +175,7 @@ func (e *Error) Is(target error) bool {
 	if !errors.As(target, &t) || e == nil || t == nil {
 		return false
 	}
-	if t.ExtendedCode != 0 {
+	if t.ExtendedCode > 0xff {
 		return e.ExtendedCode == t.ExtendedCode
 	}
 	return t.Code != 0 && e.Code == t.Code
@@ -194,20 +194,24 @@ func Wrap(code Code, op string, cause error) *Error {
 	return &Error{Code: Primary(code), ExtendedCode: code, Op: op, Cause: cause, TxEffect: TxUnchanged}
 }
 
-// WithEffect annotates an error with its transaction effect.
+// WithEffect returns a shallow copy of err annotated with its transaction effect.
 func WithEffect(err *Error, effect TransactionEffect) *Error {
-	if err != nil {
-		err.TxEffect = effect
+	if err == nil {
+		return nil
 	}
-	return err
+	cp := *err
+	cp.TxEffect = effect
+	return &cp
 }
 
-// WithRetryable annotates an error as safe for caller-directed retry.
+// WithRetryable returns a shallow copy of err annotated as safe for caller-directed retry.
 func WithRetryable(err *Error) *Error {
-	if err != nil {
-		err.Retryable = true
+	if err == nil {
+		return nil
 	}
-	return err
+	cp := *err
+	cp.Retryable = true
+	return &cp
 }
 
 // As returns structured fields, normalizing common context and OS errors.

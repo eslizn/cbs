@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"time"
 
 	"github.com/eslizn/cbs/cloud/manifest"
 )
@@ -93,18 +94,9 @@ func Rebase(m0, m1, mCloud *manifest.Manifest) (*manifest.Manifest, error) {
 		}
 	}
 
-	// Row 11 (re-link conflict detection): when two DBs have overlapping
-	// BlockID sets that indicate a parent-child re-link operation has
-	// occurred, we must detect and reject unsafe concurrent re-links.
-	// Currently CBS doesn't expose parent-child db relationships, but the
-	// check guards against future schema changes that introduce them.
-	// Rows 11/13 are inapplicable to the v1 flat manifest: it exposes no
-	// parent links, master keys, or semantic DB ordering. The function-level
-	// contract above records this boundary so a future manifest version must
-	// define those semantics before enabling such conflict checks.
-
 	// Per-db merge.
 	out := cloneManifest(mCloud)
+	var displaced []manifest.BlockID
 	for id := range touchedLocal {
 		l1 := idxM1[id]
 		l0 := idxM0[id]
@@ -159,6 +151,8 @@ func Rebase(m0, m1, mCloud *manifest.Manifest) (*manifest.Manifest, error) {
 		// Both sides independently tombstoned the same db (row 12):
 		// keep the committed cloud tombstone.
 		if c.Deleted && l1.Deleted {
+			displaced = append(displaced, l1.BlocksOrig...)
+			displaced = append(displaced, c.BlocksOrig...)
 			continue
 		}
 
@@ -167,13 +161,17 @@ func Rebase(m0, m1, mCloud *manifest.Manifest) (*manifest.Manifest, error) {
 		if err != nil {
 			return nil, err
 		}
+		displaced = append(displaced, l1.BlocksOrig...)
+		displaced = append(displaced, c.BlocksOrig...)
 		replaceDBInPlace(out, merged)
 	}
 
 	// DelBlocks union (row 9): take cloud's ∪ locally-added entries (m1 \ m0),
 	// keeping the smallest timestamp for any duplicate BlockID so entries
-	// already cleaned up from mCloud are not resurrected.
-	out.DelBlocks = unionDelBlocks(mCloud.DelBlocks, addedDelBlocks(m0.DelBlocks, m1.DelBlocks))
+	// already cleaned up from mCloud are not resurrected. Then strip any IDs
+	// still live in out.DBs and retire blocks displaced by 3-way DB merges.
+	out.DelBlocks = filterLiveDelBlocks(out, unionDelBlocks(mCloud.DelBlocks, addedDelBlocks(m0.DelBlocks, m1.DelBlocks)))
+	appendRetiredBlocks(out, displaced, time.Now())
 
 	// iMaxDbId monotonic invariant R1.
 	out.MaxDbID = max32(out.MaxDbID, max32(m1.MaxDbID, mCloud.MaxDbID))
@@ -407,6 +405,30 @@ func unionDelBlocks(a, b []manifest.GCEntry) []manifest.GCEntry {
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].BlockID.String() < out[j].BlockID.String()
 	})
+	return out
+}
+
+func filterLiveDelBlocks(m *manifest.Manifest, entries []manifest.GCEntry) []manifest.GCEntry {
+	if len(entries) == 0 {
+		return entries
+	}
+	live := make(map[string]struct{})
+	for di := range m.DBs {
+		if m.DBs[di].Deleted {
+			continue
+		}
+		for _, id := range m.DBs[di].BlocksOrig {
+			if len(id) > 0 {
+				live[id.String()] = struct{}{}
+			}
+		}
+	}
+	out := entries[:0]
+	for _, e := range entries {
+		if _, ok := live[e.BlockID.String()]; !ok {
+			out = append(out, e)
+		}
+	}
 	return out
 }
 

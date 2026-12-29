@@ -110,11 +110,15 @@ func (s *Stmt) explainInnerPlan(stmt ast.Stmt, eval *exec.EvalContext) (*exec.Pl
 		return exec.DescribePlan(it), nil
 	case *ast.InsertStmt:
 		if inner.Select != nil {
-			a, err := analyzer.Analyze(inner.Select, s.catalog)
+			dmlCat, err := s.queryCatalog(inner.With, inner.Select)
 			if err != nil {
 				return nil, err
 			}
-			if err := prepareExistsSubqueries(s.catalog, s.conn.pager, s.attached, a, eval); err != nil {
+			a, err := analyzer.AnalyzeQuery(inner.Select, dmlCat)
+			if err != nil {
+				return nil, err
+			}
+			if err := prepareExistsSubqueries(dmlCat, s.conn.pager, s.attached, a, eval); err != nil {
 				return nil, err
 			}
 			it, err := buildPlan(s.conn.pager, s.attached, a, eval, nil)

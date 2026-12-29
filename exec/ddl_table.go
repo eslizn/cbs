@@ -579,7 +579,12 @@ func (ce *CreateTableExec) createAutoIndex(ctx context.Context, table *analyzer.
 				idxCur.Close()
 				return err
 			}
-			if err := inserter.Insert(ctx, buildIndexKeyRecordCols(table, spec.columns, spec.keys, rowVals, 0)); err != nil {
+			keyRec, err := buildIndexKeyRecordCols(table, spec.columns, spec.keys, rowVals, 0, nil)
+			if err != nil {
+				idxCur.Close()
+				return err
+			}
+			if err := inserter.Insert(ctx, keyRec); err != nil {
 				idxCur.Close()
 				return err
 			}
@@ -601,7 +606,12 @@ func (ce *CreateTableExec) createAutoIndex(ctx context.Context, table *analyzer.
 				cur.Close()
 				return err
 			}
-			if err := inserter.Insert(ctx, buildIndexKeyRecordCols(table, spec.columns, spec.keys, row.Values, cur.RowID())); err != nil {
+			keyRec, err := buildIndexKeyRecordCols(table, spec.columns, spec.keys, row.Values, cur.RowID(), nil)
+			if err != nil {
+				cur.Close()
+				return err
+			}
+			if err := inserter.Insert(ctx, keyRec); err != nil {
 				cur.Close()
 				return err
 			}
@@ -689,6 +699,20 @@ func (de *DropTableExec) Run(ctx context.Context) (ExecResult, error) {
 	// TEMP tables shadow regular tables — if a TEMP table with this name
 	// exists, drop it instead of the regular table (SQLite semantics).
 	if de.Catalog.HasTempTable(de.Stmt.Name) {
+		if tbl := de.Catalog.Lookup(de.Stmt.Name); tbl != nil {
+			if tbl.RootPage != 0 {
+				if err := freeTreePages(ctx, de.Tx, pager.PageNo(tbl.RootPage)); err != nil {
+					return ExecResult{}, err
+				}
+			}
+			for _, idx := range tbl.Indexes {
+				if idx.RootPage != 0 {
+					if err := freeTreePages(ctx, de.Tx, pager.PageNo(idx.RootPage)); err != nil {
+						return ExecResult{}, err
+					}
+				}
+			}
+		}
 		de.Catalog.RemoveTempTable(de.Stmt.Name)
 		return ExecResult{SchemaChanged: true}, nil
 	}

@@ -42,3 +42,30 @@ func TestNormalizeResultCodes(t *testing.T) {
 		}
 	}
 }
+
+func TestPrimaryCodeIsAndSentinelImmutability(t *testing.T) {
+	extErr := errs.New(errs.ConstraintUnique, "unique failed")
+	primTarget := errs.New(errs.Constraint, "")
+	if !errors.Is(extErr, primTarget) {
+		t.Fatalf("expected extended ConstraintUnique to match primary New(Constraint)")
+	}
+	if errors.Is(extErr, errs.New(errs.ConstraintCheck, "")) {
+		t.Fatalf("ConstraintUnique must not match ConstraintCheck")
+	}
+
+	if errs.WithEffect(nil, errs.TxTransactionRolledBack) != nil {
+		t.Fatal("WithEffect(nil) must return nil")
+	}
+	if errs.WithRetryable(nil) != nil {
+		t.Fatal("WithRetryable(nil) must return nil")
+	}
+
+	e1 := errs.WithEffect(errs.ErrBusy, errs.TxTransactionRolledBack)
+	e2 := errs.WithRetryable(errs.ErrBusy)
+	if errs.ErrBusy.TxEffect != errs.TxUnchanged || errs.ErrBusy.Retryable {
+		t.Fatalf("package sentinel ErrBusy was mutated: %+v", errs.ErrBusy)
+	}
+	if e1.TxEffect != errs.TxTransactionRolledBack || !e2.Retryable {
+		t.Fatalf("copied errors missing annotations: e1=%+v e2=%+v", e1, e2)
+	}
+}

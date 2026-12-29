@@ -57,7 +57,7 @@ func TestInterop_OurDB_ReadByCLI(t *testing.T) {
 	path := filepath.Join(dir, "ours.db")
 
 	db, err := sql.Open("sqlite",
-		path+"?mode=rw")
+		path+"?mode=rwc")
 	require.NoError(t, err)
 	ctx := context.Background()
 	require.NoError(t, exec0(db, ctx, "CREATE TABLE t(a INTEGER, b TEXT)"))
@@ -79,7 +79,7 @@ func TestInterop_OurIndex_ReadByCLI(t *testing.T) {
 	path := filepath.Join(dir, "our-idx.db")
 
 	db, err := sql.Open("sqlite",
-		path+"?mode=rw")
+		path+"?mode=rwc")
 	require.NoError(t, err)
 	ctx := context.Background()
 	require.NoError(t, exec0(db, ctx, "CREATE TABLE t(a INTEGER, b TEXT)"))
@@ -144,7 +144,7 @@ INSERT INTO t VALUES (10, 'x'), (20, 'y'), (30, 'z');
 func TestInterop_OurFsContainer_DBExtractedReadByCLI(t *testing.T) {
 	cli := requireSqlite3(t)
 	dir := t.TempDir()
-	dsn := cbsDSN(dir, "rw", "app.db")
+	dsn := cbsDSN(dir, "rwc", "app.db")
 
 	db, err := sql.Open("sqlite", dsn)
 	require.NoError(t, err)

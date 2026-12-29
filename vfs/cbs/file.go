@@ -352,11 +352,28 @@ func (f *File) Truncate(ctx context.Context, size int64) error {
 	}
 
 	f.mu.Lock()
+	if f.closed {
+		f.mu.Unlock()
+		return vfs.ErrFileClosed
+	}
+	snap := f.snap
+	bs := int64(snap.Manifest.BlockSize)
+	tailOff := size % bs
+	_, tailDirty := f.dirty[size/bs]
+	needFetch := tailOff != 0 && !tailDirty && int(size/bs) < len(snap.DB.BlocksOrig)
+	f.mu.Unlock()
+
+	if needFetch {
+		if _, err := f.acquireDirty(ctx, snap, size/bs); err != nil {
+			return err
+		}
+	}
+
+	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.closed {
 		return vfs.ErrFileClosed
 	}
-	bs := int64(f.snap.Manifest.BlockSize)
 	f.logicalSize = size
 	f.sizeKnown = true
 	// Discard dirty blocks past the new EOF (rounded up to next block).
@@ -366,8 +383,8 @@ func (f *File) Truncate(ctx context.Context, size int64) error {
 			delete(f.dirty, bidx)
 		}
 	}
-	// If shrinking into the middle of an existing dirty block, zero its tail.
-	if tailOff := size % bs; tailOff != 0 {
+	// If shrinking into the middle of an existing block, zero its tail.
+	if tailOff != 0 {
 		if dbuf, ok := f.dirty[size/bs]; ok {
 			clear(dbuf[tailOff:])
 		}
@@ -446,12 +463,13 @@ func (f *File) flush(ctx context.Context) error {
 	}
 
 	out, err := f.opts.Uploader.Commit(ctx, &upload.CommitInput{
-		Manifest:          snap.Manifest,
-		DBID:              snap.DB.DbID,
-		Dirty:             dirty,
-		DirtyRanges:       dirtyRanges,
-		LogicalBlockCount: logicalBlocks,
-		Tracker:           f.opts.Tracker,
+		Manifest:             snap.Manifest,
+		DBID:                 snap.DB.DbID,
+		Dirty:                dirty,
+		DirtyRanges:          dirtyRanges,
+		LogicalBlockCount:    logicalBlocks,
+		HasLogicalBlockCount: sizeKnown,
+		Tracker:              f.opts.Tracker,
 	})
 	if err != nil {
 		return err
@@ -601,6 +619,16 @@ func (f *File) DeviceCharacteristics() vfs.DeviceFlags {
 	return vfs.DCAtomic | vfs.DCSequential
 }
 
+// DiscardDirty drops any uncommitted dirty blocks and logical-size overrides,
+// reverting the File view to its current committed snapshot.
+func (f *File) DiscardDirty() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	clear(f.dirty)
+	f.sizeKnown = false
+	f.logicalSize = 0
+}
+
 // Lock advances the in-memory lock state machine. CBS containers use
 // optimistic concurrency at the manifest layer (not file locks) for
 // cross-process / cross-writer coordination, so this is purely a
@@ -608,6 +636,9 @@ func (f *File) DeviceCharacteristics() vfs.DeviceFlags {
 func (f *File) Lock(ctx context.Context, level vfs.LockLevel) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if level > vfs.ExclusiveLock {
+		return vfs.ErrInvalidLockTrans
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -633,6 +664,9 @@ func (f *File) Lock(ctx context.Context, level vfs.LockLevel) error {
 
 // Unlock downgrades the lock to level. level must be ≤ current level.
 func (f *File) Unlock(ctx context.Context, level vfs.LockLevel) error {
+	if level > vfs.ExclusiveLock {
+		return vfs.ErrInvalidLockTrans
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.closed {

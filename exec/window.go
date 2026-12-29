@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"github.com/eslizn/cbs/engine/format"
+	"github.com/eslizn/cbs/engine/value"
 	"github.com/eslizn/cbs/sql/ast"
 )
 
@@ -46,8 +47,8 @@ type WindowSort struct {
 	Params    *EvalContext
 	funcSpecs []WindowFuncSpec // all window functions sharing this OVER
 
-	// Collation per ORDER BY term (parallel to Over.OrderBy).
-	// Empty string means BINARY.
+	// Collation per PARTITION BY / ORDER BY term. Empty string means BINARY.
+	partCollations  []string
 	orderCollations []string
 
 	// Pre-compiled Evals for partition/order keys, function args, and frame
@@ -71,6 +72,9 @@ type WindowSort struct {
 	loadErr error // set if key compilation fails during Open
 	schema  *Schema
 }
+
+// SetPartitionCollations stores the collation per PARTITION BY term.
+func (w *WindowSort) SetPartitionCollations(colls []string) { w.partCollations = colls }
 
 // SetOrderCollations stores the collation per ORDER BY term.
 func (w *WindowSort) SetOrderCollations(colls []string) { w.orderCollations = colls }
@@ -257,7 +261,7 @@ func (w *WindowSort) partitionAndSort() {
 	groups := make(map[string][]*Row)
 	var groupOrder []string
 	for _, r := range w.rows {
-		key := encodeValues(w.partKeys, r, w.Params)
+		key := encodeValuesCollated(w.partKeys, w.partCollations, r, w.Params)
 		if _, ok := groups[key]; !ok {
 			groupOrder = append(groupOrder, key)
 		}
@@ -317,7 +321,7 @@ func (w *WindowSort) assignAll() error {
 		for i, r := range w.rows {
 			part := ""
 			if len(w.partKeys) > 0 {
-				part = encodeValues(w.partKeys, r, w.Params)
+				part = encodeValuesCollated(w.partKeys, w.partCollations, r, w.Params)
 			}
 			if i > 0 && part != prevPart {
 				for j := segStart; j < i; j++ {
@@ -340,7 +344,7 @@ func (w *WindowSort) assignAll() error {
 		// Update partition state.
 		part := ""
 		if len(w.partKeys) > 0 {
-			part = encodeValues(w.partKeys, r, w.Params)
+			part = encodeValuesCollated(w.partKeys, w.partCollations, r, w.Params)
 		}
 		if !hasPartition || part != currentPartition {
 			currentPartition = part
@@ -424,7 +428,7 @@ func (w *WindowSort) computeFunc(cf *compiledWindowFunc, rowIdx int, baseValues 
 		return w.computeFirstLastNth(rowIdx, cf.args, "nth")
 	case "NTILE":
 		return w.computeNtile(rowIdx, cf.args, partStart, partSize)
-	case "SUM", "AVG", "COUNT", "MIN", "MAX", "TOTAL", "GROUP_CONCAT",
+	case "SUM", "AVG", "COUNT", "MIN", "MAX", "TOTAL", "GROUP_CONCAT", "STRING_AGG",
 		"JSON_GROUP_ARRAY", "JSON_GROUP_OBJECT", "JSONB_GROUP_ARRAY", "JSONB_GROUP_OBJECT":
 		return w.computeAggOverFrame(cf, rowIdx)
 	default:
@@ -904,7 +908,7 @@ func (w *WindowSort) computeAggOverFrame(cf *compiledWindowFunc, rowIdx int) (fo
 	st.jsonBlob = name == "JSONB_GROUP_ARRAY" || name == "JSONB_GROUP_OBJECT"
 
 	sep := ","
-	if name == "GROUP_CONCAT" && argEval2 != nil {
+	if (name == "GROUP_CONCAT" || name == "STRING_AGG") && argEval2 != nil {
 		sv, err := argEval2(w.rows[rowIdx], w.Params)
 		if err != nil {
 			return format.Value{}, err
@@ -934,7 +938,7 @@ func (w *WindowSort) computeAggOverFrame(cf *compiledWindowFunc, rowIdx int) (fo
 		kind = AggMin
 	case "MAX":
 		kind = AggMax
-	case "GROUP_CONCAT":
+	case "GROUP_CONCAT", "STRING_AGG":
 		kind = AggGroupConcat
 	case "JSON_GROUP_ARRAY", "JSONB_GROUP_ARRAY":
 		kind = AggJsonGroupArray
@@ -1045,10 +1049,13 @@ func (w *WindowSort) orderValuesEqual(a, b []format.Value) bool {
 	return true
 }
 
-func encodeValues(keys []Eval, r *Row, params *EvalContext) string {
+func encodeValuesCollated(keys []Eval, collations []string, r *Row, params *EvalContext) string {
 	var parts []string
-	for _, k := range keys {
+	for i, k := range keys {
 		v, _ := k(r, params)
+		if i < len(collations) && collations[i] != "" {
+			v = normalizeForCollation(v, value.Collation(collations[i]))
+		}
 		parts = append(parts, encodeKey([]format.Value{v}))
 	}
 	return strings.Join(parts, "\x1e")
@@ -1062,14 +1069,14 @@ func (w *WindowSort) buildOrderKeys() []SortKey {
 			if w.loadErr == nil {
 				w.loadErr = fmt.Errorf("window: compile order key %d: %w", i, err)
 			}
-			keys[i] = SortKey{Eval: nil, Desc: ot.Desc}
+			keys[i] = SortKey{Eval: nil, Desc: ot.Desc, NullsFirst: ot.NullsFirst, NullsSet: ot.NullsSet}
 			continue
 		}
 		coll := ""
 		if i < len(w.orderCollations) {
 			coll = w.orderCollations[i]
 		}
-		keys[i] = SortKey{Eval: ev, Desc: ot.Desc, Collation: coll}
+		keys[i] = SortKey{Eval: ev, Desc: ot.Desc, NullsFirst: ot.NullsFirst, NullsSet: ot.NullsSet, Collation: coll}
 	}
 	return keys
 }
@@ -1085,14 +1092,10 @@ func (w *WindowSort) bySlice(rows []*Row, keys []SortKey) func(i, j int) bool {
 			}
 			lv, _ := k.Eval(rows[i], w.Params)
 			rv, _ := k.Eval(rows[j], w.Params)
-			c := compareValuesWithCollation(lv, rv, k.Collation)
-			if c == 0 {
-				continue
+			c := compareOrderedKey(lv, rv, k.Desc, k.NullsFirst, k.NullsSet, k.Collation)
+			if c != 0 {
+				return c < 0
 			}
-			if k.Desc {
-				return c > 0
-			}
-			return c < 0
 		}
 		return false
 	}

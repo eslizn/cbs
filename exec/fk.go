@@ -338,7 +338,7 @@ func withoutRowIDFKIndex(parent *analyzer.Table, fkCols []string) (*analyzer.Ind
 			}
 		}
 		if equalFoldCols(names, fkCols) {
-			return &analyzer.Index{RootPage: parent.RootPage, Unique: true}, true
+			return &analyzer.Index{RootPage: parent.RootPage, Unique: true, PrimaryKey: true}, true
 		}
 	}
 	for _, idx := range parent.Indexes {
@@ -387,14 +387,27 @@ func lookupParentRow(ctx context.Context, tx *pager.Tx, parent *analyzer.Table, 
 		}
 		cur := btree.NewIndexCursor(tx.AsReader(), pager.PageNo(idx.RootPage))
 		defer cur.Close()
-		cur.KeySpecs = indexKeySpecs(parent, idx)
-		if err := cur.SeekGE(ctx, keyVals); err != nil {
+		if idx.PrimaryKey {
+			cur.KeySpecs = withoutRowIDKeySpecs(parent)
+		} else {
+			cur.KeySpecs = indexKeySpecs(parent, idx)
+		}
+		probe := make([]format.Value, len(keyVals))
+		for i, v := range keyVals {
+			if i < len(parentCols) {
+				if colIdx := colIndex(parent, parentCols[i]); colIdx >= 0 {
+					v = valuecmp.ApplyAffinity(v, valuecmp.Affinity(parent.Columns[colIdx].Affinity))
+				}
+			}
+			probe[i] = v
+		}
+		if err := cur.SeekGE(ctx, probe); err != nil {
 			return false, err
 		}
 		if !cur.Valid() {
 			return false, nil
 		}
-		return btree.CompareRecordPrefix(cur.Key(), keyVals, cur.KeySpecs) == 0, nil
+		return btree.CompareRecordPrefix(cur.Key(), probe, cur.KeySpecs) == 0, nil
 	}
 	cur := btree.NewTableCursor(tx.AsReader(), pager.PageNo(parent.RootPage))
 	defer cur.Close()
@@ -494,7 +507,7 @@ func onParentDelete(ctx context.Context, tx *pager.Tx, cat Catalog, table *analy
 					return err
 				}
 			case ast.FKSetNull:
-				if err := setNullInChild(ctx, tx, otherTable, fk.Cols, parentKeyVals, table, parentCols, pageSize, reserved); err != nil {
+				if err := setNullInChild(ctx, tx, otherTable, fk.Cols, parentKeyVals, table, parentCols, cat, pageSize, reserved, options); err != nil {
 					return err
 				}
 			case ast.FKSetDefault:
@@ -548,7 +561,7 @@ func onParentUpdate(ctx context.Context, tx *pager.Tx, cat Catalog, table *analy
 					return err
 				}
 			case ast.FKSetNull:
-				if err := setNullInChild(ctx, tx, child, fk.Cols, oldKey, table, parentCols, pageSize, reserved); err != nil {
+				if err := setNullInChild(ctx, tx, child, fk.Cols, oldKey, table, parentCols, cat, pageSize, reserved, options); err != nil {
 					return err
 				}
 			case ast.FKSetDefault:
@@ -581,6 +594,48 @@ func uniqueColsForIndex(index *analyzer.Index) int {
 	return len(index.Columns)
 }
 
+func prepareChildFKUpdate(ctx context.Context, tx *pager.Tx, child *analyzer.Table, oldRowID int64, oldVals, newVals []format.Value) (int64, error) {
+	if err := computeGeneratedColumns(child, newVals, nil); err != nil {
+		return 0, err
+	}
+	if err := validateStrictTable(child, newVals); err != nil {
+		return 0, err
+	}
+	if child.WithoutRowID {
+		pkOrdinals, err := withoutRowIDPrimaryKeyOrdinals(child)
+		if err != nil {
+			return 0, err
+		}
+		if err := rejectWithoutRowIDNullPrimaryKey(child, newVals); err != nil {
+			return 0, err
+		}
+		oldPK := make([]format.Value, len(pkOrdinals))
+		for i, ordinal := range pkOrdinals {
+			if ordinal >= 0 && ordinal < len(oldVals) {
+				oldPK[i] = oldVals[ordinal]
+			}
+		}
+		if constraint := validateRowConstraintsEx(ctx, tx, child, newVals, "", 0, oldPK, nil); constraint.Err != nil {
+			return 0, constraint.Err
+		}
+		return 0, nil
+	}
+	newRowID := oldRowID
+	if alias := analyzer.RowIDAlias(child); alias >= 0 {
+		if newVals[alias].Kind != format.ValueInt {
+			return 0, errs.New(errs.Mismatch, "datatype mismatch")
+		}
+		newRowID = newVals[alias].Int
+		if rc := rowIDConflict(ctx, tx, child, newRowID, &oldRowID, ""); rc.Err != nil {
+			return 0, rc.Err
+		}
+	}
+	if constraint := validateRowConstraintsWithRowID(ctx, tx, child, newVals, "", oldRowID, nil, newRowID, nil); constraint.Err != nil {
+		return 0, constraint.Err
+	}
+	return newRowID, nil
+}
+
 func rewriteChildForeignKeys(ctx context.Context, tx *pager.Tx, child *analyzer.Table, fkCols []string, oldKey, newKey []format.Value, parent *analyzer.Table, parentCols []string, cat Catalog, pageSize, reserved uint32, options FKOptions) error {
 	type update struct {
 		rowID            int64
@@ -602,6 +657,10 @@ func rewriteChildForeignKeys(ctx context.Context, tx *pager.Tx, child *analyzer.
 		return err
 	}
 	for _, update := range updates {
+		newRowID, err := prepareChildFKUpdate(ctx, tx, child, update.rowID, update.oldVals, update.newVals)
+		if err != nil {
+			return err
+		}
 		for _, index := range child.Indexes {
 			includes, err := indexIncludesRow(child, index, update.oldVals, nil)
 			if err != nil {
@@ -610,11 +669,15 @@ func rewriteChildForeignKeys(ctx context.Context, tx *pager.Tx, child *analyzer.
 			if !includes {
 				continue
 			}
-			if err := (&btree.IndexDeleter{Tx: tx, RootPage: pager.PageNo(index.RootPage), PageSize: pageSize, Reserved: reserved, KeySpecs: indexKeySpecs(child, index)}).Delete(ctx, buildIndexKeyRecord(child, index, update.oldVals, update.rowID)); err != nil {
+			keyRec, err := buildIndexKeyRecord(child, index, update.oldVals, update.rowID, nil)
+			if err != nil {
+				return err
+			}
+			if err := (&btree.IndexDeleter{Tx: tx, RootPage: pager.PageNo(index.RootPage), PageSize: pageSize, Reserved: reserved, KeySpecs: indexKeySpecs(child, index)}).Delete(ctx, keyRec); err != nil {
 				return err
 			}
 		}
-		if err := replaceChildRow(ctx, tx, child, update.rowID, update.oldVals, update.newVals, pageSize, reserved); err != nil {
+		if err := replaceChildRow(ctx, tx, child, update.rowID, newRowID, update.oldVals, update.newVals, pageSize, reserved); err != nil {
 			return err
 		}
 		for _, index := range child.Indexes {
@@ -625,7 +688,11 @@ func rewriteChildForeignKeys(ctx context.Context, tx *pager.Tx, child *analyzer.
 			if !includes {
 				continue
 			}
-			if err := (&btree.IndexInserter{Tx: tx, RootPage: pager.PageNo(index.RootPage), PageSize: pageSize, Reserved: reserved, Unique: index.Unique, UniqueCols: uniqueColsForIndex(index), KeySpecs: indexKeySpecs(child, index)}).Insert(ctx, buildIndexKeyRecord(child, index, update.newVals, update.rowID)); err != nil {
+			keyRec, err := buildIndexKeyRecord(child, index, update.newVals, newRowID, nil)
+			if err != nil {
+				return err
+			}
+			if err := (&btree.IndexInserter{Tx: tx, RootPage: pager.PageNo(index.RootPage), PageSize: pageSize, Reserved: reserved, Unique: index.Unique, UniqueCols: uniqueColsForIndex(index), KeySpecs: indexKeySpecs(child, index)}).Insert(ctx, keyRec); err != nil {
 				return err
 			}
 		}
@@ -673,7 +740,11 @@ func cascadeDeleteFromChild(ctx context.Context, tx *pager.Tx, child *analyzer.T
 			if !includes {
 				continue
 			}
-			if err := (&btree.IndexDeleter{Tx: tx, RootPage: pager.PageNo(index.RootPage), PageSize: pageSize, Reserved: reserved, KeySpecs: indexKeySpecs(child, index)}).Delete(ctx, buildIndexKeyRecord(child, index, m.vals, m.rowID)); err != nil {
+			keyRec, err := buildIndexKeyRecord(child, index, m.vals, m.rowID, nil)
+			if err != nil {
+				return err
+			}
+			if err := (&btree.IndexDeleter{Tx: tx, RootPage: pager.PageNo(index.RootPage), PageSize: pageSize, Reserved: reserved, KeySpecs: indexKeySpecs(child, index)}).Delete(ctx, keyRec); err != nil {
 				return err
 			}
 		}
@@ -686,7 +757,7 @@ func cascadeDeleteFromChild(ctx context.Context, tx *pager.Tx, child *analyzer.T
 
 // setNullInChild sets FK columns to NULL in child rows matching the parent key.
 // Uses delete + re-insert (no in-place cell update).
-func setNullInChild(ctx context.Context, tx *pager.Tx, child *analyzer.Table, fkCols []string, parentKeyVals []format.Value, parent *analyzer.Table, parentCols []string, pageSize, reserved uint32) error {
+func setNullInChild(ctx context.Context, tx *pager.Tx, child *analyzer.Table, fkCols []string, parentKeyVals []format.Value, parent *analyzer.Table, parentCols []string, cat Catalog, pageSize, reserved uint32, options FKOptions) error {
 	// Collect matching rowIDs and updated payloads.
 	type update struct {
 		rowID   int64
@@ -705,9 +776,6 @@ func setNullInChild(ctx context.Context, tx *pager.Tx, child *analyzer.Table, fk
 					vals[colIdx] = format.Value{Kind: format.ValueNull}
 				}
 			}
-			if constraint := validateRowConstraints(ctx, tx, child, vals, "", rowID, nil); constraint.Err != nil {
-				return constraint.Err
-			}
 			updates = append(updates, update{rowID: rowID, oldVals: oldVals, newVals: append([]format.Value(nil), vals...)})
 		}
 		return nil
@@ -717,6 +785,10 @@ func setNullInChild(ctx context.Context, tx *pager.Tx, child *analyzer.Table, fk
 
 	// Apply updates: delete old row, insert with same rowID and new payload.
 	for _, u := range updates {
+		newRowID, err := prepareChildFKUpdate(ctx, tx, child, u.rowID, u.oldVals, u.newVals)
+		if err != nil {
+			return err
+		}
 		for _, index := range child.Indexes {
 			includes, err := indexIncludesRow(child, index, u.oldVals, nil)
 			if err != nil {
@@ -725,12 +797,16 @@ func setNullInChild(ctx context.Context, tx *pager.Tx, child *analyzer.Table, fk
 			if !includes {
 				continue
 			}
+			keyRec, err := buildIndexKeyRecord(child, index, u.oldVals, u.rowID, nil)
+			if err != nil {
+				return err
+			}
 			deleter := &btree.IndexDeleter{Tx: tx, RootPage: pager.PageNo(index.RootPage), PageSize: pageSize, Reserved: reserved, KeySpecs: indexKeySpecs(child, index)}
-			if err := deleter.Delete(ctx, buildIndexKeyRecord(child, index, u.oldVals, u.rowID)); err != nil {
+			if err := deleter.Delete(ctx, keyRec); err != nil {
 				return err
 			}
 		}
-		if err := replaceChildRow(ctx, tx, child, u.rowID, u.oldVals, u.newVals, pageSize, reserved); err != nil {
+		if err := replaceChildRow(ctx, tx, child, u.rowID, newRowID, u.oldVals, u.newVals, pageSize, reserved); err != nil {
 			return err
 		}
 		for _, index := range child.Indexes {
@@ -741,10 +817,17 @@ func setNullInChild(ctx context.Context, tx *pager.Tx, child *analyzer.Table, fk
 			if !includes {
 				continue
 			}
-			inserter := &btree.IndexInserter{Tx: tx, RootPage: pager.PageNo(index.RootPage), PageSize: pageSize, Reserved: reserved, Unique: index.Unique, UniqueCols: uniqueColsForIndex(index), KeySpecs: indexKeySpecs(child, index)}
-			if err := inserter.Insert(ctx, buildIndexKeyRecord(child, index, u.newVals, u.rowID)); err != nil {
+			keyRec, err := buildIndexKeyRecord(child, index, u.newVals, newRowID, nil)
+			if err != nil {
 				return err
 			}
+			inserter := &btree.IndexInserter{Tx: tx, RootPage: pager.PageNo(index.RootPage), PageSize: pageSize, Reserved: reserved, Unique: index.Unique, UniqueCols: uniqueColsForIndex(index), KeySpecs: indexKeySpecs(child, index)}
+			if err := inserter.Insert(ctx, keyRec); err != nil {
+				return err
+			}
+		}
+		if err := onParentUpdate(ctx, tx, cat, child, u.oldVals, u.newVals, pageSize, reserved, options); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -777,9 +860,6 @@ func setDefaultInChild(ctx context.Context, tx *pager.Tx, child *analyzer.Table,
 				}
 				vals[ordinal] = applyAffinity(value, child.Columns[ordinal].Affinity)
 			}
-			if err := checkFKReferences(ctx, tx, cat, child, vals, FKOptions{Enabled: options.Enabled, ForceImmediate: true}); err != nil {
-				return err
-			}
 			updates = append(updates, update{rowID, oldVals, append([]format.Value(nil), vals...)})
 		}
 		return nil
@@ -787,6 +867,13 @@ func setDefaultInChild(ctx context.Context, tx *pager.Tx, child *analyzer.Table,
 		return err
 	}
 	for _, update := range updates {
+		newRowID, err := prepareChildFKUpdate(ctx, tx, child, update.rowID, update.oldVals, update.newVals)
+		if err != nil {
+			return err
+		}
+		if err := checkFKReferences(ctx, tx, cat, child, update.newVals, FKOptions{Enabled: options.Enabled, ForceImmediate: true}); err != nil {
+			return err
+		}
 		for _, index := range child.Indexes {
 			includes, err := indexIncludesRow(child, index, update.oldVals, nil)
 			if err != nil {
@@ -795,11 +882,15 @@ func setDefaultInChild(ctx context.Context, tx *pager.Tx, child *analyzer.Table,
 			if !includes {
 				continue
 			}
-			if err := (&btree.IndexDeleter{Tx: tx, RootPage: pager.PageNo(index.RootPage), PageSize: pageSize, Reserved: reserved, KeySpecs: indexKeySpecs(child, index)}).Delete(ctx, buildIndexKeyRecord(child, index, update.oldVals, update.rowID)); err != nil {
+			keyRec, err := buildIndexKeyRecord(child, index, update.oldVals, update.rowID, nil)
+			if err != nil {
+				return err
+			}
+			if err := (&btree.IndexDeleter{Tx: tx, RootPage: pager.PageNo(index.RootPage), PageSize: pageSize, Reserved: reserved, KeySpecs: indexKeySpecs(child, index)}).Delete(ctx, keyRec); err != nil {
 				return err
 			}
 		}
-		if err := replaceChildRow(ctx, tx, child, update.rowID, update.oldVals, update.newVals, pageSize, reserved); err != nil {
+		if err := replaceChildRow(ctx, tx, child, update.rowID, newRowID, update.oldVals, update.newVals, pageSize, reserved); err != nil {
 			return err
 		}
 		for _, index := range child.Indexes {
@@ -810,9 +901,16 @@ func setDefaultInChild(ctx context.Context, tx *pager.Tx, child *analyzer.Table,
 			if !includes {
 				continue
 			}
-			if err := (&btree.IndexInserter{Tx: tx, RootPage: pager.PageNo(index.RootPage), PageSize: pageSize, Reserved: reserved, Unique: index.Unique, UniqueCols: uniqueColsForIndex(index), KeySpecs: indexKeySpecs(child, index)}).Insert(ctx, buildIndexKeyRecord(child, index, update.newVals, update.rowID)); err != nil {
+			keyRec, err := buildIndexKeyRecord(child, index, update.newVals, newRowID, nil)
+			if err != nil {
 				return err
 			}
+			if err := (&btree.IndexInserter{Tx: tx, RootPage: pager.PageNo(index.RootPage), PageSize: pageSize, Reserved: reserved, Unique: index.Unique, UniqueCols: uniqueColsForIndex(index), KeySpecs: indexKeySpecs(child, index)}).Insert(ctx, keyRec); err != nil {
+				return err
+			}
+		}
+		if err := onParentUpdate(ctx, tx, cat, child, update.oldVals, update.newVals, pageSize, reserved, options); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -874,8 +972,9 @@ func scanChildRows(ctx context.Context, tx *pager.Tx, child *analyzer.Table, vis
 }
 
 // replaceChildRow deletes the old row and re-inserts the updated values,
-// preserving the rowid (rowid tables) or PRIMARY KEY (WITHOUT ROWID).
-func replaceChildRow(ctx context.Context, tx *pager.Tx, child *analyzer.Table, rowID int64, oldVals, newVals []format.Value, pageSize, reserved uint32) error {
+// preserving the rowid (rowid tables) or PRIMARY KEY (WITHOUT ROWID) unless
+// an INTEGER PRIMARY KEY alias update changed newRowID.
+func replaceChildRow(ctx context.Context, tx *pager.Tx, child *analyzer.Table, oldRowID, newRowID int64, oldVals, newVals []format.Value, pageSize, reserved uint32) error {
 	if child.WithoutRowID {
 		oldPayload, err := encodeWithoutRowIDRecord(child, oldVals)
 		if err != nil {
@@ -894,10 +993,10 @@ func replaceChildRow(ctx context.Context, tx *pager.Tx, child *analyzer.Table, r
 		}
 		return (&btree.IndexInserter{Tx: tx, RootPage: pager.PageNo(child.RootPage), PageSize: pageSize, Reserved: reserved, Unique: true, UniqueCols: len(pk), KeySpecs: withoutRowIDKeySpecs(child)}).Insert(ctx, newPayload)
 	}
-	if err := (&btree.Deleter{Tx: tx, RootPage: pager.PageNo(child.RootPage), PageSize: pageSize, Reserved: reserved}).Delete(ctx, rowID); err != nil {
+	if err := (&btree.Deleter{Tx: tx, RootPage: pager.PageNo(child.RootPage), PageSize: pageSize, Reserved: reserved}).Delete(ctx, oldRowID); err != nil {
 		return err
 	}
-	return (&btree.SplittingInserter{Tx: tx, RootPage: pager.PageNo(child.RootPage), PageSize: pageSize, Reserved: reserved}).Insert(ctx, rowID, encodeTableRecord(child, newVals))
+	return (&btree.SplittingInserter{Tx: tx, RootPage: pager.PageNo(child.RootPage), PageSize: pageSize, Reserved: reserved}).Insert(ctx, newRowID, encodeTableRecord(child, newVals))
 }
 
 // deleteChildRow removes one child row, using the PK record for WITHOUT

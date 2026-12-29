@@ -43,18 +43,28 @@ func newFTS5SegmentWriter(segid int64, pgsz int) *fts5SegmentWriter {
 	}
 }
 
-// writeTerm appends one term and its encoded doclist.
+func (w *fts5SegmentWriter) maxLeafSize() int {
+	if w.pgsz > 65535 {
+		return 65535
+	}
+	return w.pgsz
+}
+
+// writeTerm appends one term and its encoded doclist, splitting oversized
+// doclists across continuation leaf pages so the 16-bit szLeaf header never
+// truncates.
 func (w *fts5SegmentWriter) writeTerm(term string, doclist []byte) {
+	maxLeaf := w.maxLeafSize()
 	// Term bytes are prefixed with '0' (FTS5_MAIN_PREFIX) before the
 	// dictionary ordering, matching the reference index.
 	stored := append([]byte{FTS5MainPrefix}, term...)
-	if len(w.buf)+len(w.pgidx)+len(stored)+len(doclist)+12 >= w.pgsz && len(w.buf) > 4 {
+	if len(w.buf) > 4 && len(w.buf)+len(w.pgidx)+len(stored)+len(doclist)+12 >= maxLeaf {
 		w.flushLeaf()
 	}
 	if w.first && len(w.firstTermCur) == 0 {
 		w.firstTermCur = append([]byte{}, stored...)
 	}
-	// pgidx entry: offset delta (header-inclusive), first entry is 4.
+	// pgidx entry: offset delta (header-inclusive), first entry is 4 (or contEnd).
 	var tmp [10]byte
 	n := fts5PutVarint(tmp[:], uint64(len(w.buf)-w.iPrevOff))
 	w.pgidx = append(w.pgidx, tmp[:n]...)
@@ -81,7 +91,84 @@ func (w *fts5SegmentWriter) writeTerm(term string, doclist []byte) {
 		w.buf = append(w.buf, stored[prefix:]...)
 	}
 	w.prevTerm = append(w.prevTerm[:0], stored...)
-	w.buf = append(w.buf, doclist...)
+	if len(w.buf)+len(doclist)+len(w.pgidx) <= maxLeaf {
+		w.buf = append(w.buf, doclist...)
+		return
+	}
+	w.writeSplitDoclist(doclist, maxLeaf)
+}
+
+func (w *fts5SegmentWriter) writeSplitDoclist(doclist []byte, maxLeaf int) {
+	var tmp [10]byte
+	pos := 0
+	absRowID := int64(0)
+	needAbsRowID := false
+	for pos < len(doclist) {
+		delta, n1 := fts5GetVarint(doclist[pos:])
+		absRowID += int64(delta)
+		restStart := pos + n1
+		nPos, n2 := fts5GetVarint(doclist[restStart:])
+		entryEnd := restStart + n2 + int(nPos>>1)
+		if entryEnd > len(doclist) {
+			entryEnd = len(doclist)
+		}
+		posPrev := pos
+		pos = entryEnd
+
+		var entryBytes []byte
+		if needAbsRowID {
+			k := fts5PutVarint(tmp[:], uint64(absRowID))
+			entryBytes = make([]byte, k+(entryEnd-restStart))
+			copy(entryBytes, tmp[:k])
+			copy(entryBytes[k:], doclist[restStart:entryEnd])
+		} else {
+			entryBytes = doclist[posPrev:entryEnd]
+		}
+
+		avail := maxLeaf - len(w.buf) - len(w.pgidx)
+		if len(entryBytes) <= avail {
+			if needAbsRowID {
+				w.markFirstRowidHere()
+				needAbsRowID = false
+			}
+			w.buf = append(w.buf, entryBytes...)
+			continue
+		}
+
+		// Entry does not fit on the current page. Build its absolute-rowid
+		// form in case it starts at the beginning of a fresh continuation leaf.
+		k := fts5PutVarint(tmp[:], uint64(absRowID))
+		absEntryLen := k + (entryEnd - restStart)
+		if len(w.buf) > 4 && (4+absEntryLen <= maxLeaf || avail < 10) {
+			w.flushLeaf()
+			entryBytes = make([]byte, absEntryLen)
+			copy(entryBytes, tmp[:k])
+			copy(entryBytes[k:], doclist[restStart:entryEnd])
+			w.markFirstRowidHere()
+			needAbsRowID = false
+		} else if needAbsRowID {
+			w.markFirstRowidHere()
+			needAbsRowID = false
+		}
+
+		for len(entryBytes) > maxLeaf-len(w.buf)-len(w.pgidx) {
+			take := maxLeaf - len(w.buf) - len(w.pgidx)
+			w.buf = append(w.buf, entryBytes[:take]...)
+			entryBytes = entryBytes[take:]
+			w.flushLeaf()
+			needAbsRowID = true
+		}
+		w.buf = append(w.buf, entryBytes...)
+	}
+}
+
+func (w *fts5SegmentWriter) markFirstRowidHere() {
+	if !w.firstRowidSet {
+		off := len(w.buf)
+		w.buf[0] = byte(off >> 8)
+		w.buf[1] = byte(off)
+		w.firstRowidSet = true
+	}
 }
 
 // writeRowid records the first rowid written to a page in the header
@@ -90,11 +177,8 @@ func (w *fts5SegmentWriter) writeFirstRowid(rowid int64) {
 	if !w.firstRowidSet {
 		var tmp [10]byte
 		n := fts5PutVarint(tmp[:], uint64(rowid))
-		off := len(w.buf)
+		w.markFirstRowidHere()
 		w.buf = append(w.buf, tmp[:n]...)
-		w.buf[0] = byte(off >> 8)
-		w.buf[1] = byte(off)
-		w.firstRowidSet = true
 	}
 }
 
@@ -162,7 +246,8 @@ func (t *FTS5Table) writeSegmentLocked(
 		}
 	}
 	// _idx rows: page 1 carries an empty term (the writer's initial btterm);
-	// pages 2..n carry their first stored term. pgno = page*2.
+	// pages 2..n carry their first stored term (pure continuation pages with
+	// no new terms do not emit an _idx row). pgno = page*2.
 	in := &btree.IndexInserter{
 		Tx: tx, RootPage: pager.PageNo(idxRoot),
 		PageSize: pageSize, Reserved: reserved,
@@ -173,8 +258,13 @@ func (t *FTS5Table) writeSegmentLocked(
 	}
 	for pg := int64(1); pg <= last; pg++ {
 		var term []byte
-		if pg > 1 && int(pg)-1 < len(w.firstTerm) {
-			term = w.firstTerm[pg-1]
+		if pg > 1 {
+			if int(pg)-1 < len(w.firstTerm) {
+				term = w.firstTerm[pg-1]
+			}
+			if len(term) == 0 {
+				continue
+			}
 		}
 		payload := format.EncodeRecord([]format.Value{
 			{Kind: format.ValueInt, Int: segid},

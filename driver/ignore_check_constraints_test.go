@@ -30,7 +30,7 @@ func TestReadUncommittedState(t *testing.T) {
 
 func TestReadUncommittedDoesNotExposeUncommittedRows(t *testing.T) {
 	ctx := context.Background()
-	dsn := t.TempDir() + "/read-uncommitted.db?mode=rw"
+	dsn := t.TempDir() + "/read-uncommitted.db?mode=rwc"
 	seed, err := sql.Open("sqlite", dsn)
 	require.NoError(t, err)
 	defer seed.Close()
@@ -119,7 +119,7 @@ func TestDataVersionChangesForAnotherConnectionCommit(t *testing.T) {
 	mem := batteryDB(t)
 	var memVersion int64
 	require.NoError(t, mem.QueryRowContext(ctx, "PRAGMA data_version").Scan(&memVersion))
-	dsn := t.TempDir() + "/data-version.db?mode=rw"
+	dsn := t.TempDir() + "/data-version.db?mode=rwc"
 	seed, err := sql.Open("sqlite", dsn)
 	require.NoError(t, err)
 	defer seed.Close()

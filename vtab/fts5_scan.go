@@ -34,6 +34,14 @@ func (t *FTS5Table) Open(ctx context.Context) (Cursor, error) {
 			return nil, fmt.Errorf("vtab: fts5 %q: %s_content shadow table not found", t.name, t.name)
 		}
 		c.contentRoot = root
+	} else if t.content == fts5ContentExternal {
+		extRoot, colIdxs, rowidIdx, err := t.resolveExternalLayout()
+		if err != nil {
+			return nil, err
+		}
+		c.extRoot = extRoot
+		c.extColIdxs = colIdxs
+		c.extRowidIdx = rowidIdx
 	} else if t.columnsize {
 		root, ok := t.store.ShadowRoot(t.name + "_docsize")
 		if !ok {
@@ -51,6 +59,9 @@ type FTS5Cursor struct {
 	pgr         pager.Pager
 	cols        int
 	contentRoot int64
+	extRoot     int64
+	extColIdxs  []int
+	extRowidIdx int
 	docsizeRoot int64
 	cur         *btree.TableCursor
 	rowID       int64
@@ -65,15 +76,15 @@ type FTS5Cursor struct {
 func (c *FTS5Cursor) Next(ctx context.Context) (*Row, error) {
 	if !c.started {
 		c.started = true
-		if c.contentRoot != 0 {
-			c.cur = btree.NewTableCursor(c.pgr, pager.PageNo(c.contentRoot))
-			if err := c.cur.First(ctx); err != nil {
-				c.cur.Close()
-				c.cur = nil
-				return nil, err
-			}
-		} else if c.docsizeRoot != 0 {
-			c.cur = btree.NewTableCursor(c.pgr, pager.PageNo(c.docsizeRoot))
+		scanRoot := c.contentRoot
+		if scanRoot == 0 {
+			scanRoot = c.extRoot
+		}
+		if scanRoot == 0 {
+			scanRoot = c.docsizeRoot
+		}
+		if scanRoot != 0 {
+			c.cur = btree.NewTableCursor(c.pgr, pager.PageNo(scanRoot))
 			if err := c.cur.First(ctx); err != nil {
 				c.cur.Close()
 				c.cur = nil
@@ -90,9 +101,6 @@ func (c *FTS5Cursor) Next(ctx context.Context) (*Row, error) {
 		return nil, nil
 	}
 	c.rowID = c.cur.RowID()
-	if c.state != nil {
-		c.state.RowID = c.rowID
-	}
 	if c.contentRoot != 0 {
 		rec, _, err := format.DecodeRecord(c.cur.Payload())
 		if err != nil {
@@ -106,12 +114,21 @@ func (c *FTS5Cursor) Next(ctx context.Context) (*Row, error) {
 				c.values[i] = format.Value{Kind: format.ValueNull}
 			}
 		}
+	} else if c.extRoot != 0 {
+		rec, _, err := format.DecodeRecord(c.cur.Payload())
+		if err != nil {
+			return nil, err
+		}
+		c.rowID, c.values = extractExternalRow(c.cur.RowID(), &rec, c.extColIdxs, c.extRowidIdx)
 	} else {
 		vals := make([]format.Value, c.cols)
 		for i := range vals {
 			vals[i] = format.Value{Kind: format.ValueNull}
 		}
 		c.values = vals
+	}
+	if c.state != nil {
+		c.state.RowID = c.rowID
 	}
 	row := &Row{RowID: c.rowID, Values: c.values}
 	if err := c.cur.Next(ctx); err != nil {

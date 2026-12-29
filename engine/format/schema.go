@@ -40,12 +40,17 @@ func LoadSchema(
 	var entries []SchemaEntry
 	visit := newPageStack()
 	visit.push(1)
+	visited := make(map[uint32]struct{})
 
 	for {
 		pgno, ok := visit.pop()
 		if !ok {
 			break
 		}
+		if _, seen := visited[pgno]; seen {
+			return nil, ErrCorruptCellPointer
+		}
+		visited[pgno] = struct{}{}
 		page, err := fetch(pgno)
 		if err != nil {
 			return nil, err

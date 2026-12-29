@@ -72,8 +72,8 @@ func New(cfg Config) (*Backend, error) {
 		return nil, errors.New("gcs backend: AuthMethod is required")
 	}
 
-	prefix := cfg.KeyPrefix
-	if prefix != "" && !strings.HasSuffix(prefix, "/") {
+	prefix := strings.Trim(cfg.KeyPrefix, "/")
+	if prefix != "" {
 		prefix += "/"
 	}
 
@@ -228,9 +228,13 @@ func (b *Backend) putObject(ctx context.Context, key string, body io.Reader, opt
 	if err := validateKey(key); err != nil {
 		return "", err
 	}
-	data, err := io.ReadAll(body)
-	if err != nil {
-		return "", err
+	var data []byte
+	if body != nil {
+		var err error
+		data, err = io.ReadAll(body)
+		if err != nil {
+			return "", err
+		}
 	}
 	fullKey := b.keyOf(key)
 	u := fmt.Sprintf("%s/b/%s/o?uploadType=media&name=%s", b.uploadURL, url.PathEscape(b.config.Bucket), url.QueryEscape(fullKey))

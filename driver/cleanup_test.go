@@ -19,7 +19,7 @@ import (
 // reclaim them while keeping the live table intact.
 func TestCleanup_EndToEnd_FsContainer(t *testing.T) {
 	dir := t.TempDir()
-	dsn := cbsDSN(dir, "rw", "app.db")
+	dsn := cbsDSN(dir, "rwc", "app.db")
 
 	db, err := sql.Open("sqlite", dsn)
 	require.NoError(t, err)
@@ -52,7 +52,7 @@ func TestCleanup_EndToEnd_FsContainer(t *testing.T) {
 // should leave block count unchanged.
 func TestCleanup_DryRun_NoMutation(t *testing.T) {
 	dir := t.TempDir()
-	dsn := cbsDSN(dir, "rw", "app.db")
+	dsn := cbsDSN(dir, "rwc", "app.db")
 	db, _ := sql.Open("sqlite", dsn)
 	ctx := context.Background()
 	require.NoError(t, exec0(db, ctx, "CREATE TABLE t(a INTEGER)"))
@@ -78,7 +78,7 @@ func TestCleanup_DryRun_NoMutation(t *testing.T) {
 // strays at Time=0 which still get picked up).
 func TestCleanup_LongGrace_LeavesPendingDelBlocks(t *testing.T) {
 	dir := t.TempDir()
-	dsn := cbsDSN(dir, "rw", "app.db")
+	dsn := cbsDSN(dir, "rwc", "app.db")
 	db, _ := sql.Open("sqlite", dsn)
 	ctx := context.Background()
 	require.NoError(t, exec0(db, ctx, "CREATE TABLE t(a INTEGER)"))

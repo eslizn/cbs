@@ -219,7 +219,7 @@ func TestDriver_Trigger_Validation(t *testing.T) {
 func TestDriver_Trigger_PersistsAcrossReopen(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "trig.db")
-	dsn := path + "?mode=rw"
+	dsn := path + "?mode=rwc"
 	ctx := context.Background()
 	{
 		db, _ := sql.Open("sqlite", dsn)

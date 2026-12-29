@@ -37,11 +37,11 @@ func (s *Stmt) execCreateTable(ctx context.Context, st *ast.CreateTableStmt, par
 		if st.IfNotExists && s.catalog.Lookup(st.Name) != nil {
 			return &ExecResult{}, nil
 		}
-		dmlCat, err := s.dmlCatalog(st.AsSelect.With)
+		dmlCat, err := s.queryCatalog(nil, st.AsSelect)
 		if err != nil {
 			return nil, err
 		}
-		analyzed, err := analyzer.Analyze(st.AsSelect, dmlCat)
+		analyzed, err := analyzer.AnalyzeQuery(st.AsSelect, dmlCat)
 		if err != nil {
 			return nil, fmt.Errorf("create-table-as-select: %w", err)
 		}
@@ -114,14 +114,13 @@ func (s *Stmt) execCreateTable(ctx context.Context, st *ast.CreateTableStmt, par
 // declared type, INTEGER becomes "INT", NUMERIC becomes "NUM").
 func ctasColumns(analyzed *analyzer.Analyzed) []analyzer.Column {
 	names := analyzed.OutputNames
-	var affs []analyzer.Affinity
-	if analyzed.Union != nil {
-		affs = analyzed.UnionAffinities
-	} else {
-		affs = make([]analyzer.Affinity, len(analyzed.OutputCols))
-		for i, rc := range analyzed.OutputCols {
-			affs[i] = ctasExprAffinity(rc.Expr)
-		}
+	colsSrc := analyzed.OutputCols
+	if len(analyzed.UnionMembers) > 0 {
+		colsSrc = analyzed.UnionMembers[0].OutputCols
+	}
+	affs := make([]analyzer.Affinity, len(colsSrc))
+	for i, rc := range colsSrc {
+		affs[i] = ctasExprAffinity(rc.Expr)
 	}
 	cols := make([]analyzer.Column, len(names))
 	seen := make(map[string]bool, len(names))

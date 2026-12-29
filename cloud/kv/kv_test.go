@@ -28,7 +28,7 @@ func buildKVBytes(t *testing.T, rows map[string]string) []byte {
 	dir := t.TempDir()
 
 	db, err := sql.Open("sqlite",
-		"s3:///"+filepath.ToSlash(dir)+"?db=kv.db&mode=rw")
+		"s3:///"+filepath.ToSlash(dir)+"?db=kv.db&mode=rwc")
 	require.NoError(t, err)
 
 	ctx := context.Background()
@@ -192,7 +192,7 @@ func TestKV_SchemaMismatch(t *testing.T) {
 	// Upload a SQLite db whose only table is NOT named "kv".
 	dir := t.TempDir()
 	db, err := sql.Open("sqlite",
-		"s3:///"+filepath.ToSlash(dir)+"?db=other.db&mode=rw")
+		"s3:///"+filepath.ToSlash(dir)+"?db=other.db&mode=rwc")
 	require.NoError(t, err)
 	_, err = db.ExecContext(context.Background(), "CREATE TABLE other(a INTEGER)")
 	require.NoError(t, err)

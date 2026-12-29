@@ -92,7 +92,13 @@ func newFTS5Table(args []string) (*FTS5Table, error) {
 		pending:    make(map[string]*fts5Doclist),
 		nextSegid:  1,
 	}
+	type unindexedOpt struct {
+		idx int
+		raw string
+	}
 	var cols []string
+	var colUnindexed []bool
+	var pendingUnindexed []unindexedOpt
 	for i := 1; i < len(args); i++ {
 		a := strings.TrimSpace(args[i])
 		if a == "" {
@@ -163,10 +169,7 @@ func newFTS5Table(args []string) (*FTS5Table, error) {
 				if err != nil || idx < 0 {
 					return nil, fmt.Errorf("fts5: invalid unindexed option: %s", a)
 				}
-				for len(t.unindexed) <= idx {
-					t.unindexed = append(t.unindexed, false)
-				}
-				t.unindexed[idx] = true
+				pendingUnindexed = append(pendingUnindexed, unindexedOpt{idx: idx, raw: a})
 			default:
 				return nil, fmt.Errorf("unrecognized option: %q", name)
 			}
@@ -176,24 +179,26 @@ func newFTS5Table(args []string) (*FTS5Table, error) {
 		if colName == "" {
 			continue
 		}
-		colIdx := len(cols)
 		cols = append(cols, colName)
-		if unindexed {
-			for len(t.unindexed) <= colIdx {
-				t.unindexed = append(t.unindexed, false)
-			}
-			t.unindexed[colIdx] = true
-		}
+		colUnindexed = append(colUnindexed, unindexed)
 	}
 	if t.contentlessDelete && t.content != fts5ContentNone {
 		return nil, fmt.Errorf("contentless_delete=1 requires a contentless table")
+	}
+	if t.contentlessDelete && !t.columnsize {
+		return nil, fmt.Errorf("contentless_delete=1 is incompatible with columnsize=0")
 	}
 	if len(cols) == 0 {
 		cols = []string{"content"}
 	}
 	t.cols = cols
-	for len(t.unindexed) < len(cols) {
-		t.unindexed = append(t.unindexed, false)
+	t.unindexed = make([]bool, len(cols))
+	copy(t.unindexed, colUnindexed)
+	for _, u := range pendingUnindexed {
+		if u.idx >= len(cols) {
+			return nil, fmt.Errorf("fts5: invalid unindexed option: %s", u.raw)
+		}
+		t.unindexed[u.idx] = true
 	}
 	return t, nil
 }

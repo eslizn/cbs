@@ -1,11 +1,16 @@
 package upload
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"math/rand"
 	"testing"
 	"time"
 
+	"github.com/eslizn/cbs/cloud/backend"
+	"github.com/eslizn/cbs/cloud/backend/fault"
+	fsbk "github.com/eslizn/cbs/cloud/backend/fs"
 	"github.com/eslizn/cbs/cloud/manifest"
 	"github.com/stretchr/testify/require"
 )
@@ -109,4 +114,88 @@ func TestUploader_AppendRetiredBlocks(t *testing.T) {
 	require.Len(t, m.DelBlocks, 2)
 	require.Equal(t, retiredID, m.DelBlocks[1].BlockID)
 	require.Equal(t, uint64(now.UnixMilli()), m.DelBlocks[1].Time)
+}
+
+func TestUploader_ZeroHolesTruncateZeroAndRebaseFilter(t *testing.T) {
+	ctx := context.Background()
+	b, err := fsbk.New(t.TempDir())
+	require.NoError(t, err)
+
+	m0 := &manifest.Manifest{
+		Version: manifest.Version, BlockSize: 4096, NameBytes: 24, MaxDbID: 1,
+		DBs: []manifest.DB{{DbID: 1, Version: 1, Name: "app"}},
+	}
+	raw0, err := m0.Encode()
+	require.NoError(t, err)
+	et0, err := b.Put(ctx, manifest.ManifestFile, bytes.NewReader(raw0), backend.PutOptions{})
+	require.NoError(t, err)
+	m0.ETag = string(et0)
+
+	up := &Uploader{Backend: b}
+
+	// 1. Negative block index rejected.
+	_, err = up.Commit(ctx, &CommitInput{
+		Manifest: m0, DBID: 1,
+		Dirty: map[int64][]byte{-1: make([]byte, 4096)},
+	})
+	require.Error(t, err)
+
+	// 2. Sparse write at block 2 (blocks 0 and 1 are nil holes -> zero block uploaded once and reused).
+	b2 := bytes.Repeat([]byte{0x42}, 4096)
+	out1, err := up.Commit(ctx, &CommitInput{
+		Manifest: m0, DBID: 1,
+		Dirty: map[int64][]byte{2: b2},
+	})
+	require.NoError(t, err)
+	require.Len(t, out1.Manifest.DBs[0].BlocksOrig, 3)
+	require.Equal(t, out1.Manifest.DBs[0].BlocksOrig[0], out1.Manifest.DBs[0].BlocksOrig[1])
+
+	// 3. Zero-block upload error propagation when backend fails Put.
+	failBk := fault.New(b)
+	failBk.Inject(errors.New("put boom")).On("Put").AtCall(1).Add()
+	_, err = (&Uploader{Backend: failBk}).Commit(ctx, &CommitInput{
+		Manifest: m0, DBID: 1,
+		LogicalBlockCount:    1,
+		HasLogicalBlockCount: true,
+	})
+	require.Error(t, err)
+
+	// 4. Dirty block upload error propagation.
+	failBk2 := fault.New(b)
+	failBk2.Inject(errors.New("dirty put boom")).On("Put").AtCall(1).Add()
+	_, err = (&Uploader{Backend: failBk2}).Commit(ctx, &CommitInput{
+		Manifest: m0, DBID: 1,
+		Dirty: map[int64][]byte{0: bytes.Repeat([]byte{0x99}, 4096)},
+	})
+	require.Error(t, err)
+
+	// 5. Explicit HasLogicalBlockCount=true, LogicalBlockCount=0 truncates to 0 blocks.
+	outZero, err := up.Commit(ctx, &CommitInput{
+		Manifest:             out1.Manifest,
+		DBID:                 1,
+		LogicalBlockCount:    0,
+		HasLogicalBlockCount: true,
+	})
+	require.NoError(t, err)
+	require.Empty(t, outZero.Manifest.DBs[0].BlocksOrig)
+
+	// 6. Rebase strips DelBlocks entries that remain live on another DB.
+	sharedID := idHex(0x77)
+	baseM := &manifest.Manifest{
+		Version: manifest.Version, BlockSize: 4096, NameBytes: 24, MaxDbID: 2,
+		DBs: []manifest.DB{
+			{DbID: 1, Version: 1, Name: "d1", BlocksOrig: []manifest.BlockID{sharedID}},
+			{DbID: 2, Version: 1, Name: "d2", BlocksOrig: []manifest.BlockID{idHex(0x88)}},
+		},
+	}
+	localM := cloneManifest(baseM)
+	localM.DBs[1].BlocksOrig[0] = sharedID
+	localM.DBs[1].Version = 2
+	cloudM := cloneManifest(baseM)
+	cloudM.DBs[0].BlocksOrig = nil
+	cloudM.DBs[0].Version = 2
+	cloudM.DelBlocks = []manifest.GCEntry{{BlockID: sharedID, Time: 500}}
+	reb, err := Rebase(baseM, localM, cloudM)
+	require.NoError(t, err)
+	require.Empty(t, reb.DelBlocks)
 }

@@ -2,7 +2,9 @@ package driver
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,6 +17,7 @@ import (
 	daemonclient "github.com/eslizn/cbs/internal/daemon/client"
 	clientvfs "github.com/eslizn/cbs/internal/daemon/clientvfs"
 	"github.com/eslizn/cbs/internal/daemon/protocol"
+	"github.com/eslizn/cbs/vfs"
 	cbsvfs "github.com/eslizn/cbs/vfs/cbs"
 )
 
@@ -30,6 +33,11 @@ type daemonS3Auth struct {
 	SecretKey    string `json:"secret_key,omitempty"`
 	SessionToken string `json:"session_token,omitempty"`
 	CustomAuth   string `json:"custom_auth,omitempty"`
+}
+
+func defaultDaemonAlias(storage, account, container string) string {
+	sum := sha256.Sum256([]byte(storage + "\x00" + account + "\x00" + container))
+	return "cbs-" + hex.EncodeToString(sum[:8])
 }
 
 func daemonS3Attach(dsn *DSN) (string, string, error) {
@@ -70,7 +78,7 @@ func openCBSViaDaemon(ctx context.Context, dsn *DSN, storage, account, container
 	}
 	alias := dsn.DaemonAlias
 	if alias == "" {
-		alias = "cbs"
+		alias = defaultDaemonAlias(storage, account, container)
 	}
 	flags := protocol.AttachIfNot
 	if dsn.DaemonSecure {
@@ -132,16 +140,7 @@ func openCBSViaDaemon(ctx context.Context, dsn *DSN, storage, account, container
 		_ = provider.Close(context.Background())
 		return nil, err
 	}
-	first := make([]byte, 100)
-	if n, readErr := file.ReadAt(ctx, first, 0); readErr != nil || n < len(first) {
-		_ = file.Close()
-		_ = provider.Close(context.Background())
-		if readErr != nil {
-			return nil, fmt.Errorf("cbs daemon: read database header: %w", readErr)
-		}
-		return nil, errors.New("cbs daemon: database header is truncated")
-	}
-	hdr, err := decodeDaemonHeader(first)
+	hdr, err := lockAndReadDaemonHeader(ctx, file)
 	if err != nil {
 		_ = file.Close()
 		_ = provider.Close(context.Background())
@@ -163,6 +162,7 @@ func openCBSViaDaemon(ctx context.Context, dsn *DSN, storage, account, container
 		_ = provider.Close(context.Background())
 	}
 	cat, err := loadCatalog(ctx, conn.pager, hdr, conn.vtabShadowStore())
+	_ = file.Unlock(context.Background(), vfs.NoLock)
 	if err != nil {
 		conn.closer()
 		return nil, err
@@ -170,6 +170,20 @@ func openCBSViaDaemon(ctx context.Context, dsn *DSN, storage, account, container
 	conn.catalog = cat
 	installManagementTables(conn.catalog, conn.management)
 	return conn, nil
+}
+
+func lockAndReadDaemonHeader(ctx context.Context, file *cbsvfs.File) (*format.DBHeader, error) {
+	if err := file.Lock(ctx, vfs.SharedLock); err != nil {
+		return nil, err
+	}
+	first := make([]byte, 100)
+	if n, readErr := file.ReadAt(ctx, first, 0); readErr != nil || n < len(first) {
+		if readErr != nil {
+			return nil, fmt.Errorf("cbs daemon: read database header: %w", readErr)
+		}
+		return nil, errors.New("cbs daemon: database header is truncated")
+	}
+	return decodeDaemonHeader(first)
 }
 
 // execRuntime is kept as a tiny seam so daemon opening cannot accidentally

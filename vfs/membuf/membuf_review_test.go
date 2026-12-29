@@ -31,6 +31,11 @@ func TestMemBuf_ClosedCanceledAndGrowWithinCap(t *testing.T) {
 	require.ErrorIs(t, f.Truncate(canceled, 1), context.Canceled)
 	require.ErrorIs(t, f.Sync(canceled, vfs.SyncFull), context.Canceled)
 
+	// Invalid LockLevel bounds before close.
+	fBounds := NewRW(4)
+	require.ErrorIs(t, fBounds.Lock(ctx, vfs.LockLevel(99)), vfs.ErrInvalidLockTrans)
+	require.ErrorIs(t, fBounds.Unlock(ctx, vfs.LockLevel(99)), vfs.ErrInvalidLockTrans)
+
 	// Closed file checks.
 	require.NoError(t, f.Close())
 	_, err = f.FileSize(ctx)

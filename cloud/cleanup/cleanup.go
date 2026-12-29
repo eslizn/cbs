@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"io"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -59,13 +60,28 @@ type Options struct {
 
 // Stats summarises one cleanup Run.
 type Stats struct {
-	BatchesProcessed   int
-	DelEntriesCleared  int
-	StrayBlocksFound   int
+	// BatchesProcessed is the number of committed manifest batches (or DryRun passes).
+	BatchesProcessed int
+	// DelEntriesCleared is the number of expired DelBlocks entries removed from the
+	// manifest in Phase 2 (including still-live skipBody entries and already-missing objects).
+	DelEntriesCleared int
+	// BlocksDeleted is the number of expired unreferenced block objects deleted
+	// in Phase 2 (excluding live skipBody entries and deletions returning
+	// backend.ErrNotFound; idempotent backends that return nil for missing keys
+	// count as deleted), or that would be deleted in DryRun mode.
+	BlocksDeleted int
+	// StrayBlocksFound is the number of unreferenced objects discovered via List in
+	// Phase 1 and scheduled into DelBlocks to wait GracePeriod.
+	StrayBlocksFound int
+	// StrayBlocksDeleted is the number of strays scheduled during this Run that were
+	// subsequently physically deleted in Phase 2 of the same Run (e.g. GracePeriod < 0).
+	// Strays collected by a later Run are indistinguishable from normal DelBlocks entries
+	// in the manifest format and are counted in DelEntriesCleared and BlocksDeleted.
 	StrayBlocksDeleted int
-	ConflictRetries    int
-	StartedAt          time.Time
-	EndedAt            time.Time
+	// ConflictRetries is the number of manifest CAS retries caused by concurrent writers.
+	ConflictRetries int
+	StartedAt       time.Time
+	EndedAt         time.Time
 }
 
 // lockMarker is the body of cleanup.lock. The TTL field lets stale locks
@@ -104,6 +120,7 @@ func Run(ctx context.Context, b backend.Backend, opts Options) (*Stats, error) {
 	}
 
 	stats := &Stats{StartedAt: now()}
+	scheduledStrays := make(map[string]struct{})
 	defer func() { stats.EndedAt = now() }()
 
 	if !opts.DryRun {
@@ -120,7 +137,7 @@ func Run(ctx context.Context, b backend.Backend, opts Options) (*Stats, error) {
 		if err := ctx.Err(); err != nil {
 			return stats, err
 		}
-		processed, conflict, done, err := runOneBatch(ctx, b, opts, stats, now)
+		processed, conflict, done, err := runOneBatch(ctx, b, opts, stats, scheduledStrays, now)
 		if err != nil {
 			return stats, err
 		}
@@ -160,7 +177,7 @@ func Run(ctx context.Context, b backend.Backend, opts Options) (*Stats, error) {
 // from the manifest via PutIfMatch first, then physically deleted if still
 // unreferenced by any live DB.
 func runOneBatch(ctx context.Context, b backend.Backend, opts Options, stats *Stats,
-	now func() time.Time) (processed int, conflict, done bool, err error) {
+	scheduledStrays map[string]struct{}, now func() time.Time) (processed int, conflict, done bool, err error) {
 
 	m, eTag, err := loadManifest(ctx, b)
 	if err != nil {
@@ -263,6 +280,9 @@ func runOneBatch(ctx context.Context, b backend.Backend, opts Options, stats *St
 		for _, p := range batch {
 			if p.idx >= 0 {
 				stats.DelEntriesCleared++
+				if !p.skipBody {
+					stats.BlocksDeleted++
+				}
 			} else {
 				stats.StrayBlocksFound++
 			}
@@ -315,14 +335,21 @@ func runOneBatch(ctx context.Context, b backend.Backend, opts Options, stats *St
 	// physical deletion.
 	for _, p := range batch {
 		if p.idx < 0 {
+			scheduledStrays[p.entry.BlockID.String()] = struct{}{}
 			stats.StrayBlocksFound++
 			processed++
 			continue
 		}
 		if !p.skipBody {
-			if derr := b.Delete(ctx, p.entry.BlockID.Filename()); derr != nil {
-				if !errors.Is(derr, backend.ErrNotFound) {
-					return processed, false, false, derr
+			derr := b.Delete(ctx, p.entry.BlockID.Filename())
+			if derr != nil && !errors.Is(derr, backend.ErrNotFound) {
+				return processed, false, false, derr
+			}
+			if derr == nil {
+				stats.BlocksDeleted++
+				if _, wasStray := scheduledStrays[p.entry.BlockID.String()]; wasStray {
+					delete(scheduledStrays, p.entry.BlockID.String())
+					stats.StrayBlocksDeleted++
 				}
 			}
 		}
@@ -453,17 +480,18 @@ func CollectManifestVersions(ctx context.Context, b backend.Backend) ([]Manifest
 		if suffix == "" || strings.Contains(suffix, ".") {
 			continue
 		}
-		var ver int64
 		allDigits := true
 		for i := 0; i < len(suffix); i++ {
-			c := suffix[i]
-			if c < '0' || c > '9' {
+			if suffix[i] < '0' || suffix[i] > '9' {
 				allDigits = false
 				break
 			}
-			ver = ver*10 + int64(c-'0')
 		}
 		if !allDigits {
+			continue
+		}
+		ver, perr := strconv.ParseInt(suffix, 10, 64)
+		if perr != nil {
 			continue
 		}
 		entries = append(entries, ManifestGCEntry{

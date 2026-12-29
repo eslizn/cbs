@@ -38,14 +38,8 @@ func (s *Stmt) execPragma(ctx context.Context, statement *ast.PragmaStmt) (drive
 		return &ExecResult{}, nil
 	}
 	if name == "bcv_blocksize" || name == "bcv_poll" || name == "bcv_upload" {
-		if name == "bcv_poll" {
-			if err := s.conn.reloadIfStale(ctx); err != nil {
-				return nil, err
-			}
-		} else if name == "bcv_upload" && s.conn.cbs != nil && s.conn.wal != nil {
-			if err := s.conn.drainWALToCBS(ctx); err != nil {
-				return nil, err
-			}
+		if err := s.execBCVPragma(ctx, name); err != nil {
+			return nil, err
 		}
 		return &ExecResult{}, nil
 	}
@@ -154,6 +148,18 @@ func (s *Stmt) execPragma(ctx context.Context, statement *ast.PragmaStmt) (drive
 	}
 	s.conn.runtime.SetPragma(name, format.Value{Kind: format.ValueInt, Int: v})
 	return &ExecResult{}, nil
+}
+
+func (s *Stmt) execBCVPragma(ctx context.Context, name string) error {
+	s.conn.mu.Lock()
+	defer s.conn.mu.Unlock()
+	if name == "bcv_poll" {
+		return s.conn.reloadIfStale(ctx)
+	}
+	if name == "bcv_upload" && s.conn.cbs != nil && s.conn.wal != nil {
+		return s.conn.drainWALToCBS(ctx)
+	}
+	return nil
 }
 
 // writeHeaderVersion writes a user_version / application_id /

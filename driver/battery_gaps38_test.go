@@ -68,7 +68,7 @@ func TestBattery38_InsteadOfTriggers(t *testing.T) {
 // read-only modes plus a db-not-found error.
 func TestBattery38_CBSContainerEdges(t *testing.T) {
 	dir := t.TempDir()
-	dsn := cbsDSN(dir, "rw", "app.db")
+	dsn := cbsDSN(dir, "rwc", "app.db")
 	db, err := sqlOpen(t, dsn)
 	require.NoError(t, err)
 	batteryOK(t, db,
@@ -150,7 +150,7 @@ func TestBattery38_AttachPragmas(t *testing.T) {
 	db := batteryDB(t)
 	dir := t.TempDir()
 	aux := filepath.ToSlash(filepath.Join(dir, "aux.db"))
-	auxDB, err := sqlOpen(t, aux+"?mode=rw")
+	auxDB, err := sqlOpen(t, aux+"?mode=rwc")
 	require.NoError(t, err)
 	batteryOK(t, auxDB, "CREATE TABLE u(b INTEGER)", "INSERT INTO u VALUES (1)")
 	require.NoError(t, auxDB.Close())

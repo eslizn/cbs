@@ -82,6 +82,8 @@ func (t *FTS5Table) openMatchCursor(ctx context.Context, pattern string, iCol in
 		if ok {
 			c.contentRoot = root
 		}
+	} else if t.content == fts5ContentExternal {
+		c.externalContent = true
 	}
 	t.mu.Unlock()
 	return c, nil
@@ -104,14 +106,15 @@ func (t *FTS5Table) ParseMatch(ctx context.Context, pattern string, iCol int) (*
 // FTS5MatchCursor iterates the rowid set of a MATCH query in ascending
 // rowid order, producing content values like a full scan.
 type FTS5MatchCursor struct {
-	table       *FTS5Table
-	pgr         pager.Pager
-	cols        int
-	contentRoot int64
-	rowIDs      []int64
-	pos         int
-	state       *FTSMatchState
-	cursorID    int64
+	table           *FTS5Table
+	pgr             pager.Pager
+	cols            int
+	contentRoot     int64
+	externalContent bool
+	rowIDs          []int64
+	pos             int
+	state           *FTSMatchState
+	cursorID        int64
 }
 
 // Next returns the next matching row.
@@ -134,6 +137,14 @@ func (c *FTS5MatchCursor) Next(ctx context.Context) (*Row, error) {
 				} else {
 					values[i] = format.Value{Kind: format.ValueNull}
 				}
+			}
+		} else if c.externalContent {
+			extVals, found, err := c.table.readExternalRow(ctx, c.pgr, rowID)
+			if err != nil {
+				return nil, err
+			}
+			if found {
+				values = extVals
 			}
 		}
 		c.state.RowID = rowID

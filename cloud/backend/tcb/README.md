@@ -19,7 +19,7 @@ b, err := tcb.New(tcb.Config{
 通过 `database/sql` 使用时，DSN 使用标准 URI authority 指定 endpoint：
 
 ```text
-tcb://<secret-id>:<secret-key>@<endpoint>/<bucket-id>/<db>[/<key-prefix>]?mode=rw
+tcb://<secret-id>:<secret-key>@<endpoint>/<bucket-id>/<db>[/<key-prefix>]?mode=rwc
 ```
 
 例如：

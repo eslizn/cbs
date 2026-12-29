@@ -70,7 +70,7 @@ func TestInterop_M5_1_RowNumberDiff(t *testing.T) {
 	}
 	dir := t.TempDir()
 	path := filepath.Join(dir, "row.db")
-	dsn := path + "?mode=rw"
+	dsn := path + "?mode=rwc"
 	db, _ := sql.Open("sqlite", dsn)
 	ctx := context.Background()
 	require.NoError(t, exec0(db, ctx, "CREATE TABLE t(v INTEGER)"))
@@ -158,7 +158,7 @@ func TestInterop_M5_1_RankDiff(t *testing.T) {
 	}
 	dir := t.TempDir()
 	path := filepath.Join(dir, "rank.db")
-	dsn := path + "?mode=rw"
+	dsn := path + "?mode=rwc"
 	db, _ := sql.Open("sqlite", dsn)
 	ctx := context.Background()
 	require.NoError(t, exec0(db, ctx, "CREATE TABLE t(grp TEXT, v INTEGER)"))

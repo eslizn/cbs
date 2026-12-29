@@ -182,3 +182,31 @@ func TestManifest_DecodeDiffChainsAndErrors(t *testing.T) {
 	_, err = Decode(rawOOBIdx)
 	require.ErrorIs(t, err, ErrManifestSizeMismatch)
 }
+
+func TestManifest_EncodePurityNULAndFindActive(t *testing.T) {
+	// Version 0 encodes as Version without mutating m.Version.
+	m0 := &Manifest{
+		Version:   0,
+		BlockSize: 4096,
+		NameBytes: 16,
+		MaxDbID:   2,
+		DBs: []DB{
+			{DbID: 1, Name: "app.db", Deleted: true},
+			{DbID: 2, Name: "app.db", Deleted: false},
+		},
+	}
+	raw, err := m0.Encode()
+	require.NoError(t, err)
+	require.Equal(t, uint32(0), m0.Version)
+	dec, err := Decode(raw)
+	require.NoError(t, err)
+	require.Equal(t, uint32(Version), dec.Version)
+	require.Equal(t, uint32(2), m0.FindActiveDBByName("app.db").DbID)
+	require.Nil(t, m0.FindActiveDBByName("missing.db"))
+
+	// Unsupported version and embedded NUL in DB.Name are rejected.
+	_, err = (&Manifest{Version: 99, BlockSize: 4096, NameBytes: 16}).Encode()
+	require.ErrorIs(t, err, ErrUnsupportedVersion)
+	_, err = (&Manifest{Version: Version, BlockSize: 4096, NameBytes: 16, MaxDbID: 1, DBs: []DB{{DbID: 1, Name: "bad\x00name"}}}).Encode()
+	require.Error(t, err)
+}

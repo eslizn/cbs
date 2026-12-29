@@ -3,8 +3,10 @@ package wal
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"testing"
 
+	"github.com/eslizn/cbs/vfs"
 	"github.com/eslizn/cbs/vfs/membuf"
 	"github.com/stretchr/testify/require"
 )
@@ -101,4 +103,69 @@ func TestWAL_CommitFrames(t *testing.T) {
 	require.NoError(t, w.Close())
 	_, err = w.CommitFrames(ctx, []Frame{{PageNo: 1, Content: p1}}, 1)
 	require.ErrorIs(t, err, ErrFileClosed)
+}
+
+type failRefreshWALFile struct {
+	vfs.File
+	failSize bool
+}
+
+func (f *failRefreshWALFile) FileSize(ctx context.Context) (int64, error) {
+	if f.failSize {
+		return 0, errors.New("injected wal filesize error")
+	}
+	return f.File.FileSize(ctx)
+}
+
+func TestWAL_Batch1Regressions(t *testing.T) {
+	ctx := context.Background()
+	raw := membuf.NewRW(0)
+	fw := &failRefreshWALFile{File: raw}
+	w, err := Open(ctx, fw, 4096)
+	require.NoError(t, err)
+	defer w.Close()
+
+	p1 := make([]byte, 4096)
+	p1[0] = 0x55
+
+	// 1. AppendFrame with commitSize > 0 must NOT prematurely promote on Read before Commit,
+	// and Rollback must truncate the WAL file back to mxFrame.
+	_, err = w.AppendFrame(ctx, 1, p1, 1)
+	require.NoError(t, err)
+	_, ok, err := w.Read(ctx, 1)
+	require.NoError(t, err)
+	require.False(t, ok)
+	w.Rollback()
+	sz, err := raw.FileSize(ctx)
+	require.NoError(t, err)
+	require.Equal(t, int64(HeaderSize), sz)
+
+	// 2. AppendFrame and CommitFramesExpected propagate refreshLocked errors when no pending frames exist.
+	fw.failSize = true
+	_, err = w.AppendFrame(ctx, 1, p1, 1)
+	require.Error(t, err)
+	_, err = w.CommitFramesExpected(ctx, []Frame{{PageNo: 1, Content: p1}}, 1, nil)
+	require.Error(t, err)
+	fw.failSize = false
+
+	// 3. CommitFramesExpected rejects stale StateStamp with vfs.ErrBusySnapshot.
+	stamp0, err := w.StateStamp(ctx)
+	require.NoError(t, err)
+	_, err = w.CommitFramesExpected(ctx, []Frame{{PageNo: 1, Content: p1}}, 1, &stamp0)
+	require.NoError(t, err)
+	_, err = w.CommitFramesExpected(ctx, []Frame{{PageNo: 1, Content: p1}}, 1, &stamp0)
+	require.ErrorIs(t, err, vfs.ErrBusySnapshot)
+
+	// 4. Read / Snapshot.Read detect frame header salt or pageNo mismatch after scan.
+	snap, err := w.Snapshot(ctx)
+	require.NoError(t, err)
+	defer snap.Close()
+	corruptHdr := make([]byte, 4)
+	binary.BigEndian.PutUint32(corruptHdr, 99) // wrong PageNo on frame 0
+	_, err = raw.WriteAt(ctx, corruptHdr, HeaderSize)
+	require.NoError(t, err)
+	_, _, err = snap.Read(ctx, 1)
+	require.ErrorIs(t, err, ErrSaltMismatch)
+	_, _, err = w.Read(ctx, 1)
+	require.ErrorIs(t, err, ErrSaltMismatch)
 }

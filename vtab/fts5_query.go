@@ -1263,7 +1263,20 @@ func (s *FTSMatchState) rowText(ctx context.Context, rowID int64, col int) (stri
 	store := s.t.store
 	name := s.t.name
 	s.t.mu.Unlock()
-	if (contentMode != fts5ContentNormal && contentMode != fts5ContentUnindexed) || store == nil {
+	if store == nil {
+		return "", false, nil
+	}
+	if contentMode == fts5ContentExternal {
+		vals, found, err := s.t.readExternalRow(ctx, store.ReadHandle(), rowID)
+		if err != nil || !found {
+			return "", false, err
+		}
+		if col < len(vals) && vals[col].Kind != format.ValueNull {
+			return fts5ValueText(vals[col]), true, nil
+		}
+		return "", true, nil
+	}
+	if contentMode != fts5ContentNormal && contentMode != fts5ContentUnindexed {
 		return "", false, nil
 	}
 	root, ok := store.ShadowRoot(name + "_content")

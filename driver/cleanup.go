@@ -24,9 +24,9 @@ type CleanupStats = cleanup.Stats
 var ErrCleanupRunning = cleanup.ErrCleanupRunning
 
 // Cleanup runs the garbage-collection protocol against the container
-// addressed by dsn. The DSN must use the s3:// scheme (CBS container);
-// mode= is ignored because cleanup writes the manifest regardless of
-// the caller's read/write intent.
+// addressed by dsn. The DSN must address a CBS container (s3://, tcb://,
+// gcs://, or azure://); mode= is ignored because cleanup writes the
+// manifest regardless of the caller's read/write intent.
 //
 // Returns ErrCleanupRunning if another cleanup is active.
 func Cleanup(ctx context.Context, dsn string, opts CleanupOptions) (*CleanupStats, error) {
@@ -45,8 +45,8 @@ func Cleanup(ctx context.Context, dsn string, opts CleanupOptions) (*CleanupStat
 }
 
 // backendForDSN constructs the backend.Backend implied by the DSN fields
-// (Bucket for S3, Path for FS). Shared with the open path so both surfaces
-// consume the same configuration.
+// (CloudBase, GCS, Azure, S3, or FS). Shared with the open path so both
+// surfaces consume the same configuration.
 func backendForDSN(ctx context.Context, d *DSN) (backend.Backend, error) {
 	if d.CloudBaseBucketID != "" {
 		return tcbbk.New(tcbbk.Config{

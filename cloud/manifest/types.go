@@ -26,9 +26,6 @@ type DB struct {
 	Deleted    bool
 	Name       string    // up to 127 UTF-8 bytes + NUL
 	BlocksOrig []BlockID // absolute view (parent overlay applied)
-
-	// internal cache used during encode for the on-disk iOff field.
-	dataOffset uint32
 }
 
 // Manifest is the complete manifest.bcv view.
@@ -52,6 +49,17 @@ type Manifest struct {
 func (m *Manifest) FindDBByName(name string) *DB {
 	for i := range m.DBs {
 		if m.DBs[i].Name == name {
+			return &m.DBs[i]
+		}
+	}
+	return nil
+}
+
+// FindActiveDBByName returns the non-deleted DB with the given display name,
+// or nil if absent.
+func (m *Manifest) FindActiveDBByName(name string) *DB {
+	for i := range m.DBs {
+		if !m.DBs[i].Deleted && m.DBs[i].Name == name {
 			return &m.DBs[i]
 		}
 	}

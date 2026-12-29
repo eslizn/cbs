@@ -83,6 +83,7 @@ type rowConstraintResult struct {
 type MutationConflict struct {
 	Error  *ConflictError
 	RowIDs []int64
+	PKs    [][]format.Value
 	Index  *analyzer.Index
 }
 
@@ -93,6 +94,10 @@ func validateRowConstraints(ctx context.Context, tx *pager.Tx, table *analyzer.T
 }
 
 func validateRowConstraintsEx(ctx context.Context, tx *pager.Tx, table *analyzer.Table, values []format.Value, statementAction string, excludeRowID int64, excludePK []format.Value, evalContext *EvalContext) rowConstraintResult {
+	return validateRowConstraintsWithRowID(ctx, tx, table, values, statementAction, excludeRowID, excludePK, excludeRowID, evalContext)
+}
+
+func validateRowConstraintsWithRowID(ctx context.Context, tx *pager.Tx, table *analyzer.Table, values []format.Value, statementAction string, excludeRowID int64, excludePK []format.Value, currentRowID int64, evalContext *EvalContext) rowConstraintResult {
 	ignoreChecks := false
 	if evalContext != nil && evalContext.Runtime != nil {
 		if value, ok := evalContext.Runtime.Pragma("ignore_check_constraints"); ok {
@@ -128,7 +133,7 @@ func validateRowConstraintsEx(ctx context.Context, tx *pager.Tx, table *analyzer
 				fmt.Sprintf("NOT NULL constraint failed: %s.%s", table.Name, column.Name))}
 		}
 		if column.Check != nil && !ignoreChecks {
-			ok, err := evaluateCheck(column.Check, table, values, evalContext)
+			ok, err := evaluateCheck(column.Check, table, values, currentRowID, evalContext)
 			if err != nil {
 				return rowConstraintResult{Err: newConflictError(ConflictAbort, errs.ConstraintCheck, err.Error())}
 			}
@@ -142,7 +147,7 @@ func validateRowConstraintsEx(ctx context.Context, tx *pager.Tx, table *analyzer
 		if constraint.Kind != analyzer.ConstraintCheck || constraint.Expr == nil || ignoreChecks {
 			continue
 		}
-		ok, err := evaluateCheck(constraint.Expr, table, values, evalContext)
+		ok, err := evaluateCheck(constraint.Expr, table, values, currentRowID, evalContext)
 		if err != nil {
 			return rowConstraintResult{Err: newConflictError(ConflictAbort, errs.ConstraintCheck, err.Error())}
 		}
@@ -244,7 +249,7 @@ func validateRowConstraintsEx(ctx context.Context, tx *pager.Tx, table *analyzer
 }
 
 // A CHECK succeeds for true or NULL and fails only for numeric false.
-func evaluateCheck(expression ast.Expr, table *analyzer.Table, values []format.Value, evalContext *EvalContext) (bool, error) {
+func evaluateCheck(expression ast.Expr, table *analyzer.Table, values []format.Value, currentRowID int64, evalContext *EvalContext) (bool, error) {
 	if err := resolveConstraintColumns(expression, table); err != nil {
 		return false, err
 	}
@@ -252,7 +257,13 @@ func evaluateCheck(expression ast.Expr, table *analyzer.Table, values []format.V
 	if err != nil {
 		return false, err
 	}
-	result, err := eval(&Row{Values: values}, evalContext)
+	evalVals := values
+	if !table.WithoutRowID && len(values) == len(table.Columns) {
+		evalVals = make([]format.Value, len(values)+1)
+		copy(evalVals, values)
+		evalVals[len(values)] = format.Value{Kind: format.ValueInt, Int: currentRowID}
+	}
+	result, err := eval(&Row{Values: evalVals}, evalContext)
 	if err != nil {
 		return false, err
 	}
@@ -298,6 +309,10 @@ func resolveConstraintColumns(expression ast.Expr, table *analyzer.Table) error 
 	case *ast.ColumnRef:
 		ordinal := colIndex(table, node.Column)
 		if ordinal < 0 {
+			if !table.WithoutRowID && isRowidAlias(table, node.Column) {
+				node.Resolved = &ast.ResolvedColumn{ColIndex: -1, SlotIndex: len(table.Columns), Affinity: uint8(analyzer.AffinityInteger)}
+				return nil
+			}
 			return fmt.Errorf("no such column: %s", node.Column)
 		}
 		node.Resolved = &ast.ResolvedColumn{ColIndex: ordinal, SlotIndex: ordinal, Affinity: uint8(table.Columns[ordinal].Affinity), Collation: table.Columns[ordinal].Collation}
@@ -487,7 +502,11 @@ func deleteRowsForReplace(ctx context.Context, tx *pager.Tx, table *analyzer.Tab
 				continue
 			}
 			deleter := &btree.IndexDeleter{Tx: tx, RootPage: pager.PageNo(index.RootPage), PageSize: pageSize, Reserved: reserved, KeySpecs: indexKeySpecs(table, index)}
-			if err := deleter.Delete(ctx, buildIndexKeyRecord(table, index, row.Values, rowID)); err != nil {
+			keyRec, err := buildIndexKeyRecord(table, index, row.Values, rowID, nil)
+			if err != nil {
+				return err
+			}
+			if err := deleter.Delete(ctx, keyRec); err != nil {
 				return err
 			}
 		}

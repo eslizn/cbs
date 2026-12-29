@@ -171,7 +171,10 @@ func indexStatString(ctx context.Context, r pager.Pager, tbl *analyzer.Table, id
 	distinct := make(map[string]struct{})
 	var count int64
 	scan := func(vals []format.Value, rowID int64) {
-		key := exec.BuildIndexKeyRecord(tbl, idx, vals, rowID)
+		key, err := exec.BuildIndexKeyRecord(tbl, idx, vals, rowID)
+		if err != nil {
+			return
+		}
 		if rec, _, err := format.DecodeRecord(key); err == nil && len(rec.Values) > 0 {
 			distinct[valueKeyOf(rec.Values[0])] = struct{}{}
 		}
@@ -378,7 +381,11 @@ func rebuildIndex(ctx context.Context, tx *pager.Tx, tbl *analyzer.Table, idx *a
 		if err != nil || !includes {
 			continue
 		}
-		if err := inserter.Insert(ctx, exec.BuildIndexKeyRecord(tbl, idx, e.vals, e.rowID)); err != nil {
+		key, err := exec.BuildIndexKeyRecord(tbl, idx, e.vals, e.rowID)
+		if err != nil {
+			return err
+		}
+		if err := inserter.Insert(ctx, key); err != nil {
 			return err
 		}
 	}
@@ -590,7 +597,7 @@ func (s *Stmt) execVacuum(ctx context.Context, st *ast.VacuumStmt) (driver.Resul
 // the schema DDL is replayed and every table's rows are copied through
 // a second connection, then the header version fields are preserved.
 func vacuumCopy(ctx context.Context, src *Conn, target string) error {
-	dst, err := OpenLocalFile(ctx, target, "rw")
+	dst, err := OpenLocalFile(ctx, target, "rwc")
 	if err != nil {
 		return errs.Wrap(errs.CantOpen, "unable to open database file", err)
 	}

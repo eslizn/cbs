@@ -63,7 +63,7 @@ func TestDriver_DropColumn_MiddleColumn(t *testing.T) {
 func TestDriver_DropColumn_PersistsAfterReload(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "droprebuild.db")
-	dsn := path + "?mode=rw"
+	dsn := path + "?mode=rwc"
 
 	{
 		db, _ := sql.Open("sqlite", dsn)

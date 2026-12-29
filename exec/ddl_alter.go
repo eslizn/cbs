@@ -97,27 +97,33 @@ func (ae *AlterTableExec) Run(ctx context.Context) (ExecResult, error) {
 		return ExecResult{SchemaChanged: true}, nil
 	}
 
-	oldRow, rowID, err := ae.findSchemaRow(ctx, ae.Stmt.Name)
-	if err != nil {
-		return ExecResult{}, err
-	}
-	if oldRow == nil {
-		return ExecResult{}, fmt.Errorf("exec: sqlite_schema row for table %q not found", ae.Stmt.Name)
+	isTemp := ae.Catalog.HasTempTable(ae.Stmt.Name)
+	var oldRow []format.Value
+	var rowID int64
+	if !isTemp {
+		var err error
+		oldRow, rowID, err = ae.findSchemaRow(ctx, ae.Stmt.Name)
+		if err != nil {
+			return ExecResult{}, err
+		}
+		if oldRow == nil {
+			return ExecResult{}, fmt.Errorf("exec: sqlite_schema row for table %q not found", ae.Stmt.Name)
+		}
 	}
 
 	switch ae.Stmt.Action {
 	case ast.AlterRenameTo:
-		return ae.alterRenameTo(ctx, tbl, oldRow, rowID)
+		return ae.alterRenameTo(ctx, tbl, oldRow, rowID, isTemp)
 	case ast.AlterRenameColumn:
-		return ae.alterRenameColumn(ctx, tbl, oldRow, rowID)
+		return ae.alterRenameColumn(ctx, tbl, oldRow, rowID, isTemp)
 	case ast.AlterDropColumn:
-		return ae.alterDropColumn(ctx, tbl, oldRow, rowID)
+		return ae.alterDropColumn(ctx, tbl, oldRow, rowID, isTemp)
 	case ast.AlterAddColumn:
-		return ae.alterAddColumn(ctx, tbl, oldRow, rowID)
+		return ae.alterAddColumn(ctx, tbl, oldRow, rowID, isTemp)
 	case ast.AlterAddConstraint:
-		return ae.alterAddConstraint(ctx, tbl, oldRow, rowID)
+		return ae.alterAddConstraint(ctx, tbl, oldRow, rowID, isTemp)
 	case ast.AlterDropConstraint:
-		return ae.alterDropConstraint(ctx, tbl, oldRow, rowID)
+		return ae.alterDropConstraint(ctx, tbl, oldRow, rowID, isTemp)
 	}
 	return ExecResult{}, fmt.Errorf("exec: unknown ALTER TABLE action %d", ae.Stmt.Action)
 }
@@ -259,10 +265,24 @@ func schemaRowSQL(row *schemaRow) string {
 	return string(row.values[4].Bytes)
 }
 
-func (ae *AlterTableExec) alterRenameTo(ctx context.Context, tbl *analyzer.Table, oldRow []format.Value, rowID int64) (ExecResult, error) {
+func (ae *AlterTableExec) alterRenameTo(ctx context.Context, tbl *analyzer.Table, oldRow []format.Value, rowID int64, isTemp bool) (ExecResult, error) {
 	newName := ae.Stmt.NewName
 	if strings.EqualFold(newName, tbl.Name) {
 		return ExecResult{SchemaChanged: true}, nil // no-op rename
+	}
+
+	if isTemp {
+		if ae.Catalog.HasTempTable(newName) {
+			return ExecResult{}, fmt.Errorf("exec: there is already another table or index with this name: %s", newName)
+		}
+		oldName := tbl.Name
+		ae.Catalog.RemoveTempTable(oldName)
+		tbl.Name = newName
+		for _, index := range tbl.Indexes {
+			index.Table = newName
+		}
+		ae.Catalog.AddTempTable(tbl)
+		return ExecResult{SchemaChanged: true}, nil
 	}
 
 	// The destination name must be unused by every persistent schema object
@@ -448,7 +468,7 @@ func isRowidAlias(tbl *analyzer.Table, col string) bool {
 	return strings.EqualFold(col, "rowid") || strings.EqualFold(col, "_rowid_") || strings.EqualFold(col, "oid")
 }
 
-func (ae *AlterTableExec) alterRenameColumn(ctx context.Context, tbl *analyzer.Table, oldRow []format.Value, rowID int64) (ExecResult, error) {
+func (ae *AlterTableExec) alterRenameColumn(ctx context.Context, tbl *analyzer.Table, oldRow []format.Value, rowID int64, isTemp bool) (ExecResult, error) {
 	oldName := ae.Stmt.RenameCol
 	newName := ae.Stmt.RenameNewCol
 	colIdx := -1
@@ -476,91 +496,93 @@ func (ae *AlterTableExec) alterRenameColumn(ctx context.Context, tbl *analyzer.T
 		}
 	}
 
-	// Rewrite the table's own SQL text.
-	newValues := make([]format.Value, len(oldRow))
-	copy(newValues, oldRow)
-	if oldRow[4].Kind == format.ValueText {
-		newValues[4] = format.Value{Kind: format.ValueText, Bytes: []byte(rewriteColumnNameInTableSQL(string(oldRow[4].Bytes), oldName, newName))}
-	}
+	if !isTemp {
+		// Rewrite the table's own SQL text.
+		newValues := make([]format.Value, len(oldRow))
+		copy(newValues, oldRow)
+		if oldRow[4].Kind == format.ValueText {
+			newValues[4] = format.Value{Kind: format.ValueText, Bytes: []byte(rewriteColumnNameInTableSQL(string(oldRow[4].Bytes), oldName, newName))}
+		}
 
-	// Rewrite dependent objects: indexes on this table, views and triggers
-	// referencing the column, and foreign keys in other tables referencing
-	// it as the parent column.
-	rows, err := ae.schemaRows(ctx)
-	if err != nil {
-		return ExecResult{}, err
-	}
-	// Pre-validate views and triggers for USING / NATURAL JOIN references
-	// before modifying any schema rows (SQLite 3.55.0).
-	for i := range rows {
-		if rows[i].rowID == rowID {
-			continue
-		}
-		rowType := schemaRowType(&rows[i])
-		if rowType != "view" && rowType != "trigger" {
-			continue
-		}
-		sql := schemaRowSQL(&rows[i])
-		if sql == "" {
-			continue
-		}
-		if err := checkRenameColumnInJoin(sql, rowType, schemaRowName(&rows[i]), tbl.Name, oldName, ae.Catalog); err != nil {
+		// Rewrite dependent objects: indexes on this table, views and triggers
+		// referencing the column, and foreign keys in other tables referencing
+		// it as the parent column.
+		rows, err := ae.schemaRows(ctx)
+		if err != nil {
 			return ExecResult{}, err
 		}
-	}
-	for _, v := range ae.catalogViews() {
-		if v != nil && v.SQL != "" {
-			if err := checkRenameColumnInJoin(v.SQL, "view", v.Name, tbl.Name, oldName, ae.Catalog); err != nil {
+		// Pre-validate views and triggers for USING / NATURAL JOIN references
+		// before modifying any schema rows (SQLite 3.55.0).
+		for i := range rows {
+			if rows[i].rowID == rowID {
+				continue
+			}
+			rowType := schemaRowType(&rows[i])
+			if rowType != "view" && rowType != "trigger" {
+				continue
+			}
+			sql := schemaRowSQL(&rows[i])
+			if sql == "" {
+				continue
+			}
+			if err := checkRenameColumnInJoin(sql, rowType, schemaRowName(&rows[i]), tbl.Name, oldName, ae.Catalog); err != nil {
 				return ExecResult{}, err
 			}
 		}
-	}
-	for _, tr := range ae.catalogTriggers() {
-		if tr != nil && tr.SQL != "" {
-			if err := checkRenameColumnInJoin(tr.SQL, "trigger", tr.Name, tbl.Name, oldName, ae.Catalog); err != nil {
-				return ExecResult{}, err
+		for _, v := range ae.catalogViews() {
+			if v != nil && v.SQL != "" {
+				if err := checkRenameColumnInJoin(v.SQL, "view", v.Name, tbl.Name, oldName, ae.Catalog); err != nil {
+					return ExecResult{}, err
+				}
 			}
 		}
-	}
-	for i := range rows {
-		if rows[i].rowID == rowID {
-			continue
-		}
-		var rewritten []format.Value
-		sql := schemaRowSQL(&rows[i])
-		if sql == "" {
-			continue
-		}
-		var rewrittenSQL string
-		switch schemaRowType(&rows[i]) {
-		case "index":
-			if strings.EqualFold(schemaRowTblName(&rows[i]), tbl.Name) {
-				rewrittenSQL = rewriteColumnNameInIndexSQL(sql, oldName, newName)
-			}
-		case "view", "trigger":
-			rewrittenSQL = rewriteColumnNameInSchemaSQL(sql, tbl.Name, oldName, newName)
-		case "table":
-			rewrittenSQL = rewriteColumnNameInFKReferences(sql, tbl.Name, oldName, newName)
-		}
-		if rewrittenSQL != "" && rewrittenSQL != sql {
-			rewritten = make([]format.Value, len(rows[i].values))
-			copy(rewritten, rows[i].values)
-			rewritten[4] = format.Value{Kind: format.ValueText, Bytes: []byte(rewrittenSQL)}
-		}
-		if rewritten != nil {
-			if err := ae.replaceSchemaRow(ctx, rows[i].rowID, rewritten); err != nil {
-				return ExecResult{}, err
+		for _, tr := range ae.catalogTriggers() {
+			if tr != nil && tr.SQL != "" {
+				if err := checkRenameColumnInJoin(tr.SQL, "trigger", tr.Name, tbl.Name, oldName, ae.Catalog); err != nil {
+					return ExecResult{}, err
+				}
 			}
 		}
+		for i := range rows {
+			if rows[i].rowID == rowID {
+				continue
+			}
+			var rewritten []format.Value
+			sql := schemaRowSQL(&rows[i])
+			if sql == "" {
+				continue
+			}
+			var rewrittenSQL string
+			switch schemaRowType(&rows[i]) {
+			case "index":
+				if strings.EqualFold(schemaRowTblName(&rows[i]), tbl.Name) {
+					rewrittenSQL = rewriteColumnNameInIndexSQL(sql, oldName, newName)
+				}
+			case "view", "trigger":
+				rewrittenSQL = rewriteColumnNameInSchemaSQL(sql, tbl.Name, oldName, newName)
+			case "table":
+				rewrittenSQL = rewriteColumnNameInFKReferences(sql, tbl.Name, oldName, newName)
+			}
+			if rewrittenSQL != "" && rewrittenSQL != sql {
+				rewritten = make([]format.Value, len(rows[i].values))
+				copy(rewritten, rows[i].values)
+				rewritten[4] = format.Value{Kind: format.ValueText, Bytes: []byte(rewrittenSQL)}
+			}
+			if rewritten != nil {
+				if err := ae.replaceSchemaRow(ctx, rows[i].rowID, rewritten); err != nil {
+					return ExecResult{}, err
+				}
+			}
+		}
+
+		if err := ae.replaceSchemaRow(ctx, rowID, newValues); err != nil {
+			return ExecResult{}, err
+		}
+		tbl.SQL = string(newValues[4].Bytes)
 	}
 
-	if err := ae.replaceSchemaRow(ctx, rowID, newValues); err != nil {
-		return ExecResult{}, err
-	}
-
-	// In-memory catalog: column name, table SQL and index SQLs.
+	// In-memory catalog: column name and index SQLs.
 	tbl.Columns[colIdx].Name = newName
-	tbl.SQL = string(newValues[4].Bytes)
 	for _, index := range tbl.Indexes {
 		if index.SQL != "" {
 			index.SQL = rewriteColumnNameInIndexSQL(index.SQL, oldName, newName)
@@ -647,7 +669,7 @@ func indexReferencesColumn(index *analyzer.Index, i int, table *analyzer.Table) 
 	return false
 }
 
-func (ae *AlterTableExec) alterDropColumn(ctx context.Context, tbl *analyzer.Table, oldRow []format.Value, rowID int64) (ExecResult, error) {
+func (ae *AlterTableExec) alterDropColumn(ctx context.Context, tbl *analyzer.Table, oldRow []format.Value, rowID int64, isTemp bool) (ExecResult, error) {
 	colName := ae.Stmt.RenameCol
 	colIdx := -1
 	for i, column := range tbl.Columns {
@@ -684,6 +706,9 @@ func (ae *AlterTableExec) alterDropColumn(ctx context.Context, tbl *analyzer.Tab
 		}
 	}
 	for i, column := range tbl.Columns {
+		if i != colIdx && column.Check != nil && exprReferencesColumn(column.Check, colName) {
+			return ExecResult{}, fmt.Errorf("exec: error in table %s after drop column: no such column: %s", tbl.Name, colName)
+		}
 		if i != colIdx && column.Generated != nil && exprReferencesColumn(column.Generated, colName) {
 			return ExecResult{}, fmt.Errorf("exec: error in table %s after drop column: no such column: %s", tbl.Name, colName)
 		}
@@ -701,17 +726,19 @@ func (ae *AlterTableExec) alterDropColumn(ctx context.Context, tbl *analyzer.Tab
 			}
 		}
 	}
-	// Views referencing the column block the drop.
-	rows, err := ae.schemaRows(ctx)
-	if err != nil {
-		return ExecResult{}, err
-	}
-	for i := range rows {
-		if rows[i].rowID == rowID || schemaRowType(&rows[i]) != "view" {
-			continue
+	if !isTemp {
+		// Views referencing the column block the drop.
+		rows, err := ae.schemaRows(ctx)
+		if err != nil {
+			return ExecResult{}, err
 		}
-		if sql := schemaRowSQL(&rows[i]); sql != "" && schemaSQLReferencesTable(sql, tbl.Name) && schemaSQLReferencesColumn(sql, colName) {
-			return ExecResult{}, fmt.Errorf("exec: error in view %s after drop column: no such column: %s", schemaRowName(&rows[i]), colName)
+		for i := range rows {
+			if rows[i].rowID == rowID || schemaRowType(&rows[i]) != "view" {
+				continue
+			}
+			if sql := schemaRowSQL(&rows[i]); sql != "" && schemaSQLReferencesTable(sql, tbl.Name) && schemaSQLReferencesColumn(sql, colName) {
+				return ExecResult{}, fmt.Errorf("exec: error in view %s after drop column: no such column: %s", schemaRowName(&rows[i]), colName)
+			}
 		}
 	}
 
@@ -726,6 +753,7 @@ func (ae *AlterTableExec) alterDropColumn(ctx context.Context, tbl *analyzer.Tab
 	}
 	oldRoot := pager.PageNo(tbl.RootPage)
 	var newRoot pager.PageNo
+	var err error
 	if tbl.WithoutRowID {
 		newRoot, err = ae.rebuildWithoutRowID(ctx, tbl, keepIdxs, newCols)
 		if err != nil {
@@ -738,21 +766,28 @@ func (ae *AlterTableExec) alterDropColumn(ctx context.Context, tbl *analyzer.Tab
 		}
 	}
 
-	// Rewrite the table SQL text and schema row.
-	newValues := make([]format.Value, len(oldRow))
-	copy(newValues, oldRow)
-	if oldRow[4].Kind == format.ValueText {
-		newValues[4] = format.Value{Kind: format.ValueText, Bytes: []byte(stripColumnDefinition(string(oldRow[4].Bytes), colName))}
-	}
-	newValues[3] = format.Value{Kind: format.ValueInt, Int: int64(newRoot)}
-	if err := ae.replaceSchemaRow(ctx, rowID, newValues); err != nil {
-		return ExecResult{}, err
-	}
-	if err := ae.finishRootSwap(ctx, oldRoot); err != nil {
-		return ExecResult{}, err
+	if isTemp {
+		if err := freeTreePages(ctx, ae.Tx, oldRoot); err != nil {
+			return ExecResult{}, err
+		}
+	} else {
+		// Rewrite the table SQL text and schema row.
+		newValues := make([]format.Value, len(oldRow))
+		copy(newValues, oldRow)
+		if oldRow[4].Kind == format.ValueText {
+			newValues[4] = format.Value{Kind: format.ValueText, Bytes: []byte(stripColumnDefinition(string(oldRow[4].Bytes), colName))}
+		}
+		newValues[3] = format.Value{Kind: format.ValueInt, Int: int64(newRoot)}
+		if err := ae.replaceSchemaRow(ctx, rowID, newValues); err != nil {
+			return ExecResult{}, err
+		}
+		if err := ae.finishRootSwap(ctx, oldRoot); err != nil {
+			return ExecResult{}, err
+		}
+		tbl.SQL = string(newValues[4].Bytes)
 	}
 
-	// In-memory catalog: columns, constraints, root page, SQL and index ordinals.
+	// In-memory catalog: columns, constraints, root page, and index ordinals.
 	tbl.Columns = newCols
 	keptConstraints := tbl.Constraints[:0]
 	for _, constraint := range tbl.Constraints {
@@ -763,7 +798,6 @@ func (ae *AlterTableExec) alterDropColumn(ctx context.Context, tbl *analyzer.Tab
 	}
 	tbl.Constraints = keptConstraints
 	tbl.RootPage = uint32(newRoot)
-	tbl.SQL = string(newValues[4].Bytes)
 	for _, index := range tbl.Indexes {
 		for k, ordinal := range index.Columns {
 			if ordinal > colIdx {
@@ -792,7 +826,7 @@ func (ae *AlterTableExec) rebuildRowidTable(ctx context.Context, tbl *analyzer.T
 
 // rebuildRowidTableFn is rebuildRowidTable with an optional per-row transform
 // applied after column selection.
-func (ae *AlterTableExec) rebuildRowidTableFn(ctx context.Context, tbl *analyzer.Table, newCols []analyzer.Column, keepIdxs []int, transform func([]format.Value) ([]format.Value, error)) (pager.PageNo, error) {
+func (ae *AlterTableExec) rebuildRowidTableFn(ctx context.Context, tbl *analyzer.Table, newCols []analyzer.Column, keepIdxs []int, transform func(int64, []format.Value) ([]format.Value, error)) (pager.PageNo, error) {
 	newRoot, rawRoot, err := ae.Tx.Allocate(ctx)
 	if err != nil {
 		return 0, err
@@ -827,7 +861,7 @@ func (ae *AlterTableExec) rebuildRowidTableFn(ctx context.Context, tbl *analyzer
 			}
 		}
 		if transform != nil {
-			newRow, err = transform(newRow)
+			newRow, err = transform(oldCur.RowID(), newRow)
 			if err != nil {
 				oldCur.Close()
 				return 0, err
@@ -928,7 +962,7 @@ func (ae *AlterTableExec) rebuildWithoutRowIDFn(ctx context.Context, tbl *analyz
 	return newRoot, nil
 }
 
-func (ae *AlterTableExec) alterAddColumn(ctx context.Context, tbl *analyzer.Table, oldRow []format.Value, rowID int64) (ExecResult, error) {
+func (ae *AlterTableExec) alterAddColumn(ctx context.Context, tbl *analyzer.Table, oldRow []format.Value, rowID int64, isTemp bool) (ExecResult, error) {
 	newCol := ae.Stmt.NewCol
 	for _, column := range tbl.Columns {
 		if strings.EqualFold(column.Name, newCol.Name) {
@@ -952,66 +986,67 @@ func (ae *AlterTableExec) alterAddColumn(ctx context.Context, tbl *analyzer.Tabl
 	if newCol.NotNull && (newCol.Default == nil || isNullLiteral(newCol.Default)) {
 		return ExecResult{}, fmt.Errorf("exec: Cannot add a NOT NULL column with default value NULL")
 	}
+	if newCol.Generated != nil {
+		if newCol.GeneratedStored {
+			return ExecResult{}, fmt.Errorf("cannot add a STORED column")
+		}
+		synth := &ast.CreateTableStmt{
+			Name:         tbl.Name,
+			WithoutRowid: tbl.WithoutRowID,
+			Strict:       tbl.Strict,
+			Cols:         make([]ast.ColumnDef, 0, len(tbl.Columns)+1),
+		}
+		for _, c := range tbl.Columns {
+			synth.Cols = append(synth.Cols, ast.ColumnDef{
+				Name: c.Name, Type: c.DeclType, Collation: c.Collation,
+				Default: c.Default, PrimaryKey: c.PrimaryKey,
+				Generated: c.Generated, GeneratedStored: c.GeneratedStored,
+			})
+		}
+		synth.Cols = append(synth.Cols, *newCol)
+		if err := validateGeneratedDefinition(synth); err != nil {
+			return ExecResult{}, err
+		}
+	}
 	colAffinity := analyzer.AffinityForDeclType(newCol.Type)
 	if tbl.Strict && strings.EqualFold(strings.TrimSpace(newCol.Type), "ANY") {
 		colAffinity = analyzer.AffinityNone
 	}
 
-	// SQLite appends the column definition to the CREATE TABLE text.
-	newValues := make([]format.Value, len(oldRow))
-	copy(newValues, oldRow)
-	if oldRow[4].Kind == format.ValueText {
-		defText := strings.TrimSpace(newCol.Raw)
-		if defText == "" {
-			defText = newCol.Name
-			if newCol.Type != "" {
-				defText += " " + newCol.Type
-			}
-		}
-		oldSQL := strings.TrimSpace(string(oldRow[4].Bytes))
-		// The column list closes at the last ')' (tables may carry trailing
-		// keywords like WITHOUT ROWID / STRICT after it).
-		if closeIdx := strings.LastIndex(oldSQL, ")"); closeIdx >= 0 {
-			oldSQL = strings.TrimRight(oldSQL[:closeIdx], " \t\n\r") + ", " + defText + oldSQL[closeIdx:]
-			newValues[4] = format.Value{Kind: format.ValueText, Bytes: []byte(oldSQL)}
+	// Build the candidate table shape so both backfill and CHECK validation
+	// resolve column names (including the newly added column).
+	newTbl := &analyzer.Table{
+		Name: tbl.Name, WithoutRowID: tbl.WithoutRowID, Strict: tbl.Strict,
+		Constraints: tbl.Constraints,
+		Columns: append(append([]analyzer.Column(nil), tbl.Columns...), analyzer.Column{
+			Name: newCol.Name, DeclType: newCol.Type,
+			Affinity: colAffinity, Collation: newCol.Collation,
+			Generated: newCol.Generated, GeneratedStored: newCol.GeneratedStored,
+		}),
+	}
+	if newCol.Check != nil {
+		if err := resolveConstraintColumns(newCol.Check, newTbl); err != nil {
+			return ExecResult{}, err
 		}
 	}
 
-	// Backfill existing rows so reads observe SQLite's ADD COLUMN default
-	// semantics without touching the hot read path. VIRTUAL generated
-	// columns are never stored; STORED generated columns are backfilled with
-	// their computed values. The table is rebuilt into a fresh root so the
-	// append is atomic with the schema change.
-	needBackfill := newCol.Generated == nil || newCol.GeneratedStored
+	evalContext := NewEvalContext(ctx, nil, nil)
+	needBackfill := newCol.Generated == nil
 	oldRoot := pager.PageNo(tbl.RootPage)
 	var newRoot pager.PageNo
 	if needBackfill {
-		evalContext := NewEvalContext(ctx, nil, nil)
-		// The rewritten table includes the new column so WITHOUT ROWID
-		// record encoding keeps the appended value.
-		newTbl := &analyzer.Table{
-			Name: tbl.Name, WithoutRowID: tbl.WithoutRowID, Strict: tbl.Strict,
-			Columns: append(append([]analyzer.Column(nil), tbl.Columns...), analyzer.Column{
-				Name: newCol.Name, DeclType: newCol.Type,
-				Affinity: colAffinity,
-			}),
-		}
-		expr := newCol.Generated
-		if expr == nil {
-			expr = newCol.Default
-		}
 		var evaluator Eval
-		if expr != nil {
-			if err := resolveConstraintColumns(expr, newTbl); err != nil {
+		if newCol.Default != nil {
+			if err := resolveConstraintColumns(newCol.Default, newTbl); err != nil {
 				return ExecResult{}, err
 			}
 			var err error
-			evaluator, err = Compile(expr)
+			evaluator, err = Compile(newCol.Default)
 			if err != nil {
 				return ExecResult{}, err
 			}
 		}
-		backfill := func(values []format.Value) ([]format.Value, error) {
+		backfill := func(rID int64, values []format.Value) ([]format.Value, error) {
 			out := make([]format.Value, len(values)+1)
 			copy(out, values)
 			out[len(values)] = format.Value{Kind: format.ValueNull}
@@ -1026,31 +1061,101 @@ func (ae *AlterTableExec) alterAddColumn(ctx context.Context, tbl *analyzer.Tabl
 			if err := validateStrictTable(newTbl, out); err != nil {
 				return nil, err
 			}
+			if newCol.Check != nil {
+				ok, err := evaluateCheck(newCol.Check, newTbl, out, rID, evalContext)
+				if err != nil {
+					return nil, err
+				}
+				if !ok {
+					return nil, errs.New(errs.ConstraintCheck, fmt.Sprintf("CHECK constraint failed: %s", newCol.Name))
+				}
+			}
 			return out, nil
 		}
 		var err error
 		if tbl.WithoutRowID {
-			newRoot, err = ae.rebuildWithoutRowIDFn(ctx, tbl, allOrdinals(len(tbl.Columns)), newTbl.Columns, backfill)
+			newRoot, err = ae.rebuildWithoutRowIDFn(ctx, tbl, allOrdinals(len(tbl.Columns)), newTbl.Columns, func(v []format.Value) ([]format.Value, error) {
+				return backfill(0, v)
+			})
 		} else {
 			newRoot, err = ae.rebuildRowidTableFn(ctx, tbl, newTbl.Columns, allOrdinals(len(tbl.Columns)), backfill)
 		}
 		if err != nil {
 			return ExecResult{}, err
 		}
-	}
-
-	if newRoot != 0 {
-		newValues[3] = format.Value{Kind: format.ValueInt, Int: int64(newRoot)}
-	}
-
-	if err := ae.replaceSchemaRow(ctx, rowID, newValues); err != nil {
-		return ExecResult{}, err
-	}
-	if newRoot != 0 {
-		if err := ae.finishRootSwap(ctx, oldRoot); err != nil {
+	} else if newCol.Check != nil {
+		genEval, err := Compile(newCol.Generated)
+		if err != nil {
 			return ExecResult{}, err
 		}
-		tbl.RootPage = uint32(newRoot)
+		validate := func(rID int64, values []format.Value) error {
+			out := make([]format.Value, len(values)+1)
+			copy(out, values)
+			out[len(values)] = format.Value{Kind: format.ValueNull}
+			val, err := genEval(&Row{Values: out}, evalContext)
+			if err != nil {
+				return err
+			}
+			out[len(values)] = applyAffinity(val, colAffinity)
+			ok, err := evaluateCheck(newCol.Check, newTbl, out, rID, evalContext)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return errs.New(errs.ConstraintCheck, fmt.Sprintf("CHECK constraint failed: %s", newCol.Name))
+			}
+			return nil
+		}
+		if tbl.WithoutRowID {
+			err = ae.visitRowsWithoutRowID(ctx, tbl, func(v []format.Value) error { return validate(0, v) })
+		} else {
+			err = ae.visitRowsRowid(ctx, tbl, validate)
+		}
+		if err != nil {
+			return ExecResult{}, err
+		}
+	}
+
+	if isTemp {
+		if newRoot != 0 {
+			if err := freeTreePages(ctx, ae.Tx, oldRoot); err != nil {
+				return ExecResult{}, err
+			}
+			tbl.RootPage = uint32(newRoot)
+		}
+	} else {
+		// SQLite appends the column definition to the CREATE TABLE text.
+		newValues := make([]format.Value, len(oldRow))
+		copy(newValues, oldRow)
+		if oldRow[4].Kind == format.ValueText {
+			defText := strings.TrimSpace(newCol.Raw)
+			if defText == "" {
+				defText = newCol.Name
+				if newCol.Type != "" {
+					defText += " " + newCol.Type
+				}
+			}
+			oldSQL := strings.TrimSpace(string(oldRow[4].Bytes))
+			// The column list closes at the last ')' (tables may carry trailing
+			// keywords like WITHOUT ROWID / STRICT after it).
+			if closeIdx := strings.LastIndex(oldSQL, ")"); closeIdx >= 0 {
+				oldSQL = strings.TrimRight(oldSQL[:closeIdx], " \t\n\r") + ", " + defText + oldSQL[closeIdx:]
+				newValues[4] = format.Value{Kind: format.ValueText, Bytes: []byte(oldSQL)}
+			}
+		}
+		if newRoot != 0 {
+			newValues[3] = format.Value{Kind: format.ValueInt, Int: int64(newRoot)}
+		}
+		if err := ae.replaceSchemaRow(ctx, rowID, newValues); err != nil {
+			return ExecResult{}, err
+		}
+		if newRoot != 0 {
+			if err := ae.finishRootSwap(ctx, oldRoot); err != nil {
+				return ExecResult{}, err
+			}
+			tbl.RootPage = uint32(newRoot)
+		}
+		tbl.SQL = string(newValues[4].Bytes)
 	}
 
 	// In-memory catalog.
@@ -1070,11 +1175,10 @@ func (ae *AlterTableExec) alterAddColumn(ctx context.Context, tbl *analyzer.Tabl
 			Match: newCol.Match, Deferrable: newCol.Deferrable, InitiallyDeferred: newCol.InitiallyDeferred,
 		})
 	}
-	tbl.SQL = string(newValues[4].Bytes)
 	return ExecResult{SchemaChanged: true}, nil
 }
 
-func (ae *AlterTableExec) alterAddConstraint(ctx context.Context, tbl *analyzer.Table, oldRow []format.Value, rowID int64) (ExecResult, error) {
+func (ae *AlterTableExec) alterAddConstraint(ctx context.Context, tbl *analyzer.Table, oldRow []format.Value, rowID int64, isTemp bool) (ExecResult, error) {
 	name := ae.Stmt.ConstraintName
 	for _, constraint := range tbl.Constraints {
 		if strings.EqualFold(constraint.Name, name) {
@@ -1088,8 +1192,8 @@ func (ae *AlterTableExec) alterAddConstraint(ctx context.Context, tbl *analyzer.
 	// Existing rows must satisfy the new constraint (SQLite validates the
 	// whole table before committing the ALTER).
 	evalContext := NewEvalContext(ctx, nil, nil)
-	validate := func(values []format.Value) error {
-		ok, err := evaluateCheck(ae.Stmt.CheckExpr, tbl, values, evalContext)
+	validate := func(rID int64, values []format.Value) error {
+		ok, err := evaluateCheck(ae.Stmt.CheckExpr, tbl, values, rID, evalContext)
 		if err != nil {
 			return err
 		}
@@ -1100,7 +1204,7 @@ func (ae *AlterTableExec) alterAddConstraint(ctx context.Context, tbl *analyzer.
 	}
 	var err error
 	if tbl.WithoutRowID {
-		err = ae.visitRowsWithoutRowID(ctx, tbl, validate)
+		err = ae.visitRowsWithoutRowID(ctx, tbl, func(v []format.Value) error { return validate(0, v) })
 	} else {
 		err = ae.visitRowsRowid(ctx, tbl, validate)
 	}
@@ -1108,28 +1212,30 @@ func (ae *AlterTableExec) alterAddConstraint(ctx context.Context, tbl *analyzer.
 		return ExecResult{}, err
 	}
 
-	// Append the constraint clause to the CREATE TABLE text.
-	newValues := make([]format.Value, len(oldRow))
-	copy(newValues, oldRow)
-	if oldRow[4].Kind == format.ValueText {
-		oldSQL := strings.TrimSpace(string(oldRow[4].Bytes))
-		if closeIdx := strings.LastIndex(oldSQL, ")"); closeIdx >= 0 {
-			clause := fmt.Sprintf("CONSTRAINT %s CHECK (%s)", name, ae.Stmt.CheckRaw)
-			oldSQL = strings.TrimRight(oldSQL[:closeIdx], " \t\n\r") + ", " + clause + oldSQL[closeIdx:]
-			newValues[4] = format.Value{Kind: format.ValueText, Bytes: []byte(oldSQL)}
+	if !isTemp {
+		// Append the constraint clause to the CREATE TABLE text.
+		newValues := make([]format.Value, len(oldRow))
+		copy(newValues, oldRow)
+		if oldRow[4].Kind == format.ValueText {
+			oldSQL := strings.TrimSpace(string(oldRow[4].Bytes))
+			if closeIdx := strings.LastIndex(oldSQL, ")"); closeIdx >= 0 {
+				clause := fmt.Sprintf("CONSTRAINT %s CHECK (%s)", name, ae.Stmt.CheckRaw)
+				oldSQL = strings.TrimRight(oldSQL[:closeIdx], " \t\n\r") + ", " + clause + oldSQL[closeIdx:]
+				newValues[4] = format.Value{Kind: format.ValueText, Bytes: []byte(oldSQL)}
+			}
 		}
-	}
-	if err := ae.replaceSchemaRow(ctx, rowID, newValues); err != nil {
-		return ExecResult{}, err
+		if err := ae.replaceSchemaRow(ctx, rowID, newValues); err != nil {
+			return ExecResult{}, err
+		}
+		tbl.SQL = string(newValues[4].Bytes)
 	}
 	tbl.Constraints = append(tbl.Constraints, &analyzer.TableConstraint{
 		Name: name, Kind: analyzer.ConstraintCheck, Expr: ae.Stmt.CheckExpr,
 	})
-	tbl.SQL = string(newValues[4].Bytes)
 	return ExecResult{SchemaChanged: true}, nil
 }
 
-func (ae *AlterTableExec) alterDropConstraint(ctx context.Context, tbl *analyzer.Table, oldRow []format.Value, rowID int64) (ExecResult, error) {
+func (ae *AlterTableExec) alterDropConstraint(ctx context.Context, tbl *analyzer.Table, oldRow []format.Value, rowID int64, isTemp bool) (ExecResult, error) {
 	name := ae.Stmt.ConstraintName
 	// Locate the named constraint: table-level first, then column-level.
 	foundTable := -1
@@ -1152,19 +1258,22 @@ func (ae *AlterTableExec) alterDropConstraint(ctx context.Context, tbl *analyzer
 		return ExecResult{}, fmt.Errorf("exec: no such constraint: %s", name)
 	}
 
-	newValues := make([]format.Value, len(oldRow))
-	copy(newValues, oldRow)
-	if oldRow[4].Kind == format.ValueText {
-		var newSQL string
-		if foundTable >= 0 {
-			newSQL = stripConstraintFromSQL(string(oldRow[4].Bytes), name)
-		} else {
-			newSQL = stripColumnConstraintFromSQL(string(oldRow[4].Bytes), tbl.Columns[foundColumn].Name, name)
+	if !isTemp {
+		newValues := make([]format.Value, len(oldRow))
+		copy(newValues, oldRow)
+		if oldRow[4].Kind == format.ValueText {
+			var newSQL string
+			if foundTable >= 0 {
+				newSQL = stripConstraintFromSQL(string(oldRow[4].Bytes), name)
+			} else {
+				newSQL = stripColumnConstraintFromSQL(string(oldRow[4].Bytes), tbl.Columns[foundColumn].Name, name)
+			}
+			newValues[4] = format.Value{Kind: format.ValueText, Bytes: []byte(newSQL)}
 		}
-		newValues[4] = format.Value{Kind: format.ValueText, Bytes: []byte(newSQL)}
-	}
-	if err := ae.replaceSchemaRow(ctx, rowID, newValues); err != nil {
-		return ExecResult{}, err
+		if err := ae.replaceSchemaRow(ctx, rowID, newValues); err != nil {
+			return ExecResult{}, err
+		}
+		tbl.SQL = string(newValues[4].Bytes)
 	}
 	if foundTable >= 0 {
 		tbl.Constraints = append(tbl.Constraints[:foundTable], tbl.Constraints[foundTable+1:]...)
@@ -1172,12 +1281,11 @@ func (ae *AlterTableExec) alterDropConstraint(ctx context.Context, tbl *analyzer
 		tbl.Columns[foundColumn].Check = nil
 		tbl.Columns[foundColumn].CheckName = ""
 	}
-	tbl.SQL = string(newValues[4].Bytes)
 	return ExecResult{SchemaChanged: true}, nil
 }
 
 // visitRowsRowid iterates every row of a rowid table, calling fn per row.
-func (ae *AlterTableExec) visitRowsRowid(ctx context.Context, tbl *analyzer.Table, fn func([]format.Value) error) error {
+func (ae *AlterTableExec) visitRowsRowid(ctx context.Context, tbl *analyzer.Table, fn func(int64, []format.Value) error) error {
 	cur := btree.NewTableCursor(ae.Tx.AsReader(), pager.PageNo(tbl.RootPage))
 	if err := cur.First(ctx); err != nil {
 		cur.Close()
@@ -1189,7 +1297,7 @@ func (ae *AlterTableExec) visitRowsRowid(ctx context.Context, tbl *analyzer.Tabl
 		if err != nil {
 			return err
 		}
-		if err := fn(row.Values); err != nil {
+		if err := fn(cur.RowID(), row.Values); err != nil {
 			return err
 		}
 		if err := cur.Next(ctx); err != nil {

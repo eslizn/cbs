@@ -22,8 +22,8 @@ import (
 // CBS snapshot stays consistent across statements.
 func TestRebase_TwoConns_DisjointDBs_AllSucceed(t *testing.T) {
 	dir := t.TempDir()
-	dsnA := cbsDSN(dir, "rw", "a.db")
-	dsnB := cbsDSN(dir, "rw", "b.db")
+	dsnA := cbsDSN(dir, "rwc", "a.db")
+	dsnB := cbsDSN(dir, "rwc", "b.db")
 
 	dbA, err := sql.Open("sqlite", dsnA)
 	require.NoError(t, err)
@@ -77,7 +77,7 @@ func TestRebase_TwoConns_DisjointDBs_AllSucceed(t *testing.T) {
 // opened, thanks to reload-on-stmt-prepare.
 func TestRebase_RO_Reader_PicksUpRemoteWrites(t *testing.T) {
 	dir := t.TempDir()
-	dsnRW := cbsDSN(dir, "rw", "app.db")
+	dsnRW := cbsDSN(dir, "rwc", "app.db")
 	dsnRO := cbsDSN(dir, "ro", "app.db")
 
 	wdb, err := sql.Open("sqlite", dsnRW)

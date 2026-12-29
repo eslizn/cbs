@@ -1,6 +1,10 @@
 package pager
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/eslizn/cbs/engine/format"
+)
 
 func TestPageCacheEvictionUsesLRUAndRespectsSlotBudget(t *testing.T) {
 	pc := newPageCache(CacheConfig{MaxSlots: 2, MaxBytes: 64})
@@ -69,5 +73,21 @@ func TestPageCacheDirtyPinnedAccountingIsSeparateFromBudget(t *testing.T) {
 	m = pc.metrics()
 	if m.PinnedSlots != 0 || m.PinnedBytes != 0 {
 		t.Fatalf("pins leaked: %+v", m)
+	}
+}
+
+func TestPageCacheStealClonesWhenParsed(t *testing.T) {
+	pc := newPageCache(CacheConfig{MaxSlots: 4, MaxBytes: 256})
+	orig := []byte{1, 2, 3, 4, 5, 6, 7, 8}
+	bp := &format.BTreePage{Raw: orig}
+	pc.putParsed(1, orig, bp)
+
+	stolen := pc.steal(1)
+	if stolen == nil {
+		t.Fatal("expected stolen slice")
+	}
+	stolen[0] = 0xFF
+	if bp.Raw[0] != 1 {
+		t.Fatalf("stealing cached page with parsed BTreePage mutated published Raw slice")
 	}
 }

@@ -10,7 +10,7 @@ import (
 func TestCatalogReloadRoundTripPreservesColumnMetadata(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "catalog.db")
-	conn, err := OpenLocalFile(ctx, path, "rw")
+	conn, err := OpenLocalFile(ctx, path, "rwc")
 	if err != nil {
 		t.Fatal(err)
 	}

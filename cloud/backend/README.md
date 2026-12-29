@@ -53,7 +53,7 @@ backend。自定义实现仍不能仅靠 DSN
 CloudBase 示例：
 
 ```text
-tcb://:TOKEN@gateway.example.com/6172-arsenal-6ghsckkw675119b3-1251114936/app.db/objects?mode=rw
+tcb://:TOKEN@gateway.example.com/6172-arsenal-6ghsckkw675119b3-1251114936/app.db/objects?mode=rwc
 ```
 
 其中 host 是 `EnvID`，路径第一段是 `BucketID`，后续路径是 `KeyPrefix`；

@@ -146,7 +146,7 @@ func TestDriverReviewCov_CBSAndTxAndDriver(t *testing.T) {
 	{
 		bk, err := fsbk.New(t.TempDir())
 		require.NoError(t, err)
-		conn, err := openCBSContainer(ctx, &DSN{DB: "shrink.db", Mode: "rw"}, bk, t.TempDir(), t.TempDir())
+		conn, err := openCBSContainer(ctx, &DSN{DB: "shrink.db", Mode: "rwc"}, bk, t.TempDir(), t.TempDir())
 		require.NoError(t, err)
 		defer conn.Close()
 
@@ -194,7 +194,7 @@ func TestDriverReviewCov_CBSAndTxAndDriver(t *testing.T) {
 		// tx.Commit writes to WAL and succeeds, then drainWALToCBS fails with ErrReadOnly (tx.go:170-171)!
 		bk2, err := fsbk.New(t.TempDir())
 		require.NoError(t, err)
-		conn2, err := openCBSContainer(ctx, &DSN{DB: "faildrain.db", Mode: "rw"}, bk2, t.TempDir(), t.TempDir())
+		conn2, err := openCBSContainer(ctx, &DSN{DB: "faildrain.db", Mode: "rwc"}, bk2, t.TempDir(), t.TempDir())
 		require.NoError(t, err)
 		defer conn2.Close()
 		roConn2, err := openCBSContainer(ctx, &DSN{DB: "faildrain.db", Mode: "ro"}, bk2, t.TempDir(), t.TempDir())

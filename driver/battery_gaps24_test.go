@@ -31,7 +31,7 @@ func TestBattery24_PragmaQueryForms(t *testing.T) {
 	)
 	aux := filepath.Join(t.TempDir(), "aux.db")
 	{
-		auxDB, err := sql.Open("sqlite", aux+"?mode=rw")
+		auxDB, err := sql.Open("sqlite", aux+"?mode=rwc")
 		require.NoError(t, err)
 		_, err = auxDB.Exec("CREATE TABLE q(v TEXT)")
 		require.NoError(t, err)
@@ -119,7 +119,7 @@ func TestBattery24_PragmaAttachList(t *testing.T) {
 	batteryOK(t, db, "CREATE TABLE main_t(a INTEGER)")
 	aux := filepath.Join(t.TempDir(), "aux2.db")
 	{
-		auxDB, err := sql.Open("sqlite", aux+"?mode=rw")
+		auxDB, err := sql.Open("sqlite", aux+"?mode=rwc")
 		require.NoError(t, err)
 		_, err = auxDB.Exec("CREATE TABLE et(x INTEGER)")
 		require.NoError(t, err)
@@ -131,7 +131,7 @@ func TestBattery24_PragmaAttachList(t *testing.T) {
 
 func TestBattery24_ClosedConnQuery(t *testing.T) {
 	dir := t.TempDir()
-	db, err := sql.Open("sqlite", dir+"/c.db?mode=rw")
+	db, err := sql.Open("sqlite", dir+"/c.db?mode=rwc")
 	require.NoError(t, err)
 	require.NoError(t, db.Close())
 	err = db.QueryRow("SELECT 1").Scan(new(any))

@@ -3,13 +3,14 @@
 // DSN routing:
 //
 //	s3://key:secret@region.host/bucket?db=app.db             → CBS S3 backend
-//	s3:///path/to/container?db=app.db&mode=rw                 → CBS FS backend
+//	s3:///path/to/container?db=app.db&mode=rwc                → CBS FS backend (create if missing)
 //	tcb://user:password@endpoint/bucket/db[/prefix] → CloudBase
 //	gcs://bucket/prefix?db=app.db&access_token=...              → GCS backend
 //	azure://account/container/prefix?db=app.db&account_key=...  → Azure backend
-//	/path/to/file.db                                          → local SQLite file
+//	/path/to/file.db                                          → local SQLite file (default rwc)
 //	:memory:                                                  → in-memory database
-//	/path/to/file.db?mode=rw                                  → local SQLite (rw)
+//	/path/to/file.db?mode=rw                                  → local SQLite (rw, must exist)
+//	/path/to/file.db?mode=rwc                                 → local SQLite (rwc, create if missing)
 //
 // For CBS backends (s3:// prefix), the driver runs the full container
 // protocol with manifest.bcv, block-level storage, and OCC commit/retry.
@@ -100,7 +101,7 @@ type DSN struct {
 
 	Path string // CBS: container directory or S3 bucket prefix; local: file path
 	DB   string // the dbname inside the manifest (CBS only)
-	Mode string // "rw" (default) | "ro"; "rwc" is accepted as SQLite-compatible rw/create
+	Mode string // "rwc" (default, create if missing) | "rw" (must exist) | "ro" (read-only)
 
 	// S3-only.
 	Bucket          string
@@ -241,6 +242,9 @@ func ParseDSN(s string) (*DSN, error) {
 	if strings.HasPrefix(s, "s3://") {
 		return parseCBSDSN(s)
 	}
+	if strings.HasPrefix(s, "file:") {
+		return parseLocalDSN(s)
+	}
 	if strings.Contains(s, "://") {
 		return nil, fmt.Errorf("%w: unsupported storage scheme", ErrInvalidDSN)
 	}
@@ -255,15 +259,20 @@ func parseGCSDSN(s string) (*DSN, error) {
 	q := u.Query()
 	d := &DSN{IsCBS: true, DB: q.Get("db"), Mode: q.Get("mode"), GCSBucket: u.Host, GCSAccessToken: q.Get("access_token"), CacheDir: q.Get("cache_dir")}
 	if d.Mode == "" {
-		d.Mode = "rw"
-	} else if d.Mode == "rwc" {
-		d.Mode = "rw"
+		if q.Get("daemon") != "" {
+			d.Mode = "ro"
+		} else {
+			d.Mode = "rwc"
+		}
 	}
 	if err := validateMode(d.Mode); err != nil {
 		return nil, err
 	}
+	if err := parseDaemonOptions(d, q); err != nil {
+		return nil, err
+	}
 	d.KeyPrefix = strings.Trim(strings.TrimPrefix(u.Path, "/"), "/")
-	if d.GCSBucket == "" || d.DB == "" || d.GCSAccessToken == "" {
+	if d.GCSBucket == "" || d.DB == "" || (d.GCSAccessToken == "" && (d.DaemonDir == "" || d.DaemonAuth == "")) {
 		return nil, fmt.Errorf("%w: gcs DSN requires bucket, db and access_token", ErrInvalidDSN)
 	}
 	return d, nil
@@ -277,15 +286,20 @@ func parseAzureDSN(s string) (*DSN, error) {
 	q := u.Query()
 	d := &DSN{IsCBS: true, DB: q.Get("db"), Mode: q.Get("mode"), AzureAccountName: u.Host, AzureAccountKey: q.Get("account_key"), CacheDir: q.Get("cache_dir")}
 	if d.Mode == "" {
-		d.Mode = "rw"
-	} else if d.Mode == "rwc" {
-		d.Mode = "rw"
+		if q.Get("daemon") != "" {
+			d.Mode = "ro"
+		} else {
+			d.Mode = "rwc"
+		}
 	}
 	if err := validateMode(d.Mode); err != nil {
 		return nil, err
 	}
+	if err := parseDaemonOptions(d, q); err != nil {
+		return nil, err
+	}
 	d.AzureContainer, d.KeyPrefix = splitPathFirstSegment(u.Path)
-	if d.AzureAccountName == "" || d.AzureContainer == "" || d.DB == "" || d.AzureAccountKey == "" {
+	if d.AzureAccountName == "" || d.AzureContainer == "" || d.DB == "" || (d.AzureAccountKey == "" && (d.DaemonDir == "" || d.DaemonAuth == "")) {
 		return nil, fmt.Errorf("%w: azure DSN requires account, container, db and account_key", ErrInvalidDSN)
 	}
 	return d, nil
@@ -301,9 +315,7 @@ func parseCloudBaseDSN(s string) (*DSN, error) {
 	q := u.Query()
 	d := &DSN{IsCBS: true, Mode: q.Get("mode")}
 	if d.Mode == "" {
-		d.Mode = "rw"
-	} else if d.Mode == "rwc" {
-		d.Mode = "rw"
+		d.Mode = "rwc"
 	}
 	if err := validateMode(d.Mode); err != nil {
 		return nil, err
@@ -392,24 +404,26 @@ func parseCBSDSN(s string) (*DSN, error) {
 		if q.Get("daemon") != "" {
 			d.Mode = "ro"
 		} else {
-			d.Mode = "rw"
+			d.Mode = "rwc"
 		}
-	} else if d.Mode == "rwc" {
-		d.Mode = "rw"
 	}
 	return parseNewDSN(d, u, q)
 }
 
-// parseLocalDSN handles plain file paths and :memory:.
+// parseLocalDSN handles plain file paths, file: URIs, and :memory:.
 func parseLocalDSN(s string) (*DSN, error) {
 	path := s
-	mode := "rw"
-	if idx := strings.IndexByte(s, '?'); idx >= 0 {
+	mode := "rwc"
+	idx := strings.IndexByte(s, '?')
+	hasQuery := idx >= 0
+	if hasQuery {
 		path = s[:idx]
 		for _, kv := range strings.Split(s[idx+1:], "&") {
 			switch kv {
-			case "mode=rw", "mode=rwc":
+			case "mode=rw":
 				mode = "rw"
+			case "mode=rwc":
+				mode = "rwc"
 			case "mode=ro":
 				mode = "ro"
 			case "":
@@ -421,8 +435,36 @@ func parseLocalDSN(s string) (*DSN, error) {
 			}
 		}
 	}
+	isFileURI := false
+	if strings.HasPrefix(path, "file://") {
+		isFileURI = true
+		rest := strings.TrimPrefix(path, "file://")
+		switch {
+		case strings.HasPrefix(rest, "/"):
+			path = rest
+		case strings.HasPrefix(strings.ToLower(rest), "localhost/"):
+			path = rest[len("localhost"):]
+		default:
+			return nil, fmt.Errorf("%w: unsupported file URI host", ErrInvalidDSN)
+		}
+		path = normalizeCBSFSPath(path)
+	} else if strings.HasPrefix(path, "file:") {
+		isFileURI = true
+		path = strings.TrimPrefix(path, "file:")
+	}
+	if isFileURI {
+		u, err := url.PathUnescape(path)
+		if err != nil {
+			return nil, fmt.Errorf("%w: invalid file URI path escape: %v", ErrInvalidDSN, err)
+		}
+		path = u
+	} else if hasQuery {
+		if u, err := url.PathUnescape(path); err == nil {
+			path = u
+		}
+	}
 	if path == ":memory:" {
-		return &DSN{Path: ":memory:", Mode: "rw", Memory: true}, nil
+		return &DSN{Path: ":memory:", Mode: "rwc", Memory: true}, nil
 	}
 	if err := validateMode(mode); err != nil {
 		return nil, err
@@ -585,10 +627,18 @@ func inferRegion(host string, q url.Values) string {
 
 func validateMode(mode string) error {
 	switch mode {
-	case "ro", "rw":
+	case "ro", "rw", "rwc":
 		return nil
 	}
 	return fmt.Errorf("%w: unknown mode %q (want ro/rw/rwc)", ErrInvalidDSN, mode)
+}
+
+func modeIsWritable(mode string) bool {
+	return mode == "rw" || mode == "rwc"
+}
+
+func modeAllowsCreate(mode string) bool {
+	return mode == "rwc"
 }
 
 func newConnector(s string) (*Connector, error) {
@@ -665,8 +715,54 @@ type Conn struct {
 	defensive atomic.Bool
 	// activeMu guards activeWriters, tracking tables currently being written
 	// by DML statements on this connection so concurrent DDL is rejected.
-	activeMu      sync.Mutex
-	activeWriters map[string]int
+	activeMu        sync.Mutex
+	activeWriters   map[string]int
+	daemonReadLocks int
+}
+
+func (c *Conn) isDaemon() bool {
+	return c.cbs != nil && c.cbs.backend == nil && c.cbs.cbsFile != nil
+}
+
+func (c *Conn) acquireDaemonReadLockLocked(ctx context.Context) error {
+	if !c.isDaemon() {
+		return nil
+	}
+	if c.daemonReadLocks == 0 {
+		if err := c.cbs.cbsFile.Lock(ctx, vfs.SharedLock); err != nil {
+			return err
+		}
+	}
+	c.daemonReadLocks++
+	return nil
+}
+
+func (c *Conn) releaseDaemonReadLockLocked() {
+	if !c.isDaemon() || c.daemonReadLocks == 0 {
+		return
+	}
+	c.daemonReadLocks--
+	if c.daemonReadLocks == 0 {
+		_ = c.cbs.cbsFile.Unlock(context.Background(), vfs.NoLock)
+	}
+}
+
+func (c *Conn) acquireDaemonReadLock(ctx context.Context) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.acquireDaemonReadLockLocked(ctx)
+}
+
+func (c *Conn) releaseDaemonReadLock() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.releaseDaemonReadLockLocked()
+}
+
+func (c *Conn) maybeReloadIfStale(ctx context.Context) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.reloadIfStale(ctx)
 }
 
 // SetDefensive toggles SQLITE_DBCONFIG_DEFENSIVE mode on this connection.
@@ -784,7 +880,7 @@ func openConn(ctx context.Context, d *DSN) (*Conn, error) {
 		}
 		mode := d.Mode
 		if mode == "" {
-			mode = "rw"
+			mode = "rwc"
 		}
 		return OpenLocalFile(ctx, d.Path, mode)
 	}
@@ -805,26 +901,35 @@ func openConn(ctx context.Context, d *DSN) (*Conn, error) {
 
 // OpenLocalFile opens a local SQLite database file directly, without the
 // CBS container protocol. Used by the sqlite3 driver. The path is the
-// absolute filesystem path; mode should be "rw" or "ro".
+// absolute filesystem path; mode should be "ro", "rw" (must exist), or "rwc"
+// (create if missing).
 func OpenLocalFile(ctx context.Context, path, mode string) (*Conn, error) {
-	v := osvfs.New("")
-	flags := vfs.OpenReadOnly
-	if mode == "rw" {
+	var flags vfs.OpenFlags
+	switch mode {
+	case "ro":
+		flags = vfs.OpenReadOnly
+	case "rw":
+		flags = vfs.OpenReadWrite
+	case "rwc":
 		flags = vfs.OpenReadWrite | vfs.OpenCreate
+	default:
+		return nil, validateMode(mode)
 	}
+	v := osvfs.New("")
 	f, err := v.Open(ctx, path, flags)
 	if err != nil {
 		return nil, err
 	}
-	pristine := mode == "rw"
+	writable := modeIsWritable(mode)
+	pristine := writable
 	first := make([]byte, format.HeaderSize)
 	n, err := f.ReadAt(ctx, first, 0)
-	if err != nil && mode != "rw" {
+	if err != nil && !writable {
 		_ = f.Close()
 		return nil, err
 	}
 	var hdr *format.DBHeader
-	if mode == "rw" && (err != nil || n < format.HeaderSize) {
+	if writable && (err != nil || n < format.HeaderSize) {
 		hdr, err = initEmptyDB(ctx, f)
 		if err != nil {
 			_ = f.Close()
@@ -836,7 +941,7 @@ func OpenLocalFile(ctx context.Context, path, mode string) (*Conn, error) {
 			_ = f.Close()
 			return nil, err
 		}
-		if mode == "rw" {
+		if writable {
 			// A header already existed on disk: the database is not
 			// fresh, so PRAGMA auto_vacuum can no longer take effect.
 			pristine = false
@@ -844,7 +949,7 @@ func OpenLocalFile(ctx context.Context, path, mode string) (*Conn, error) {
 	}
 
 	c := &Conn{hdr: hdr, runtime: exec.NewRuntime(), databasePath: path, pristine: pristine}
-	if mode == "rw" {
+	if writable {
 		walPath := path + "-wal"
 		wf, err := v.Open(ctx, walPath, vfs.OpenReadWrite|vfs.OpenCreate)
 		if err != nil {
@@ -1084,6 +1189,49 @@ func (st connVtabStore) ShadowRoot(name string) (int64, bool) {
 		return 0, false
 	}
 	return int64(tbl.RootPage), true
+}
+
+// ExternalContentLayout resolves physical column indices and content_rowid
+// layout for an FTS5 external content table.
+func (st connVtabStore) ExternalContentLayout(tblName string, cols []string, rowidCol string) (int64, []int, int, bool) {
+	tbl := st.c.catalog.Lookup(tblName)
+	if tbl == nil || tbl.Virtual || tbl.WithoutRowID {
+		return 0, nil, 0, false
+	}
+	alias := analyzer.RowIDAlias(tbl)
+	diskOrd := make([]int, len(tbl.Columns))
+	nextOrd := 0
+	for i, col := range tbl.Columns {
+		if col.Generated != nil && !col.GeneratedStored {
+			diskOrd[i] = -2
+			continue
+		}
+		diskOrd[i] = nextOrd
+		nextOrd++
+	}
+	resolveCol := func(name string) int {
+		for i, col := range tbl.Columns {
+			if strings.EqualFold(col.Name, name) {
+				if i == alias {
+					return -1
+				}
+				return diskOrd[i]
+			}
+		}
+		if strings.EqualFold(name, "rowid") || strings.EqualFold(name, "_rowid_") || strings.EqualFold(name, "oid") {
+			return -1
+		}
+		return -2
+	}
+	rowidIdx := -1
+	if rowidCol != "" {
+		rowidIdx = resolveCol(rowidCol)
+	}
+	colIdxs := make([]int, len(cols))
+	for i, c := range cols {
+		colIdxs[i] = resolveCol(c)
+	}
+	return int64(tbl.RootPage), colIdxs, rowidIdx, true
 }
 
 // WithTx runs fn inside a write transaction. During statement execution
@@ -1451,7 +1599,11 @@ func (c *Conn) PrepareContext(ctx context.Context, query string) (stmt driver.St
 		out.nArgs = countDeleteParams(s)
 	case *ast.ExplainStmt:
 		out.nArgs = countExplainParams(s)
-	case *ast.CreateTableStmt, *ast.DropTableStmt, *ast.DropIndexStmt, *ast.DropViewStmt, *ast.DropTriggerStmt, *ast.CreateIndexStmt, *ast.AlterTableStmt, *ast.CreateViewStmt, *ast.CreateTriggerStmt, *ast.BeginStmt, *ast.CommitStmt, *ast.RollbackStmt, *ast.SavepointStmt, *ast.PragmaStmt, *ast.VacuumStmt, *ast.CreateVirtualTableStmt, *ast.AttachStmt, *ast.DetachStmt, *ast.AnalyzeStmt, *ast.ReindexStmt:
+	case *ast.CreateTableStmt:
+		if s.AsSelect != nil {
+			out.nArgs = countParamsQuery(s.AsSelect)
+		}
+	case *ast.DropTableStmt, *ast.DropIndexStmt, *ast.DropViewStmt, *ast.DropTriggerStmt, *ast.CreateIndexStmt, *ast.AlterTableStmt, *ast.CreateViewStmt, *ast.CreateTriggerStmt, *ast.BeginStmt, *ast.CommitStmt, *ast.RollbackStmt, *ast.SavepointStmt, *ast.PragmaStmt, *ast.VacuumStmt, *ast.CreateVirtualTableStmt, *ast.AttachStmt, *ast.DetachStmt, *ast.AnalyzeStmt, *ast.ReindexStmt:
 		// no params
 	case *ast.UnionStmt:
 		out.union = s
@@ -1536,6 +1688,10 @@ func (s *Stmt) ensureCurrent() error {
 				s.retDel = p
 			}
 			s.nArgs = countDeleteParams(p)
+		case *ast.CreateTableStmt:
+			if p.AsSelect != nil {
+				s.nArgs = countParamsQuery(p.AsSelect)
+			}
 		}
 	}
 	// Update snapshot.
@@ -1609,6 +1765,9 @@ func (c *Conn) BeginTx(ctx context.Context, opts driver.TxOptions) (txOut driver
 			}
 			c.openTx = tx
 		} else {
+			if err := c.acquireDaemonReadLockLocked(ctx); err != nil {
+				return nil, fmt.Errorf("cbs: BEGIN read-only: %w", err)
+			}
 			c.openTx = &pager.Tx{}
 		}
 		c.runtime.PushTransaction("transaction")
@@ -1729,6 +1888,9 @@ func (s *Stmt) QueryContext(ctx context.Context, args []driver.NamedValue) (rows
 	if s.conn.isClosed() {
 		return nil, ErrConnClosed
 	}
+	if err := s.conn.maybeReloadIfStale(ctx); err != nil {
+		return nil, err
+	}
 	if err := s.ensureCurrent(); err != nil {
 		return nil, err
 	}
@@ -1806,6 +1968,9 @@ func (s *Stmt) QueryContext(ctx context.Context, args []driver.NamedValue) (rows
 			return &multiRowRows{cols: []string{name}, rows: [][]driver.Value{{s.conn.clientName}}}, nil
 		}
 		if name == "bcv_poll" || name == "bcv_upload" {
+			if err := s.execBCVPragma(ctx, name); err != nil {
+				return nil, err
+			}
 			return &multiRowRows{cols: []string{}, rows: [][]driver.Value{}}, nil
 		}
 		if name == "data_version" {
@@ -2261,6 +2426,18 @@ func (s *Stmt) queryPager(ctx context.Context) (pager.Pager, func(), error) {
 		return s.conn.pager, func() {}, nil
 	}
 	if s.conn.wpager == nil {
+		if s.conn.isDaemon() {
+			if err := s.conn.acquireDaemonReadLock(ctx); err != nil {
+				return nil, nil, err
+			}
+			released := false
+			return s.conn.pager, func() {
+				if !released {
+					released = true
+					s.conn.releaseDaemonReadLock()
+				}
+			}, nil
+		}
 		return s.conn.pager, func() {}, nil
 	}
 	view, err := s.conn.wpager.Snapshot(ctx)

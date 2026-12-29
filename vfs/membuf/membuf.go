@@ -149,6 +149,9 @@ func (f *File) Lock(ctx context.Context, level vfs.LockLevel) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if level > vfs.ExclusiveLock {
+		return vfs.ErrInvalidLockTrans
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.closed {
@@ -165,6 +168,9 @@ func (f *File) Lock(ctx context.Context, level vfs.LockLevel) error {
 }
 
 func (f *File) Unlock(_ context.Context, level vfs.LockLevel) error {
+	if level > vfs.ExclusiveLock {
+		return vfs.ErrInvalidLockTrans
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.closed {

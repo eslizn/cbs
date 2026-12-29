@@ -24,7 +24,7 @@ func openMemoryDB(t *testing.T) *sql.DB {
 // openFileDB opens a file-backed database that persists across close/reopen.
 func openFileDB(t *testing.T, path string) *sql.DB {
 	t.Helper()
-	db, err := sql.Open("sqlite", path+"?mode=rw")
+	db, err := sql.Open("sqlite", path+"?mode=rwc")
 	require.NoError(t, err)
 	t.Cleanup(func() { db.Close() })
 	return db

@@ -30,7 +30,7 @@ func cbsDSN(dir, mode, db string) string {
 }
 
 func TestDriver_CBSFs_CreateInsertSelect(t *testing.T) {
-	dsn, dir := cbsFsDSN(t, "rw")
+	dsn, dir := cbsFsDSN(t, "rwc")
 	db, err := sql.Open("sqlite", dsn)
 	require.NoError(t, err)
 	defer db.Close()
@@ -77,7 +77,7 @@ func TestDriver_CBSFs_CreateInsertSelect(t *testing.T) {
 }
 
 func TestDriver_CBSFs_PersistsAcrossClose(t *testing.T) {
-	dsn, _ := cbsFsDSN(t, "rw")
+	dsn, _ := cbsFsDSN(t, "rwc")
 	{
 		db, _ := sql.Open("sqlite", dsn)
 		ctx := context.Background()
@@ -93,7 +93,7 @@ func TestDriver_CBSFs_PersistsAcrossClose(t *testing.T) {
 }
 
 func TestDriver_CBSFs_ReadOnlyAfterRwBuild(t *testing.T) {
-	dsnRW, dir := cbsFsDSN(t, "rw")
+	dsnRW, dir := cbsFsDSN(t, "rwc")
 	db, _ := sql.Open("sqlite", dsnRW)
 	ctx := context.Background()
 	require.NoError(t, exec0(db, ctx, "CREATE TABLE t(a, b)"))
@@ -111,7 +111,7 @@ func TestDriver_CBSFs_ReadOnlyAfterRwBuild(t *testing.T) {
 }
 
 func TestDriver_CBSFs_ManyInsertsSpanMultipleBlocks(t *testing.T) {
-	dsn, dir := cbsFsDSN(t, "rw")
+	dsn, dir := cbsFsDSN(t, "rwc")
 	db, _ := sql.Open("sqlite", dsn)
 	defer db.Close()
 	ctx := context.Background()
@@ -143,7 +143,7 @@ func TestDriver_CBSFs_ManyInsertsSpanMultipleBlocks(t *testing.T) {
 func TestDriver_CBSFs_ConcurrentReadsRaceClean(t *testing.T) {
 	// Race-detector smoke test: read-only Conn handles many concurrent
 	// queries without contention bugs in cbs.File / cache.
-	dsn, _ := cbsFsDSN(t, "rw")
+	dsn, _ := cbsFsDSN(t, "rwc")
 	db, _ := sql.Open("sqlite", dsn)
 	ctx := context.Background()
 	require.NoError(t, exec0(db, ctx, "CREATE TABLE t(a, b)"))
@@ -189,7 +189,7 @@ func indexOf(s, sub string) int {
 }
 
 func TestDriver_CBSFs_BootstrapsEmptyKV(t *testing.T) {
-	dsn, dir := cbsFsDSN(t, "rw")
+	dsn, dir := cbsFsDSN(t, "rwc")
 	db, err := sql.Open("sqlite", dsn)
 	require.NoError(t, err)
 	require.NoError(t, db.PingContext(context.Background()))

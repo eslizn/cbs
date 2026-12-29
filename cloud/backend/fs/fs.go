@@ -185,6 +185,22 @@ func (b *Backend) GetIfNoneMatch(ctx context.Context, key string, ifNoneMatch ba
 	return obj, nil
 }
 
+func readOptionalBody(body io.Reader) ([]byte, error) {
+	if body == nil {
+		return nil, nil
+	}
+	return io.ReadAll(body)
+}
+
+func readListedFile(path string) (os.FileInfo, []byte, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	data, err := os.ReadFile(path)
+	return info, data, err
+}
+
 // Put writes content (consuming body fully) and returns the new ETag.
 func (b *Backend) Put(ctx context.Context, key string, body io.Reader, _ backend.PutOptions) (backend.ETag, error) {
 	if err := ctx.Err(); err != nil {
@@ -198,7 +214,7 @@ func (b *Backend) Put(ctx context.Context, key string, body io.Reader, _ backend
 	mu.Lock()
 	defer mu.Unlock()
 
-	data, err := io.ReadAll(body)
+	data, err := readOptionalBody(body)
 	if err != nil {
 		return "", err
 	}
@@ -242,7 +258,7 @@ func (b *Backend) PutIfMatch(ctx context.Context, key string, body io.Reader, _ 
 	}
 	_ = curData
 
-	data, err := io.ReadAll(body)
+	data, err := readOptionalBody(body)
 	if err != nil {
 		return "", err
 	}
@@ -353,19 +369,13 @@ func (b *Backend) List(ctx context.Context, prefix string) iter.Seq2[backend.Obj
 			if !strings.HasPrefix(name, prefix) {
 				continue
 			}
-			info, err := e.Info()
+			info, data, err := readListedFile(b.pathFor(name))
 			if err != nil {
-				if !yield(backend.ObjectInfo{}, err) {
-					return
+				if os.IsNotExist(err) {
+					continue
 				}
-				continue
-			}
-			data, err := os.ReadFile(b.pathFor(name))
-			if err != nil {
-				if !yield(backend.ObjectInfo{}, err) {
-					return
-				}
-				continue
+				yield(backend.ObjectInfo{}, err)
+				return
 			}
 			obj := backend.ObjectInfo{
 				Key:          name,

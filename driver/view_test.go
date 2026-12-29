@@ -98,7 +98,7 @@ func TestDriver_View_ReadOnly(t *testing.T) {
 func TestDriver_TempView_ConnectionScoped(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "tv.db")
-	dsn := path + "?mode=rw"
+	dsn := path + "?mode=rwc"
 	ctx := context.Background()
 
 	db1, _ := sql.Open("sqlite", dsn)

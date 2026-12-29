@@ -95,7 +95,7 @@ func TestBattery20_AttachVariants(t *testing.T) {
 	aux := filepath.ToSlash(filepath.Join(dir, "aux.db"))
 	batteryOK(t, db, "CREATE TABLE main_t(a INTEGER)")
 	// Pre-create an attached database containing a table and rows.
-	auxDB, err := sql.Open("sqlite", aux+"?mode=rw")
+	auxDB, err := sql.Open("sqlite", aux+"?mode=rwc")
 	require.NoError(t, err)
 	_, err = auxDB.Exec("CREATE TABLE t(x INTEGER)")
 	require.NoError(t, err)

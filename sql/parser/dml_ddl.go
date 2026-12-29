@@ -97,17 +97,12 @@ func (p *Parser) parseInsertBody(is *ast.InsertStmt) error {
 		return nil
 	}
 
-	if p.matchKeyword("SELECT") {
-		// INSERT INTO ... SELECT ... (a plain SELECT; compounds inside
-		// INSERT-SELECT are rejected by SQLite).
-		sub, err := p.parseSelectBodyCore()
+	if p.peek().Kind == lexer.TokKeyword && (p.peek().UpperValue() == "SELECT" || p.peek().UpperValue() == "WITH") {
+		q, err := p.parseQuery()
 		if err != nil {
 			return err
 		}
-		if err := p.parseSelectTerminal(sub); err != nil {
-			return err
-		}
-		is.Select = sub
+		is.Select = q
 		if p.matchKeyword("ON") && p.matchKeyword("CONFLICT") {
 			uc, err := p.parseUpsertClause()
 			if err != nil {
@@ -354,19 +349,13 @@ func (p *Parser) parseCreateTableTail(startTok lexer.Token) (ast.Stmt, error) {
 	}
 	cs.Name = tk.Value
 
-	// CREATE TABLE ... AS SELECT ...
+	// CREATE TABLE ... AS SELECT / WITH ...
 	if p.matchKeyword("AS") {
-		if !p.matchKeyword("SELECT") {
-			return nil, p.errorf("expected SELECT after AS")
-		}
-		sub, err := p.parseSelectBodyCore()
+		q, err := p.parseQuery()
 		if err != nil {
 			return nil, err
 		}
-		if err := p.parseSelectTerminal(sub); err != nil {
-			return nil, err
-		}
-		cs.AsSelect = sub
+		cs.AsSelect = q
 		endTok := p.peek()
 		cs.SQL = strings.TrimSpace(p.sourceSlice(startTok.Pos, endTok.Pos))
 		return cs, nil

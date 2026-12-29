@@ -168,10 +168,11 @@ func (r *runner) open(path, mode string) error {
 		mode = "rwc"
 	}
 	dsn := path
-	if mode == "ro" {
-		dsn += "?mode=ro"
-	} else {
-		dsn += "?mode=rw"
+	switch mode {
+	case "ro", "rw", "rwc":
+		dsn += "?mode=" + mode
+	default:
+		return fmt.Errorf("unknown open mode %q", mode)
 	}
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {

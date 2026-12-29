@@ -233,4 +233,10 @@ func TestAzureBackendCRUDAndList(t *testing.T) {
 	require.NoError(t, b.Delete(ctx, "a.bcv")) // idempotent 404
 	_, err = b.Get(ctx, "a.bcv")
 	require.ErrorIs(t, err, backend.ErrNotFound)
+
+	_, err = b.Put(ctx, "nil.bcv", nil, backend.PutOptions{})
+	require.NoError(t, err)
+	objNil, err := b.GetIfNoneMatch(ctx, "nil.bcv", backend.ETagAny)
+	require.NoError(t, err)
+	require.NoError(t, objNil.Body.Close())
 }

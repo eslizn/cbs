@@ -189,6 +189,8 @@ func (c *Conn) rollbackOpenTx(ctx context.Context) error {
 	vtabErr := c.notifyVtabTransaction("rollback")
 	if wasWrite {
 		_ = c.reloadCatalog(ctx, c.pager, true)
+	} else if c.wpager == nil {
+		c.releaseDaemonReadLockLocked()
 	}
 	return vtabErr
 }
@@ -226,6 +228,8 @@ func (c *Conn) commitReadOnlyTx(ctx context.Context, tx *pager.Tx) error {
 	var commitErr error
 	if c.wpager != nil {
 		commitErr = tx.Commit(ctx)
+	} else {
+		c.releaseDaemonReadLockLocked()
 	}
 	c.openTx = nil
 	c.clearTransactionRuntime()

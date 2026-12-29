@@ -17,6 +17,7 @@ var ErrAllBlocksPinned = errors.New("cachefile: all cache blocks are pinned")
 type Manager struct {
 	file       *CacheFile
 	mu         sync.Mutex
+	maxBytes   int64
 	maxSlots   int64
 	nextPos    int64
 	byID       map[string]*runtimeEntry
@@ -67,6 +68,10 @@ func (l *Lease) Release() {
 	})
 }
 
+func lookupKey(blockID, key []byte) string {
+	return string(key) + "\x00" + string(blockID)
+}
+
 func NewManager(file *CacheFile, maxBytes int64) (*Manager, error) {
 	if file == nil {
 		return nil, errors.New("cachefile: nil file")
@@ -76,6 +81,7 @@ func NewManager(file *CacheFile, maxBytes int64) (*Manager, error) {
 	}
 	m := &Manager{
 		file:     file,
+		maxBytes: maxBytes,
 		maxSlots: maxBytes / file.blockSize,
 		byID:     make(map[string]*runtimeEntry),
 		byPos:    make(map[int64]*runtimeEntry),
@@ -95,11 +101,38 @@ func NewManager(file *CacheFile, maxBytes int64) (*Manager, error) {
 		entry := &runtimeEntry{meta: meta}
 		m.byPos[meta.Position] = entry
 		if len(meta.BlockID) > 0 {
-			m.byID[string(meta.BlockID)] = entry
+			m.byID[lookupKey(meta.BlockID, nil)] = entry
 		}
 		entry.elem = m.lru.PushBack(entry)
 	}
+	for int64(len(m.byPos)) > m.maxSlots {
+		el := m.lru.Back()
+		e := el.Value.(*runtimeEntry)
+		m.lru.Remove(el)
+		delete(m.byPos, e.meta.Position)
+		if len(e.meta.BlockID) > 0 && m.byID[lookupKey(e.meta.BlockID, e.key)] == e {
+			delete(m.byID, lookupKey(e.meta.BlockID, e.key))
+		}
+		_ = file.DeletePosition(context.Background(), e.meta.Position)
+	}
 	return m, nil
+}
+
+func (m *Manager) Empty() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.byPos) == 0
+}
+
+func (m *Manager) ResizeBlockSize(blockSize int64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.file.SetBlockSize(blockSize)
+	maxBytes := m.maxBytes
+	if maxBytes < blockSize {
+		maxBytes = blockSize
+	}
+	m.maxSlots = maxBytes / blockSize
 }
 
 func (m *Manager) Put(ctx context.Context, meta BlockMeta, data []byte) (*Lease, error) {
@@ -118,6 +151,15 @@ func (m *Manager) put(ctx context.Context, meta BlockMeta, data, key []byte) (*L
 		return nil, errors.New("cachefile: block exceeds block size")
 	}
 	m.mu.Lock()
+	if meta.Position < 0 && len(meta.BlockID) > 0 {
+		if existing := m.byID[lookupKey(meta.BlockID, key)]; existing != nil && existing.data != nil {
+			existing.refs++
+			m.touchLocked(existing)
+			lease := &Lease{manager: m, entry: existing, Data: existing.data}
+			m.mu.Unlock()
+			return lease, nil
+		}
+	}
 	if meta.Position < 0 {
 		if int64(len(m.byPos)) < m.maxSlots {
 			meta.Position = m.allocateLocked()
@@ -131,8 +173,9 @@ func (m *Manager) put(ctx context.Context, meta BlockMeta, data, key []byte) (*L
 		}
 	}
 	if old := m.byPos[meta.Position]; old != nil && len(old.meta.BlockID) > 0 {
-		if m.byID[string(old.meta.BlockID)] == old {
-			delete(m.byID, string(old.meta.BlockID))
+		oldKey := lookupKey(old.meta.BlockID, old.key)
+		if m.byID[oldKey] == old {
+			delete(m.byID, oldKey)
 		}
 	}
 	entry := m.byPos[meta.Position]
@@ -143,6 +186,7 @@ func (m *Manager) put(ctx context.Context, meta BlockMeta, data, key []byte) (*L
 	} else {
 		entry.meta = BlockMeta{Position: meta.Position}
 		entry.data = nil
+		entry.key = nil
 		m.touchLocked(entry)
 	}
 	m.generation++
@@ -183,7 +227,7 @@ func (m *Manager) put(ctx context.Context, meta BlockMeta, data, key []byte) (*L
 	entry.data = padded
 	entry.key = append(entry.key[:0], key...)
 	if len(meta.BlockID) > 0 {
-		m.byID[string(meta.BlockID)] = entry
+		m.byID[lookupKey(meta.BlockID, key)] = entry
 	}
 	m.touchLocked(entry)
 	lease := &Lease{manager: m, entry: entry, Data: entry.data}
@@ -191,12 +235,18 @@ func (m *Manager) put(ctx context.Context, meta BlockMeta, data, key []byte) (*L
 	return lease, nil
 }
 
-// Acquire returns a lease for a cached block. A metadata entry may exist on
-// disk while its bytes are not resident in memory; it is loaded lazily.
+// Acquire returns a lease for a plaintext cached block. A metadata entry may
+// exist on disk while its bytes are not resident in memory; it is loaded lazily.
 func (m *Manager) Acquire(ctx context.Context, blockID []byte) (*Lease, error) {
+	return m.AcquireWithKey(ctx, blockID, nil)
+}
+
+// AcquireWithKey returns a lease for a cached block matching both blockID and key.
+func (m *Manager) AcquireWithKey(ctx context.Context, blockID, key []byte) (*Lease, error) {
+	idKey := lookupKey(blockID, key)
 	for {
 		m.mu.Lock()
-		entry := m.byID[string(blockID)]
+		entry := m.byID[idKey]
 		if entry == nil {
 			m.mu.Unlock()
 			return nil, ErrBlockNotCached
@@ -204,19 +254,19 @@ func (m *Manager) Acquire(ctx context.Context, blockID []byte) (*Lease, error) {
 		if entry.data == nil {
 			data := make([]byte, m.file.blockSize)
 			meta := entry.meta
-			key := append([]byte(nil), entry.key...)
+			ekey := append([]byte(nil), entry.key...)
 			generation := entry.generation
 			m.mu.Unlock()
 			if m.acquireReadHook != nil {
 				m.acquireReadHook()
 			}
-			if err := m.file.GetBlockWithKey(meta, data, key); err != nil {
+			if err := m.file.GetBlockWithKey(meta, data, ekey); err != nil {
 				return nil, err
 			}
 			m.mu.Lock()
 			// The slot may have been evicted and reused while the disk read
 			// was in flight. Never install stale bytes into the new entry.
-			if current := m.byPos[meta.Position]; current != entry || entry.generation != generation || string(entry.meta.BlockID) != string(blockID) {
+			if current := m.byPos[meta.Position]; current != entry || entry.generation != generation || lookupKey(entry.meta.BlockID, entry.key) != idKey {
 				m.mu.Unlock()
 				continue
 			}
@@ -248,7 +298,7 @@ func (m *Manager) Ensure(ctx context.Context, meta BlockMeta, fetch func(context
 
 func (m *Manager) EnsureSecure(ctx context.Context, meta BlockMeta, key []byte, fetch func(context.Context) ([]byte, error)) (*Lease, error) {
 	if len(meta.BlockID) > 0 {
-		if lease, err := m.Acquire(ctx, meta.BlockID); err == nil {
+		if lease, err := m.AcquireWithKey(ctx, meta.BlockID, key); err == nil {
 			return lease, nil
 		}
 	}
@@ -259,12 +309,17 @@ func (m *Manager) EnsureSecure(ctx context.Context, meta BlockMeta, key []byte, 
 	return m.PutSecure(ctx, meta, data, key)
 }
 
-// Position returns the current cachefile slot for a block without acquiring
-// a client lease. It is used to construct an official READ_REPLY map.
+// Position returns the current cachefile slot for a plaintext block without
+// acquiring a client lease. It is used to construct an official READ_REPLY map.
 func (m *Manager) Position(blockID []byte) (int64, bool) {
+	return m.PositionWithKey(blockID, nil)
+}
+
+// PositionWithKey returns the current cachefile slot for a block matching key.
+func (m *Manager) PositionWithKey(blockID, key []byte) (int64, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	e := m.byID[string(blockID)]
+	e := m.byID[lookupKey(blockID, key)]
 	if e == nil || e.data == nil {
 		return 0, false
 	}
@@ -311,12 +366,16 @@ func (m *Manager) evictOneLocked() (*runtimeEntry, error) {
 		if e.refs != 0 {
 			continue
 		}
-		if len(e.meta.BlockID) > 0 && m.byID[string(e.meta.BlockID)] == e {
-			delete(m.byID, string(e.meta.BlockID))
+		if len(e.meta.BlockID) > 0 {
+			idKey := lookupKey(e.meta.BlockID, e.key)
+			if m.byID[idKey] == e {
+				delete(m.byID, idKey)
+			}
 		}
 		e.meta.BlockID = nil
 		e.meta.Container = nil
 		e.data = nil
+		e.key = nil
 		m.generation++
 		e.generation = m.generation
 		m.lru.MoveToFront(el)

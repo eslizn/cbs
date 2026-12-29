@@ -54,7 +54,7 @@ func TestBattery_OnConflictDoNothingPrimaryKey(t *testing.T) {
 // back into time.Time, matching mattn/go-sqlite3 semantics.
 func TestBattery_TimeBindAndScan(t *testing.T) {
 	path := t.TempDir() + "/time.db"
-	db, err := sqlOpen(t, path+"?mode=rw")
+	db, err := sqlOpen(t, path+"?mode=rwc")
 	require.NoError(t, err)
 	batteryOK(t, db, "CREATE TABLE t(ts DATETIME, d DATE, note TEXT)")
 

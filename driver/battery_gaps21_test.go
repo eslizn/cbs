@@ -232,7 +232,7 @@ func TestBattery21_PragmaAndReadOnly(t *testing.T) {
 	// Read-only connection rejects writes.
 	dir := t.TempDir()
 	path := filepath.ToSlash(filepath.Join(dir, "ro.db"))
-	rw, err := sql.Open("sqlite", path+"?mode=rw")
+	rw, err := sql.Open("sqlite", path+"?mode=rwc")
 	require.NoError(t, err)
 	_, err = rw.Exec("CREATE TABLE rt(a INTEGER)")
 	require.NoError(t, err)

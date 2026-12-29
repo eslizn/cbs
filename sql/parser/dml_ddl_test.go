@@ -328,3 +328,43 @@ func TestSuccessfulParseConsumesAllTokens(t *testing.T) {
 		require.Error(t, err, source)
 	}
 }
+
+func TestParseCompoundInsertAndCTAS(t *testing.T) {
+	stmts, err := Parse("INSERT INTO t SELECT 1 UNION SELECT 2 ORDER BY 1 LIMIT 2 ON CONFLICT(a) DO NOTHING RETURNING a")
+	require.NoError(t, err)
+	ins := stmts[0].(*ast.InsertStmt)
+	_, isUnion := ins.Select.(*ast.UnionStmt)
+	require.True(t, isUnion)
+	require.NotNil(t, ins.Upsert)
+	require.Len(t, ins.Returning, 1)
+
+	stmts, err = Parse("INSERT INTO t WITH c AS (SELECT 1) SELECT * FROM c UNION SELECT 2")
+	require.NoError(t, err)
+	insWith := stmts[0].(*ast.InsertStmt)
+	uWith, ok := insWith.Select.(*ast.UnionStmt)
+	require.True(t, ok)
+	require.NotNil(t, uWith.With)
+
+	stmts, err = Parse("CREATE TABLE t AS SELECT 1 UNION ALL SELECT 2 ORDER BY 1")
+	require.NoError(t, err)
+	ctas := stmts[0].(*ast.CreateTableStmt)
+	_, isUnion = ctas.AsSelect.(*ast.UnionStmt)
+	require.True(t, isUnion)
+
+	stmts, err = Parse("CREATE TABLE t AS WITH c(v) AS (SELECT 1) SELECT v FROM c UNION SELECT 2")
+	require.NoError(t, err)
+	ctasWith := stmts[0].(*ast.CreateTableStmt)
+	uCTAS, ok := ctasWith.AsSelect.(*ast.UnionStmt)
+	require.True(t, ok)
+	require.NotNil(t, uCTAS.With)
+
+	for _, bad := range []string{
+		"CREATE TABLE t AS WITH c AS (SELECT 1) INSERT INTO x VALUES (1)",
+		"CREATE TABLE t AS WITH",
+		"CREATE TABLE t AS 123",
+		"INSERT INTO t SELECT",
+	} {
+		_, err := Parse(bad)
+		require.Error(t, err, bad)
+	}
+}

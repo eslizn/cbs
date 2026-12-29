@@ -468,29 +468,32 @@ func jsonbLabelNode(e jsonbPathElem) []byte {
 
 // jsonbBuildSubstructure builds the bytes to insert for the remaining
 // path elements starting at elems[at], wrapping value (port of
-// jsonCreateEditSubstructure).
-func jsonbBuildSubstructure(elems []jsonbPathElem, at int, value []byte) ([]byte, error) {
+// jsonCreateEditSubstructure). ok is false when a nested array index is
+// non-zero (cannot synthesize sparse arrays).
+func jsonbBuildSubstructure(elems []jsonbPathElem, at int, value []byte) ([]byte, bool, error) {
 	if at == len(elems) {
-		return value, nil
+		return value, true, nil
 	}
 	e := elems[at]
-	inner, err := jsonbBuildSubstructure(elems, at+1, value)
-	if err != nil {
-		return nil, err
+	inner, ok, err := jsonbBuildSubstructure(elems, at+1, value)
+	if err != nil || !ok {
+		return nil, false, err
 	}
-	if e.kind == jsonbPathKey {
+	switch e.kind {
+	case jsonbPathKey:
 		label := jsonbLabelNode(e)
 		payload := make([]byte, 0, len(label)+len(inner))
 		payload = append(payload, label...)
 		payload = append(payload, inner...)
-		return jsonbAppendNodeBytes(jsonbObject, len(payload), payload), nil
+		return jsonbAppendNodeBytes(jsonbObject, len(payload), payload), true, nil
+	case jsonbPathAppend:
+		return jsonbAppendNodeBytes(jsonbArray, len(inner), inner), true, nil
+	default:
+		if e.idx == 0 {
+			return jsonbAppendNodeBytes(jsonbArray, len(inner), inner), true, nil
+		}
+		return nil, false, nil
 	}
-	if e.kind == jsonbPathAppend {
-		// The append marker is transparent: the value is the wrapped
-		// remainder of the tail.
-		return inner, nil
-	}
-	return jsonbAppendNodeBytes(jsonbArray, len(inner), inner), nil
 }
 
 // jsonbEditModes mirror JEDIT_*.
@@ -536,18 +539,24 @@ func jsonbEdit(blob []byte, path string, value []byte, mode int) ([]byte, error)
 			// Object: [label of the missing key][substructure of the
 			// remaining tail].
 			label := jsonbLabelNode(elems[r.missingAt])
-			inner, err := jsonbBuildSubstructure(elems, r.missingAt+1, value)
+			inner, ok, err := jsonbBuildSubstructure(elems, r.missingAt+1, value)
 			if err != nil {
 				return nil, err
+			}
+			if !ok {
+				return blob, nil
 			}
 			ins = make([]byte, 0, len(label)+len(inner))
 			ins = append(ins, label...)
 			ins = append(ins, inner...)
 		} else {
 			// Array end: build only the remaining tail after the append element.
-			sub, err := jsonbBuildSubstructure(elems, r.missingAt+1, value)
+			sub, ok, err := jsonbBuildSubstructure(elems, r.missingAt+1, value)
 			if err != nil {
 				return nil, err
+			}
+			if !ok {
+				return blob, nil
 			}
 			ins = sub
 		}

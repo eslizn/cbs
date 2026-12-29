@@ -134,13 +134,13 @@ func TestInternal_DSNParse(t *testing.T) {
 	if _, err := ParseDSN("C:/data/app.db?mode=ro"); err != nil {
 		t.Fatalf("ParseDSN local ro: %v", err)
 	}
-	if d, err := ParseDSN("C:/data/app.db?mode=rwc"); err != nil || d.Mode != "rw" {
+	if d, err := ParseDSN("C:/data/app.db?mode=rwc"); err != nil || d.Mode != "rwc" {
 		t.Fatalf("ParseDSN local rwc: d=%+v err=%v", d, err)
 	}
 	if _, err := ParseDSN("s3:///C:/container?db=app.db&mode=rw"); err != nil {
 		t.Fatalf("ParseDSN fs container: %v", err)
 	}
-	if d, err := ParseDSN("s3:///tmp/container?db=app.db&mode=rwc"); err != nil || d.Mode != "rw" {
+	if d, err := ParseDSN("s3:///tmp/container?db=app.db&mode=rwc"); err != nil || d.Mode != "rwc" {
 		t.Fatalf("ParseDSN CBS rwc: d=%+v err=%v", d, err)
 	}
 	if _, err := ParseDSN("s3://host/bucket?db=x"); err != nil {
@@ -347,7 +347,7 @@ func TestInternal_PartialIndexDeterminism(t *testing.T) {
 }
 
 func TestInternal_BindExprColumns(t *testing.T) {
-	tbl := &analyzer.Table{Columns: []analyzer.Column{
+	tbl := &analyzer.Table{RootPage: 2, Columns: []analyzer.Column{
 		{Name: "a", Affinity: analyzer.AffinityInteger},
 		{Name: "b", Affinity: analyzer.AffinityText},
 	}}
@@ -385,7 +385,7 @@ func TestInternal_BindExprColumns(t *testing.T) {
 // TestInternal_BindExprColumns_DeepErrors drives bindExprColumns error
 // branches with a missing column nested in every expression node type.
 func TestInternal_BindExprColumns_DeepErrors(t *testing.T) {
-	tbl := &analyzer.Table{Columns: []analyzer.Column{
+	tbl := &analyzer.Table{RootPage: 2, Columns: []analyzer.Column{
 		{Name: "a", Affinity: analyzer.AffinityInteger},
 	}}
 	col := func(name string) ast.Expr { return &ast.ColumnRef{Column: name} }

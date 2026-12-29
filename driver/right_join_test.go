@@ -100,7 +100,7 @@ func TestInterop_M4_11_RightJoinDiff(t *testing.T) {
 	requireSqlite3RightFullJoin(t, cli)
 	dir := t.TempDir()
 	path := filepath.Join(dir, "right.db")
-	dsn := path + "?mode=rw"
+	dsn := path + "?mode=rwc"
 	db, err := sql.Open("sqlite", dsn)
 	require.NoError(t, err)
 	defer db.Close()

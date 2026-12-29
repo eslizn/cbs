@@ -356,13 +356,13 @@ func TestOpenCBSRemoteContainerPaths(t *testing.T) {
 	}
 }
 func TestParseGCSAzureDSNEdges(t *testing.T) {
-	// rwc normalises to rw for both schemes.
+	// rwc is preserved distinct from rw for both schemes.
 	d, err := ParseDSN("gcs://bucket/a/b?db=app.db&access_token=t&mode=rwc")
-	if err != nil || d.Mode != "rw" || d.KeyPrefix != "a/b" {
+	if err != nil || d.Mode != "rwc" || d.KeyPrefix != "a/b" {
 		t.Fatalf("gcs rwc DSN = %+v, %v", d, err)
 	}
 	d, err = ParseDSN("azure://acct/cont/pfx?db=app.db&account_key=k&mode=rwc")
-	if err != nil || d.Mode != "rw" || d.AzureContainer != "cont" || d.KeyPrefix != "pfx" {
+	if err != nil || d.Mode != "rwc" || d.AzureContainer != "cont" || d.KeyPrefix != "pfx" {
 		t.Fatalf("azure rwc DSN = %+v, %v", d, err)
 	}
 	// Invalid modes are rejected.

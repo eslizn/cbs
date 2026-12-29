@@ -376,6 +376,48 @@ func (t *FTS5Table) deleteRowLocked(ctx context.Context, tx *pager.Tx, rowID int
 	if err := t.ensureLoadedLocked(ctx); err != nil {
 		return err
 	}
+	if t.content == fts5ContentNone && t.contentlessDelete {
+		docRoot, ok := t.store.ShadowRoot(t.name + "_docsize")
+		if !ok {
+			return fmt.Errorf("vtab: fts5 %q: %s_docsize shadow table not found", t.name, t.name)
+		}
+		szBlob, found, err := readFTS5ShadowRow(ctx, t.store.ReadHandle(), docRoot, rowID)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return fmt.Errorf("fts5: %s: no such row: %d", t.name, rowID)
+		}
+		colSizes := make([]int, len(t.cols))
+		for pos, j := 0, 0; pos < len(szBlob) && j < len(colSizes); j++ {
+			v, n := fts5GetVarint(szBlob[pos:])
+			pos += n
+			colSizes[j] = int(v)
+		}
+		if err := t.scanIndexTermsLocked(ctx, func(term string, docs []fts5DocEntry) error {
+			for _, d := range docs {
+				if d.rowid == rowID {
+					dl := t.pending[term]
+					if dl == nil {
+						dl = &fts5Doclist{}
+						t.pending[term] = dl
+					}
+					dl.add(rowID, 0, 0, true)
+					break
+				}
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		if err := deleteFTS5ShadowRow(ctx, tx, docRoot, pageSize, reserved, rowID); err != nil {
+			return err
+		}
+		if err := t.adjustAverages(ctx, tx, root, -1, colSizes); err != nil {
+			return err
+		}
+		return t.flushLocked(ctx, tx, pageSize, reserved)
+	}
 	var old []format.Value
 	if t.content == fts5ContentNormal || t.content == fts5ContentUnindexed {
 		contentRoot, ok := t.store.ShadowRoot(t.name + "_content")
@@ -388,6 +430,14 @@ func (t *FTS5Table) deleteRowLocked(ctx context.Context, tx *pager.Tx, rowID int
 		}
 		if found && len(rec.Values) > 0 {
 			old = rec.Values[1:]
+		}
+	} else if t.content == fts5ContentExternal {
+		extVals, found, err := t.readExternalRow(ctx, t.store.ReadHandle(), rowID)
+		if err != nil {
+			return err
+		}
+		if found {
+			old = extVals
 		}
 	}
 	if old == nil {
@@ -570,21 +620,8 @@ func (t *FTS5Table) rebuildInTx(ctx context.Context, tx *pager.Tx) error {
 		return nil
 	}
 	if t.content == fts5ContentExternal {
-		// External content: re-index the content table.
-		extRoot, ok := t.store.ShadowRoot(t.contentTbl)
-		if !ok {
-			return fmt.Errorf("vtab: fts5 %q: external content table %q not found", t.name, t.contentTbl)
-		}
-		return readFTS5ShadowRecs(ctx, t.store.ReadHandle(), extRoot, func(id int64, rec *format.Record) error {
-			vals := rec.Values
-			if t.contentRow != "" && len(vals) > 0 {
-				vals = vals[1:]
-			}
-			if len(vals) < len(t.cols) {
-				padded := make([]format.Value, len(t.cols))
-				copy(padded, vals)
-				vals = padded
-			}
+		// External content: re-index the content table using resolved column mapping.
+		return t.scanExternalRows(ctx, t.store.ReadHandle(), func(id int64, vals []format.Value) error {
 			return t.insertRowLocked(ctx, tx, id, vals, false)
 		})
 	}
@@ -623,6 +660,98 @@ func (t *FTS5Table) rebuildInTx(ctx context.Context, tx *pager.Tx) error {
 	_ = pageSize
 	_ = reserved
 	return nil
+}
+
+func (t *FTS5Table) resolveExternalLayout() (root int64, colIdxs []int, rowidIdx int, err error) {
+	if r, ok := t.store.(ExternalContentResolver); ok {
+		root, colIdxs, rowidIdx, found := r.ExternalContentLayout(t.contentTbl, t.cols, t.contentRow)
+		if !found {
+			return 0, nil, 0, fmt.Errorf("vtab: fts5 %q: external content table %q not found", t.name, t.contentTbl)
+		}
+		if rowidIdx < -1 {
+			return 0, nil, 0, fmt.Errorf("fts5: %s: no such column: %s", t.name, t.contentRow)
+		}
+		for i, idx := range colIdxs {
+			if idx < -1 {
+				return 0, nil, 0, fmt.Errorf("fts5: %s: no such column: %s", t.name, t.cols[i])
+			}
+		}
+		return root, colIdxs, rowidIdx, nil
+	}
+	extRoot, ok := t.store.ShadowRoot(t.contentTbl)
+	if !ok {
+		return 0, nil, 0, fmt.Errorf("vtab: fts5 %q: external content table %q not found", t.name, t.contentTbl)
+	}
+	offset := 0
+	if t.contentRow != "" {
+		offset = 1
+	}
+	colIdxs = make([]int, len(t.cols))
+	for i := range colIdxs {
+		colIdxs[i] = offset + i
+	}
+	return extRoot, colIdxs, -1, nil
+}
+
+func extractExternalRow(btreeRowID int64, rec *format.Record, colIdxs []int, rowidIdx int) (int64, []format.Value) {
+	docID := btreeRowID
+	if rowidIdx >= 0 && rowidIdx < len(rec.Values) {
+		docID = fts5ValueInt(rec.Values[rowidIdx])
+	}
+	vals := make([]format.Value, len(colIdxs))
+	for i, idx := range colIdxs {
+		if idx == -1 {
+			vals[i] = format.Value{Kind: format.ValueInt, Int: btreeRowID}
+		} else if idx >= 0 && idx < len(rec.Values) {
+			vals[i] = rec.Values[idx]
+		} else {
+			vals[i] = format.Value{Kind: format.ValueNull}
+		}
+	}
+	return docID, vals
+}
+
+func (t *FTS5Table) readExternalRow(ctx context.Context, pgr pager.Pager, targetDocID int64) ([]format.Value, bool, error) {
+	root, colIdxs, rowidIdx, err := t.resolveExternalLayout()
+	if err != nil {
+		return nil, false, err
+	}
+	if rowidIdx == -1 {
+		rec, found, err := readFTS5ShadowRec(ctx, pgr, root, targetDocID)
+		if err != nil || !found {
+			return nil, false, err
+		}
+		_, vals := extractExternalRow(targetDocID, rec, colIdxs, -1)
+		return vals, true, nil
+	}
+	var matched []format.Value
+	found := false
+	err = readFTS5ShadowRecs(ctx, pgr, root, func(btreeRowID int64, rec *format.Record) error {
+		if found {
+			return nil
+		}
+		docID, vals := extractExternalRow(btreeRowID, rec, colIdxs, rowidIdx)
+		if docID == targetDocID {
+			matched = vals
+			found = true
+		}
+		return nil
+	})
+	if err != nil || !found {
+		return nil, false, err
+	}
+	return matched, true, nil
+}
+
+func (t *FTS5Table) scanExternalRows(ctx context.Context, pgr pager.Pager, fn func(docID int64, vals []format.Value) error) error {
+	root, colIdxs, rowidIdx, err := t.resolveExternalLayout()
+	if err != nil {
+		return err
+	}
+	return readFTS5ShadowRecs(ctx, pgr, root, func(btreeRowID int64, rec *format.Record) error {
+		docID, vals := extractExternalRow(btreeRowID, rec, colIdxs, rowidIdx)
+		return fn(docID, vals)
+	})
 }
 
 // wipeIndexLocked removes all segments and resets the structure and
@@ -701,25 +830,20 @@ func (t *FTS5Table) wipeIndexLocked(ctx context.Context, tx *pager.Tx) error {
 func (t *FTS5Table) integrityCheckLocked(ctx context.Context) error {
 	return t.store.WithTx(ctx, func(ctx context.Context, tx *pager.Tx) error {
 		// Compare per-term doc counts against the content table.
-		if t.content != fts5ContentNormal && t.content != fts5ContentUnindexed {
+		if t.content == fts5ContentNone {
 			return nil // nothing to check against
 		}
-		contentRoot, ok := t.store.ShadowRoot(t.name + "_content")
-		if !ok {
-			return fmt.Errorf("vtab: fts5 %q: %s_content shadow table not found", t.name, t.name)
-		}
-		// Expected terms: tokenize every content row.
 		tok := newFTS5Tokenizer(t.tokenizer)
 		expected := make(map[string]map[int64]bool)
 		var nRows int
 		var nTokens int
-		err := readFTS5ShadowRecs(ctx, t.store.ReadHandle(), contentRoot, func(id int64, rec *format.Record) error {
+		addExpectedRow := func(id int64, vals []format.Value) {
 			nRows++
 			for i := range t.cols {
-				if t.unindexed[i] || 1+i >= len(rec.Values) {
+				if t.unindexed[i] || i >= len(vals) {
 					continue
 				}
-				toks := tok.tokenize(fts5ValueText(rec.Values[1+i]), i)
+				toks := tok.tokenize(fts5ValueText(vals[i]), i)
 				nTokens += len(toks)
 				for _, tk := range toks {
 					m := expected[tk.text]
@@ -730,10 +854,30 @@ func (t *FTS5Table) integrityCheckLocked(ctx context.Context) error {
 					m[id] = true
 				}
 			}
-			return nil
-		})
-		if err != nil {
-			return err
+		}
+		if t.content == fts5ContentExternal {
+			if err := t.scanExternalRows(ctx, t.store.ReadHandle(), func(id int64, vals []format.Value) error {
+				addExpectedRow(id, vals)
+				return nil
+			}); err != nil {
+				return err
+			}
+		} else {
+			contentRoot, ok := t.store.ShadowRoot(t.name + "_content")
+			if !ok {
+				return fmt.Errorf("vtab: fts5 %q: %s_content shadow table not found", t.name, t.name)
+			}
+			err := readFTS5ShadowRecs(ctx, t.store.ReadHandle(), contentRoot, func(id int64, rec *format.Record) error {
+				if len(rec.Values) > 1 {
+					addExpectedRow(id, rec.Values[1:])
+				} else {
+					addExpectedRow(id, nil)
+				}
+				return nil
+			})
+			if err != nil {
+				return err
+			}
 		}
 		// Actual: scan the index (every segment, every term).
 		actual := make(map[string]map[int64]bool)

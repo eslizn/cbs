@@ -113,7 +113,7 @@ func TestGORM_RawJSON(t *testing.T) {
 
 	// JSON aggregates over a table.
 	seedRawUsers(t, gdb)
-	require.Equal(t, `[30,25,35]`, gormStr(t, gdb, "SELECT json_group_array(age ORDER BY age) FROM orm_users"))
+	require.Equal(t, `[25,30,35]`, gormStr(t, gdb, "SELECT json_group_array(age ORDER BY age) FROM orm_users"))
 	require.Equal(t, `{"alice":30,"bob":25,"carol":35}`,
 		gormStr(t, gdb, "SELECT json_group_object(name, age) FROM orm_users"))
 

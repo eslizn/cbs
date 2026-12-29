@@ -198,3 +198,60 @@ func TestS3_DisableSSLTimeoutAndDeleteIfMatchHeader(t *testing.T) {
 	require.NoError(t, err)
 	require.ErrorIs(t, bkHTTP.DeleteIfMatch(context.Background(), "cleanup-lock.bcv", "e1"), backend.ErrPreconditionFailed)
 }
+
+type s3ErrReader struct{}
+
+func (s3ErrReader) Read([]byte) (int, error) { return 0, http.ErrBodyReadAfterClose }
+
+func TestS3_Batch2Regressions(t *testing.T) {
+	ctx := context.Background()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPut:
+			w.Header().Set("ETag", `"put-etag"`)
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodGet && r.URL.RawQuery == "list-type=2&prefix=sub%2F":
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><ListBucketResult><IsTruncated>true</IsTruncated><Contents><Key>sub/a.bcv</Key><Size>0</Size><ETag>"e1"</ETag></Contents></ListBucketResult>`))
+		case r.Method == http.MethodGet:
+			w.Header().Set("ETag", `"get-etag"`)
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodHead:
+			w.Header().Set("ETag", `"e1"`)
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodDelete:
+			// Simulate concurrent object deletion between HeadObject and DeleteObject.
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	bk, err := s3.New(ctx, s3.Config{
+		Region:         "us-east-1",
+		Bucket:         "fixture",
+		KeyPrefix:      "/sub/",
+		Endpoint:       server.URL,
+		UsePathStyle:   true,
+		AWSAccessKeyID: "test",
+		AWSSecretKey:   "test",
+	})
+	require.NoError(t, err)
+
+	_, err = bk.Put(ctx, "a.bcv", nil, backend.PutOptions{})
+	require.NoError(t, err)
+	_, err = bk.Put(ctx, "a.bcv", s3ErrReader{}, backend.PutOptions{})
+	require.Error(t, err)
+
+	obj, err := bk.GetIfNoneMatch(ctx, "a.bcv", backend.ETagAny)
+	require.NoError(t, err)
+	require.NoError(t, obj.Body.Close())
+
+	require.ErrorIs(t, bk.DeleteIfMatch(ctx, "a.bcv", "e1"), backend.ErrPreconditionFailed)
+
+	var keys []string
+	for info, lerr := range bk.List(ctx, "") {
+		require.NoError(t, lerr)
+		keys = append(keys, info.Key)
+	}
+	require.Equal(t, []string{"a.bcv"}, keys)
+}

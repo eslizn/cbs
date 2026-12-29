@@ -195,7 +195,7 @@ func (s *Stmt) lookupCachedInsert(tbl *analyzer.Table) *cachedInsert {
 // execCachedInsert executes a pre-compiled INSERT using the cached column
 // mapping and expression evaluations. This skips column resolution and
 // expression compilation entirely, saving ~2µs per exec.
-func (s *Stmt) execCachedInsert(ctx context.Context, ci *cachedInsert, params *exec.EvalContext) (driver.Result, error) {
+func (s *Stmt) execCachedInsert(ctx context.Context, ci *cachedInsert, params *exec.EvalContext, onReturning func(int64, []format.Value)) (driver.Result, error) {
 	if err := rejectGeneratedAssignments(ci.tbl, ci.cols); err != nil {
 		return nil, err
 	}
@@ -212,6 +212,7 @@ func (s *Stmt) execCachedInsert(ctx context.Context, ci *cachedInsert, params *e
 			RecursiveTriggers: s.recursiveTriggersEnabled(),
 			ConflictAction:    "",
 			FK:                s.foreignKeyOptions(),
+			OnReturning:       onReturning,
 		}
 		r, err := ie.Run(ctx)
 		if err != nil {
@@ -234,7 +235,32 @@ func (s *Stmt) dmlCatalog(w *ast.WithClause) (*analyzer.Catalog, error) {
 	return analyzer.ProcessWithClause(w, s.catalog)
 }
 
+func queryWithClause(q ast.Query) *ast.WithClause {
+	if u, ok := q.(*ast.UnionStmt); ok {
+		return u.With
+	}
+	if s, ok := q.(*ast.SelectStmt); ok {
+		return s.With
+	}
+	return nil
+}
+
+func (s *Stmt) queryCatalog(outerWith *ast.WithClause, q ast.Query) (*analyzer.Catalog, error) {
+	cat, err := s.dmlCatalog(outerWith)
+	if err != nil {
+		return nil, err
+	}
+	if innerWith := queryWithClause(q); innerWith != nil {
+		return analyzer.ProcessWithClause(innerWith, cat)
+	}
+	return cat, nil
+}
+
 func (s *Stmt) execInsert(ctx context.Context, st *ast.InsertStmt, params *exec.EvalContext) (driver.Result, error) {
+	return s.execInsertCollect(ctx, st, params, nil)
+}
+
+func (s *Stmt) execInsertCollect(ctx context.Context, st *ast.InsertStmt, params *exec.EvalContext, onReturning func(int64, []format.Value)) (driver.Result, error) {
 	defer s.conn.beginWriteTable(st.Table.Name)()
 	tbl := s.catalog.Lookup(st.Table.Name)
 	if tbl == nil {
@@ -253,7 +279,7 @@ func (s *Stmt) execInsert(ctx context.Context, st *ast.InsertStmt, params *exec.
 
 	// Fast path: reuse pre-compiled INSERT from Prepare cache.
 	if ci := s.lookupCachedInsert(tbl); ci != nil && ci.isValues {
-		return s.execCachedInsert(ctx, ci, params)
+		return s.execCachedInsert(ctx, ci, params, onReturning)
 	}
 
 	// Resolve column list (shared with cached prepareInsert path).
@@ -283,11 +309,11 @@ func (s *Stmt) execInsert(ctx context.Context, st *ast.InsertStmt, params *exec.
 
 	// INSERT ... SELECT form.
 	if st.Select != nil {
-		dmlCat, err := s.dmlCatalog(st.With)
+		dmlCat, err := s.queryCatalog(st.With, st.Select)
 		if err != nil {
 			return nil, err
 		}
-		selAnalyzed, err := analyzer.Analyze(st.Select, dmlCat)
+		selAnalyzed, err := analyzer.AnalyzeQuery(st.Select, dmlCat)
 		if err != nil {
 			return nil, fmt.Errorf("insert-select: %w", err)
 		}
@@ -322,8 +348,9 @@ func (s *Stmt) execInsert(ctx context.Context, st *ast.InsertStmt, params *exec.
 				Triggers:          s.conn.triggersFor(tbl.Name),
 				RecursiveTriggers: s.recursiveTriggersEnabled(),
 				ConflictAction:    st.ConflictAction,
-				ConflictHandler:   s.upsertConflictHandler(st, tbl, tx, params),
+				ConflictHandler:   s.upsertConflictHandler(st, tbl, tx, params, onReturning),
 				FK:                s.foreignKeyOptions(),
+				OnReturning:       onReturning,
 			}
 			r, err := ie.Run(ctx)
 			if err != nil {
@@ -376,8 +403,9 @@ func (s *Stmt) execInsert(ctx context.Context, st *ast.InsertStmt, params *exec.
 			Triggers:          s.conn.triggersFor(tbl.Name),
 			RecursiveTriggers: s.recursiveTriggersEnabled(),
 			ConflictAction:    st.ConflictAction,
-			ConflictHandler:   s.upsertConflictHandler(st, tbl, tx, params),
+			ConflictHandler:   s.upsertConflictHandler(st, tbl, tx, params, onReturning),
 			FK:                s.foreignKeyOptions(),
+			OnReturning:       onReturning,
 		}
 		r, err := ie.Run(ctx)
 		if err != nil {
@@ -440,9 +468,9 @@ func (s *Stmt) prepareDmlSubqueries(st *ast.UpdateStmt, cat *analyzer.Catalog, p
 	return nil
 }
 
-// execUpdateFrom executes UPDATE ... FROM: the target table is joined
+// execUpdateFromCollect executes UPDATE ... FROM: the target table is joined
 // with the FROM sources and SET/WHERE are evaluated over the joined rows.
-func (s *Stmt) execUpdateFrom(ctx context.Context, st *ast.UpdateStmt, tbl *analyzer.Table, params *exec.EvalContext) (driver.Result, error) {
+func (s *Stmt) execUpdateFromCollect(ctx context.Context, st *ast.UpdateStmt, tbl *analyzer.Table, params *exec.EvalContext, onReturning func(int64, []format.Value)) (driver.Result, error) {
 	dmlCat, err := s.dmlCatalog(st.With)
 	if err != nil {
 		return nil, err
@@ -483,7 +511,7 @@ func (s *Stmt) execUpdateFrom(ctx context.Context, st *ast.UpdateStmt, tbl *anal
 		return nil, err
 	}
 	idx := 0
-	joinIt, err := buildFromItem(readPgr, s.attached, ua.JoinTree, ua.Sources, ua.ColumnOffsets, &idx, params, cteScans, false)
+	joinIt, err := buildFromItem(readPgr, s.attached, ua.JoinTree, ua.Sources, ua.ColumnOffsets, &idx, params, cteScans, false, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -532,6 +560,7 @@ func (s *Stmt) execUpdateFrom(ctx context.Context, st *ast.UpdateStmt, tbl *anal
 			Join:              joinIt,
 			TargetOffset:      ua.TargetOffset,
 			TargetRowIDSlot:   rowidSlot,
+			OnReturning:       onReturning,
 		}
 		r, err := ue.RunJoin(ctx)
 		if err != nil {
@@ -546,6 +575,10 @@ func (s *Stmt) execUpdateFrom(ctx context.Context, st *ast.UpdateStmt, tbl *anal
 }
 
 func (s *Stmt) execUpdate(ctx context.Context, st *ast.UpdateStmt, params *exec.EvalContext) (driver.Result, error) {
+	return s.execUpdateCollect(ctx, st, params, nil)
+}
+
+func (s *Stmt) execUpdateCollect(ctx context.Context, st *ast.UpdateStmt, params *exec.EvalContext, onReturning func(int64, []format.Value)) (driver.Result, error) {
 	defer s.conn.beginWriteTable(st.Table.Name)()
 	tbl := s.catalog.Lookup(st.Table.Name)
 	if tbl == nil {
@@ -560,7 +593,7 @@ func (s *Stmt) execUpdate(ctx context.Context, st *ast.UpdateStmt, params *exec.
 		}
 	}
 	if st.From != nil {
-		return s.execUpdateFrom(ctx, st, tbl, params)
+		return s.execUpdateFromCollect(ctx, st, tbl, params, onReturning)
 	}
 
 	// Bind column references in WHERE and SET RHS first, plan any
@@ -622,6 +655,7 @@ func (s *Stmt) execUpdate(ctx context.Context, st *ast.UpdateStmt, params *exec.
 			FK:                s.foreignKeyOptions(),
 			Triggers:          s.conn.triggersFor(tbl.Name),
 			RecursiveTriggers: s.recursiveTriggersEnabled(),
+			OnReturning:       onReturning,
 		}
 		r, err := ue.Run(ctx)
 		if err != nil {
@@ -648,6 +682,10 @@ func rejectGeneratedAssignments(table *analyzer.Table, columns []int) error {
 }
 
 func (s *Stmt) execDelete(ctx context.Context, st *ast.DeleteStmt, params *exec.EvalContext) (driver.Result, error) {
+	return s.execDeleteCollect(ctx, st, params, nil)
+}
+
+func (s *Stmt) execDeleteCollect(ctx context.Context, st *ast.DeleteStmt, params *exec.EvalContext, onReturning func(int64, []format.Value)) (driver.Result, error) {
 	defer s.conn.beginWriteTable(st.Table.Name)()
 	tbl := s.catalog.Lookup(st.Table.Name)
 	if tbl == nil {
@@ -689,6 +727,7 @@ func (s *Stmt) execDelete(ctx context.Context, st *ast.DeleteStmt, params *exec.
 			FK:                s.foreignKeyOptions(),
 			Triggers:          s.conn.triggersFor(tbl.Name),
 			RecursiveTriggers: s.recursiveTriggersEnabled(),
+			OnReturning:       onReturning,
 		}
 		r, err := de.Run(ctx)
 		if err != nil {
@@ -734,14 +773,16 @@ func bindExprColumns(e ast.Expr, tbl *analyzer.Table) error {
 			}
 		}
 		if idx < 0 {
-			switch strings.ToLower(v.Column) {
-			case "rowid", "oid", "_rowid_":
-				// Hidden rowid slot: SlotIndex = len(Columns).
-				v.Resolved = &ast.ResolvedColumn{
-					TableIndex: 0, ColIndex: -1, SlotIndex: len(tbl.Columns),
-					Name: v.Column, Affinity: uint8(analyzer.AffinityInteger),
+			if analyzer.HasRowID(tbl) {
+				switch strings.ToLower(v.Column) {
+				case "rowid", "oid", "_rowid_":
+					// Hidden rowid slot: SlotIndex = len(Columns).
+					v.Resolved = &ast.ResolvedColumn{
+						TableIndex: 0, ColIndex: -1, SlotIndex: len(tbl.Columns),
+						Name: v.Column, Affinity: uint8(analyzer.AffinityInteger),
+					}
+					return nil
 				}
-				return nil
 			}
 			return fmt.Errorf("%w: %s", analyzer.ErrColumnNotFound, v.Column)
 		}

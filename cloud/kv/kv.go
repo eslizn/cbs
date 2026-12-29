@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"io"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -73,10 +74,16 @@ type Store struct {
 	// dirty maps key -> value-or-tombstone (nil means delete) recorded
 	// since the last Commit/Reload. Reads consult dirty first, then snap.
 	dirty            map[string]dirtyEntry
+	savepoints       []kvSavepoint
 	date             time.Time
 	lastModified     time.Time
 	httpDate         string
 	httpLastModified string
+}
+
+type kvSavepoint struct {
+	name  string
+	dirty map[string]dirtyEntry
 }
 
 type dirtyEntry struct {
@@ -134,6 +141,7 @@ func (s *Store) Reload(ctx context.Context) error {
 	s.mu.Lock()
 	s.snap = snap
 	s.dirty = make(map[string]dirtyEntry)
+	s.savepoints = nil
 	s.date = obj.Date
 	s.lastModified = obj.LastModified
 	s.httpDate = obj.HTTPDate
@@ -358,6 +366,55 @@ func (s *Store) HasPendingWrites() bool {
 	return len(s.dirty) > 0
 }
 
+// Discard drops any uncommitted Put/Delete buffer and active savepoints
+// against the current in-memory snapshot without performing backend I/O.
+func (s *Store) Discard() {
+	s.mu.Lock()
+	s.dirty = make(map[string]dirtyEntry)
+	s.savepoints = nil
+	s.mu.Unlock()
+}
+
+// Savepoint snapshots the uncommitted dirty buffer under name.
+func (s *Store) Savepoint(name string) {
+	s.mu.Lock()
+	s.savepoints = append(s.savepoints, kvSavepoint{
+		name:  name,
+		dirty: cloneDirtyMap(s.dirty),
+	})
+	s.mu.Unlock()
+}
+
+// RollbackTo restores the dirty buffer to the named savepoint, keeping the
+// savepoint itself on the stack (matching SQLite ROLLBACK TO semantics).
+func (s *Store) RollbackTo(name string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := len(s.savepoints) - 1; i >= 0; i-- {
+		if strings.EqualFold(s.savepoints[i].name, name) {
+			restored := cloneDirtyMap(s.savepoints[i].dirty)
+			if restored == nil {
+				restored = make(map[string]dirtyEntry)
+			}
+			s.dirty = restored
+			s.savepoints = s.savepoints[:i+1]
+			return
+		}
+	}
+}
+
+// Release removes the named savepoint and any inner savepoints from the stack.
+func (s *Store) Release(name string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := len(s.savepoints) - 1; i >= 0; i-- {
+		if strings.EqualFold(s.savepoints[i].name, name) {
+			s.savepoints = s.savepoints[:i]
+			return
+		}
+	}
+}
+
 // Commit serialises the merged (snapshot ∪ dirty) view and PutIfMatches
 // it back to the backend. On success the dirty buffer is cleared and the
 // snapshot is reloaded.
@@ -371,6 +428,7 @@ func (s *Store) Commit(ctx context.Context) error {
 		return ErrNotPresent
 	}
 	if len(s.dirty) == 0 {
+		s.savepoints = nil
 		return nil
 	}
 
@@ -420,6 +478,13 @@ func (s *Store) Commit(ctx context.Context) error {
 	}
 	s.snap = newSnap
 	s.dirty = make(map[string]dirtyEntry)
+	s.savepoints = nil
+	now := time.Now().UTC()
+	httpNow := now.Format("Mon, 02 Jan 2006 15:04:05 GMT")
+	s.date = now
+	s.lastModified = now
+	s.httpDate = httpNow
+	s.httpLastModified = httpNow
 	return nil
 }
 

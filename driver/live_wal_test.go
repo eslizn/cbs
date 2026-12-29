@@ -19,7 +19,7 @@ func TestLiveWAL_ReadOnlyReaderSeesWriterCommits(t *testing.T) {
 	path := filepath.Join(dir, "live.db")
 	ctx := context.Background()
 
-	writer, err := sql.Open("sqlite", path+"?mode=rw")
+	writer, err := sql.Open("sqlite", path+"?mode=rwc")
 	require.NoError(t, err)
 	defer writer.Close()
 	require.NoError(t, exec0(writer, ctx, "CREATE TABLE t(v INTEGER)"))
@@ -57,7 +57,7 @@ func TestLiveWAL_ReaderSeesCommittedDataAcrossReopen(t *testing.T) {
 	path := filepath.Join(dir, "live2.db")
 	ctx := context.Background()
 
-	writer, err := sql.Open("sqlite", path+"?mode=rw")
+	writer, err := sql.Open("sqlite", path+"?mode=rwc")
 	require.NoError(t, err)
 	require.NoError(t, exec0(writer, ctx, "CREATE TABLE t(v INTEGER)"))
 	require.NoError(t, exec0(writer, ctx, "INSERT INTO t VALUES(42)"))

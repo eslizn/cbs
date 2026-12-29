@@ -7,7 +7,6 @@ import (
 	"io"
 	"strings"
 
-	"github.com/eslizn/cbs/engine/btree"
 	"github.com/eslizn/cbs/engine/format"
 	"github.com/eslizn/cbs/engine/pager"
 	"github.com/eslizn/cbs/exec"
@@ -15,7 +14,7 @@ import (
 	"github.com/eslizn/cbs/sql/ast"
 )
 
-func (s *Stmt) upsertConflictHandler(st *ast.InsertStmt, table *analyzer.Table, tx *pager.Tx, params *exec.EvalContext) exec.ConflictHandler {
+func (s *Stmt) upsertConflictHandler(st *ast.InsertStmt, table *analyzer.Table, tx *pager.Tx, params *exec.EvalContext, onReturning func(int64, []format.Value)) exec.ConflictHandler {
 	if st.Upsert == nil {
 		return nil
 	}
@@ -37,6 +36,9 @@ func (s *Stmt) upsertConflictHandler(st *ast.InsertStmt, table *analyzer.Table, 
 			}
 			if ordinal < 0 {
 				return 0, true, fmt.Errorf("upsert: column %s not found", assignment.Column)
+			}
+			if table.Columns[ordinal].Generated != nil {
+				return 0, true, fmt.Errorf("cannot UPDATE generated column %s", assignment.Column)
 			}
 			expression := substExcludedValues(assignment.Expr, table, excluded)
 			if err := bindExprColumns(expression, table); err != nil {
@@ -66,11 +68,12 @@ func (s *Stmt) upsertConflictHandler(st *ast.InsertStmt, table *analyzer.Table, 
 		}
 		updater := &exec.UpdateExec{
 			Tx: tx, Table: table, Catalog: triggerCatalog{exec.WrapCatalog(s.catalog), s}, Sets: sets,
-			Where: where, Params: params, RowIDs: rowIDs, ConflictAction: "ABORT",
+			Where: where, Params: params, RowIDs: rowIDs, PKs: conflict.PKs, ConflictAction: "ABORT",
 			PageSize: s.conn.hdr.PageSize, Reserved: uint32(s.conn.hdr.ReservedPerPage),
 			FK:                s.foreignKeyOptions(),
 			Triggers:          s.conn.triggersFor(table.Name),
 			RecursiveTriggers: s.recursiveTriggersEnabled(),
+			OnReturning:       onReturning,
 		}
 		result, err := updater.Run(ctx)
 		return result.RowsAffected, true, err
@@ -88,16 +91,27 @@ func upsertTargetMatches(table *analyzer.Table, target []string, index *analyzer
 	if len(target) == 0 {
 		return true
 	}
-	if len(target) != len(index.Columns) {
+	if index.Where != nil || len(target) != len(index.Columns) {
 		return false
 	}
-	for i, name := range target {
-		ordinal := index.Columns[i]
-		if ordinal < 0 || ordinal >= len(table.Columns) || !strings.EqualFold(name, table.Columns[ordinal].Name) {
+	seen := make(map[int]struct{}, len(index.Columns))
+	for _, name := range target {
+		matched := -1
+		for _, ordinal := range index.Columns {
+			if ordinal >= 0 && ordinal < len(table.Columns) && strings.EqualFold(name, table.Columns[ordinal].Name) {
+				matched = ordinal
+				break
+			}
+		}
+		if matched < 0 {
 			return false
 		}
+		if _, dup := seen[matched]; dup {
+			return false
+		}
+		seen[matched] = struct{}{}
 	}
-	return true
+	return len(seen) == len(index.Columns)
 }
 
 // substExcludedValues clones the expression while replacing excluded.col.
@@ -218,87 +232,89 @@ func literalFromFormatValue(v format.Value) *ast.Literal {
 	return &ast.Literal{Kind: ast.LitNull}
 }
 
+type returningRow struct {
+	rowID  int64
+	values []format.Value
+}
+
+func isRowIDAliasName(name string) bool {
+	switch strings.ToLower(name) {
+	case "rowid", "oid", "_rowid_":
+		return true
+	}
+	return false
+}
+
+func evalReturningRows(tbl *analyzer.Table, colNames []string, colIdxs []int, retExprs []exec.Eval, captured []returningRow, params *exec.EvalContext) (driver.Rows, error) {
+	hasRowID := analyzer.HasRowID(tbl)
+	width := len(tbl.Columns)
+	if hasRowID {
+		width++
+	}
+	rows := make([][]driver.Value, 0, len(captured))
+	for _, cr := range captured {
+		evalVals := make([]format.Value, width)
+		n := copy(evalVals[:len(tbl.Columns)], cr.values)
+		for i := n; i < len(tbl.Columns); i++ {
+			evalVals[i] = format.Value{Kind: format.ValueNull}
+		}
+		fillRowIDAlias(tbl, evalVals[:len(tbl.Columns)], cr.rowID)
+		if hasRowID {
+			evalVals[len(tbl.Columns)] = format.Value{Kind: format.ValueInt, Int: cr.rowID}
+		}
+		vals := make([]driver.Value, len(colIdxs))
+		for i := range colIdxs {
+			if i < len(retExprs) && retExprs[i] != nil {
+				v, err := retExprs[i](&exec.Row{Values: evalVals}, params)
+				if err != nil {
+					return nil, err
+				}
+				vals[i] = valueToGo(v)
+			} else if colIdxs[i] >= 0 && colIdxs[i] < len(evalVals) {
+				vals[i] = valueToGo(evalVals[colIdxs[i]])
+			}
+		}
+		rows = append(rows, vals)
+	}
+	return &multiRowRows{cols: colNames, rows: rows}, nil
+}
+
 func (s *Stmt) execReturningInsert(ctx context.Context, st *ast.InsertStmt, params *exec.EvalContext) (driver.Rows, error) {
 	tbl := s.catalog.Lookup(st.Table.Name)
 	if tbl == nil {
 		return nil, fmt.Errorf("%w: %s", analyzer.ErrTableNotFound, st.Table.Name)
 	}
-	if err := validateAndCompileReturning(tbl, st.Returning); err != nil {
+	if err := validateReturningCols(tbl, st.Returning); err != nil {
 		return nil, err
 	}
-	res, err := s.execInsert(ctx, st, params)
-	if err != nil {
-		s.conn.runtime.RecordStatementFailure()
-		return nil, err
-	}
-	// Build a single-row result from the RETURNING columns.
-	// Use the last inserted rowid to fetch the row.
-	lastID := res.(*ExecResult).lastInsertID
-	changes := res.(*ExecResult).rowsAffected
-	insertedIDs := res.(*ExecResult).insertedRowIDs
-	s.conn.runtime.RecordStatement(changes, &lastID)
-	_ = lastID
-
-	// Build column names and index mappings.
 	colNames, colIdxs := resolveReturningCols(tbl, st.Returning)
 	retExprs, err := compileReturningExprs(tbl, st.Returning)
 	if err != nil {
 		return nil, err
 	}
-
-	// Scan the table for rows with rowid >= lastID (multi-row INSERT). Use
-	// the current transaction read view so RETURNING also sees rows inserted
-	// inside an explicit database/sql transaction (GORM wraps Create this way).
-	queryPager, closePager, err := s.queryPager(ctx)
+	var captured []returningRow
+	onReturning := func(rowID int64, values []format.Value) {
+		captured = append(captured, returningRow{rowID: rowID, values: values})
+	}
+	res, err := s.execInsertCollect(ctx, st, params, onReturning)
 	if err != nil {
+		s.conn.runtime.RecordStatementFailure()
 		return nil, err
 	}
-	cur := btree.NewTableCursor(queryPager, pager.PageNo(tbl.RootPage))
-	var rows [][]driver.Value
-	insertedSet := make(map[int64]struct{}, len(insertedIDs))
-	for _, id := range insertedIDs {
-		insertedSet[id] = struct{}{}
+	er := res.(*ExecResult)
+	var lastInsert *int64
+	if er.lastInsertValid {
+		lastInsert = &er.lastInsertID
 	}
-	if err := cur.First(ctx); err == nil {
-		for cur.Valid() {
-			_, inserted := insertedSet[cur.RowID()]
-			if (len(insertedIDs) > 0 && inserted) || (len(insertedIDs) == 0 && cur.RowID() > (lastID-changes) && cur.RowID() <= lastID) {
-				row, err := decodeRowForReturning(cur.Payload(), len(tbl.Columns))
-				if err == nil {
-					// The INTEGER PRIMARY KEY column is stored as the
-					// rowid; fill it in for RETURNING.
-					if pk := analyzer.RowIDAlias(tbl); pk >= 0 && pk < len(row) {
-						row[pk] = format.Value{Kind: format.ValueInt, Int: cur.RowID()}
-					}
-					vals := make([]driver.Value, len(colIdxs))
-					for i := range colIdxs {
-						if retExprs[i] != nil {
-							if v, err := retExprs[i](&exec.Row{Values: row}, params); err == nil {
-								vals[i] = valueToGo(v)
-							}
-						} else if colIdxs[i] >= 0 && colIdxs[i] < len(row) {
-							vals[i] = valueToGo(row[colIdxs[i]])
-						}
-					}
-					rows = append(rows, vals)
-				}
-			}
-			if err := cur.Next(ctx); err != nil {
-				break
-			}
-		}
-	}
-	cur.Close()
-	closePager()
-	return &multiRowRows{cols: colNames, rows: rows}, nil
+	s.conn.runtime.RecordStatementOutcome(er.rowsAffected, er.rowsAffected+er.indirectChanges, lastInsert)
+	return evalReturningRows(tbl, colNames, colIdxs, retExprs, captured, params)
 }
 
 // resolveReturningCols maps the RETURNING result-column list to column names
 // and 0-based table-column indexes (shared by all RETURNING execution paths).
 func resolveReturningCols(tbl *analyzer.Table, returning []ast.ResultCol) (colNames []string, colIdxs []int) {
 	// A star expands to every table column; the returned lists stay
-	// parallel with the RETURNING clause by substituting a sentinel
-	// (-2) for star entries.
+	// parallel with the RETURNING clause.
 	colNames = make([]string, 0, len(returning))
 	colIdxs = make([]int, 0, len(returning))
 	for _, rc := range returning {
@@ -314,11 +330,16 @@ func resolveReturningCols(tbl *analyzer.Table, returning []ast.ResultCol) (colNa
 			colNames = append(colNames, rc.Alias)
 		} else if cr, ok := rc.Expr.(*ast.ColumnRef); ok {
 			colNames = append(colNames, cr.Column)
+			found := false
 			for j, c := range tbl.Columns {
 				if strings.EqualFold(c.Name, cr.Column) {
 					colIdxs[len(colIdxs)-1] = j
+					found = true
 					break
 				}
+			}
+			if !found && analyzer.HasRowID(tbl) && isRowIDAliasName(cr.Column) {
+				colIdxs[len(colIdxs)-1] = len(tbl.Columns)
 			}
 		} else {
 			colNames = append(colNames, fmt.Sprintf("c%d", len(colNames)))
@@ -350,7 +371,7 @@ func validateReturningCols(tbl *analyzer.Table, returning []ast.ResultCol) error
 					break
 				}
 			}
-			if !found {
+			if !found && !(analyzer.HasRowID(tbl) && isRowIDAliasName(cr.Column)) {
 				return fmt.Errorf("%w: %s", analyzer.ErrColumnNotFound, cr.Column)
 			}
 		}
@@ -460,41 +481,26 @@ func (s *Stmt) execReturningUpdate(ctx context.Context, st *ast.UpdateStmt, para
 	if tbl == nil {
 		return nil, fmt.Errorf("%w: %s", analyzer.ErrTableNotFound, st.Table.Name)
 	}
-	if err := validateAndCompileReturning(tbl, st.Returning); err != nil {
+	if err := validateReturningCols(tbl, st.Returning); err != nil {
 		return nil, err
 	}
-	queryPager, closePager, err := s.queryPager(ctx)
+	colNames, colIdxs := resolveReturningCols(tbl, st.Returning)
+	retExprs, err := compileReturningExprs(tbl, st.Returning)
 	if err != nil {
 		return nil, err
 	}
-	wVal, err := s.prepareDMLWhere(st.With, st.Where, tbl, queryPager, params)
-	if err != nil {
-		closePager()
-		return nil, err
+	var captured []returningRow
+	onReturning := func(rowID int64, values []format.Value) {
+		captured = append(captured, returningRow{rowID: rowID, values: values})
 	}
-	// Snapshot matching rowids before UPDATE.
-	snap, err := captureReturningRows(ctx, queryPager, tbl, wVal, params)
+	res, err := s.execUpdateCollect(ctx, st, params, onReturning)
 	if err != nil {
-		closePager()
-		return nil, err
-	}
-	result, err := s.execUpdate(ctx, st, params)
-	if err != nil {
-		closePager()
 		s.conn.runtime.RecordStatementFailure()
 		return nil, err
 	}
-	changes, _ := result.RowsAffected()
-	s.conn.runtime.RecordStatement(changes, nil)
-	// Read back updated rows by rowid.
-	closePager()
-	queryPager, closePager, err = s.queryPager(ctx)
-	if err != nil {
-		return nil, err
-	}
-	rows, err := buildReturningFromSnapshot(ctx, queryPager, tbl, st.Returning, snap, params)
-	closePager()
-	return rows, err
+	er := res.(*ExecResult)
+	s.conn.runtime.RecordStatementOutcome(er.rowsAffected, er.rowsAffected+er.indirectChanges, nil)
+	return evalReturningRows(tbl, colNames, colIdxs, retExprs, captured, params)
 }
 
 func (s *Stmt) execReturningDelete(ctx context.Context, st *ast.DeleteStmt, params *exec.EvalContext) (driver.Rows, error) {
@@ -502,192 +508,24 @@ func (s *Stmt) execReturningDelete(ctx context.Context, st *ast.DeleteStmt, para
 	if tbl == nil {
 		return nil, fmt.Errorf("%w: %s", analyzer.ErrTableNotFound, st.Table.Name)
 	}
-	if err := validateAndCompileReturning(tbl, st.Returning); err != nil {
+	if err := validateReturningCols(tbl, st.Returning); err != nil {
 		return nil, err
 	}
-	queryPager, closePager, err := s.queryPager(ctx)
+	colNames, colIdxs := resolveReturningCols(tbl, st.Returning)
+	retExprs, err := compileReturningExprs(tbl, st.Returning)
 	if err != nil {
 		return nil, err
 	}
-	wVal, err := s.prepareDMLWhere(st.With, st.Where, tbl, queryPager, params)
-	if err != nil {
-		closePager()
-		return nil, err
+	var captured []returningRow
+	onReturning := func(rowID int64, values []format.Value) {
+		captured = append(captured, returningRow{rowID: rowID, values: values})
 	}
-	// Capture full row data BEFORE deletion (rows will be gone afterwards).
-	colNames, preRows, err := captureReturningRowData(ctx, queryPager, tbl, wVal, st.Returning, params)
+	res, err := s.execDeleteCollect(ctx, st, params, onReturning)
 	if err != nil {
-		closePager()
-		return nil, err
-	}
-	result, err := s.execDelete(ctx, st, params)
-	if err != nil {
-		closePager()
 		s.conn.runtime.RecordStatementFailure()
 		return nil, err
 	}
-	closePager()
-	changes, _ := result.RowsAffected()
-	s.conn.runtime.RecordStatement(changes, nil)
-	return &multiRowRows{cols: colNames, rows: preRows}, nil
-}
-
-// captureReturningRowData pre-fetches matching row data for DELETE RETURNING.
-// wVal is a pre-compiled WHERE clause evaluator (nil means match all rows).
-func captureReturningRowData(ctx context.Context, pg pager.Pager, tbl *analyzer.Table, wVal exec.Eval, returning []ast.ResultCol, params *exec.EvalContext) (colNames []string, rows [][]driver.Value, err error) {
-	colNames, colIdxs := resolveReturningCols(tbl, returning)
-	_ = validateReturningCols(tbl, returning)
-	retExprs, err := compileReturningExprs(tbl, returning)
-	if err != nil {
-		return colNames, nil, err
-	}
-	err = scanTableRowsWithFilter(ctx, pg, tbl, wVal, params, func(rid int64, row []format.Value) error {
-		fillRowIDAlias(tbl, row, rid)
-		vals := make([]driver.Value, len(colIdxs))
-		for i := range colIdxs {
-			if retExprs[i] != nil {
-				if v, err := retExprs[i](&exec.Row{Values: row}, params); err == nil {
-					vals[i] = valueToGo(v)
-				}
-			} else if colIdxs[i] >= 0 && colIdxs[i] < len(row) {
-				vals[i] = valueToGo(row[colIdxs[i]])
-			}
-		}
-		rows = append(rows, vals)
-		return nil
-	})
-	return colNames, rows, err
-}
-
-type returningSnapshot struct {
-	rowIDs []int64
-}
-
-// captureReturningRows collects matching rowIDs for UPDATE/DELETE RETURNING
-// snapshot-before-write. Uses the shared scanTableRowsWithFilter.
-func captureReturningRows(ctx context.Context, pg pager.Pager, tbl *analyzer.Table, wVal exec.Eval, params *exec.EvalContext) (*returningSnapshot, error) {
-	snap := &returningSnapshot{}
-	err := scanTableRowsWithFilter(ctx, pg, tbl, wVal, params, func(rowID int64, _ []format.Value) error {
-		snap.rowIDs = append(snap.rowIDs, rowID)
-		return nil
-	})
-	return snap, err
-}
-
-// scanTableRowsWithFilter walks every row of tbl via a full table-scan cursor,
-// applies wVal (WHERE clause, nil = match all), and calls onMatch(rowID, decodedRow)
-// for each matching row. This is the shared scan backbone for RETURNING pre-fetch
-// and snapshot capture.
-func scanTableRowsWithFilter(ctx context.Context, pg pager.Pager, tbl *analyzer.Table, wVal exec.Eval, params *exec.EvalContext, onMatch func(rowID int64, row []format.Value) error) error {
-	cur := btree.NewTableCursor(pg, pager.PageNo(tbl.RootPage))
-	defer cur.Close()
-	if err := cur.First(ctx); err != nil {
-		return err
-	}
-	matchAll := wVal == nil
-	for cur.Valid() {
-		if matchAll {
-			// Fast path: no WHERE clause → skip decode and WHERE evaluation.
-			// We still need the row for the callback, so decode it.
-			row, err := decodeRowForReturning(cur.Payload(), len(tbl.Columns))
-			if err != nil {
-				return err
-			}
-			if err := onMatch(cur.RowID(), row); err != nil {
-				return err
-			}
-		} else {
-			row, err := decodeRowForReturning(cur.Payload(), len(tbl.Columns))
-			if err != nil {
-				return err
-			}
-			// The INTEGER PRIMARY KEY column is the rowid; restore it so
-			// WHERE clauses on the pk evaluate correctly.
-			fillRowIDAlias(tbl, row, cur.RowID())
-			v, err := wVal(&exec.Row{Values: row}, params)
-			if err != nil {
-				return err
-			}
-			if v.Kind != format.ValueNull && whereMatch(v) {
-				if err := onMatch(cur.RowID(), row); err != nil {
-					return err
-				}
-			}
-		}
-		if err := cur.Next(ctx); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// buildReturningFromSnapshot reads back the post-mutation rows for UPDATE
-// RETURNING from a pre-captured rowID snapshot. Uses a map for O(1) rowID
-// lookup instead of a nested loop.
-func buildReturningFromSnapshot(ctx context.Context, pg pager.Pager, tbl *analyzer.Table, returning []ast.ResultCol, snap *returningSnapshot, params *exec.EvalContext) (driver.Rows, error) {
-	colNames, colIdxs := resolveReturningCols(tbl, returning)
-	if err := validateReturningCols(tbl, returning); err != nil {
-		return nil, err
-	}
-	retExprs, err := compileReturningExprs(tbl, returning)
-	if err != nil {
-		return nil, err
-	}
-	rows := make([][]driver.Value, 0, len(snap.rowIDs))
-
-	// Build a set of rowIDs to rebuild for O(1) lookup.
-	need := make(map[int64]struct{}, len(snap.rowIDs))
-	for _, rid := range snap.rowIDs {
-		need[rid] = struct{}{}
-	}
-
-	cur := btree.NewTableCursor(pg, pager.PageNo(tbl.RootPage))
-	defer cur.Close()
-	if err := cur.First(ctx); err != nil {
-		return nil, err
-	}
-	for cur.Valid() {
-		rid := cur.RowID()
-		if _, ok := need[rid]; ok {
-			row, err := decodeRowForReturning(cur.Payload(), len(tbl.Columns))
-			if err != nil {
-				return nil, err
-			}
-			fillRowIDAlias(tbl, row, rid)
-			vals := make([]driver.Value, len(colIdxs))
-			for i := range colIdxs {
-				if i < len(retExprs) && retExprs[i] != nil {
-					v, err := retExprs[i](&exec.Row{Values: row}, params)
-					if err != nil {
-						return nil, err
-					}
-					vals[i] = valueToGo(v)
-				} else if colIdxs[i] >= 0 && colIdxs[i] < len(row) {
-					vals[i] = valueToGo(row[colIdxs[i]])
-				}
-			}
-			rows = append(rows, vals)
-			// Stop early once we've rebuilt all requested rows.
-			if len(rows) == len(snap.rowIDs) {
-				break
-			}
-		}
-		if err := cur.Next(ctx); err != nil {
-			return nil, err
-		}
-	}
-	return &multiRowRows{cols: colNames, rows: rows}, nil
-}
-
-func whereMatch(v format.Value) bool {
-	if v.Kind == format.ValueNull {
-		return false
-	}
-	if v.Kind == format.ValueInt && v.Int == 0 {
-		return false
-	}
-	if v.Kind == format.ValueFloat && v.Float == 0.0 {
-		return false
-	}
-	return true
+	er := res.(*ExecResult)
+	s.conn.runtime.RecordStatementOutcome(er.rowsAffected, er.rowsAffected+er.indirectChanges, nil)
+	return evalReturningRows(tbl, colNames, colIdxs, retExprs, captured, params)
 }

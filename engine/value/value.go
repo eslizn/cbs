@@ -114,7 +114,7 @@ func isSQLiteNumericText(s string) bool {
 }
 
 func numericText(raw []byte) (format.Value, bool) {
-	s := strings.TrimSpace(string(raw))
+	s := strings.Trim(string(raw), " \t\n\r\f\v")
 	if !isSQLiteNumericText(s) {
 		return format.Value{}, false
 	}
@@ -127,7 +127,7 @@ func numericText(raw []byte) (format.Value, bool) {
 	}
 	if f >= math.MinInt64 && f < -math.MinInt64 {
 		n := int64(f)
-		if float64(n) == f {
+		if float64(n) == f && n > math.MinInt64 && n < math.MaxInt64 {
 			return format.Value{Kind: format.ValueInt, Int: n}, true
 		}
 	}

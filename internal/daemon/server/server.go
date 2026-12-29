@@ -28,6 +28,9 @@ type Server struct {
 	Listener net.Listener
 	Handler  Handler
 	nextID   atomic.Uint64
+
+	mu    sync.Mutex
+	conns map[net.Conn]struct{}
 }
 
 func (s *Server) Serve(ctx context.Context) error {
@@ -37,12 +40,25 @@ func (s *Server) Serve(ctx context.Context) error {
 	if s.Handler == nil {
 		return errors.New("cloudsqlite daemon: nil handler")
 	}
+	s.mu.Lock()
+	if s.conns == nil {
+		s.conns = make(map[net.Conn]struct{})
+	}
+	s.mu.Unlock()
+
+	var wg sync.WaitGroup
+	defer func() {
+		s.closeAllConns()
+		wg.Wait()
+	}()
+
 	done := make(chan struct{})
 	defer close(done)
 	go func() {
 		select {
 		case <-ctx.Done():
 			_ = s.Listener.Close()
+			s.closeAllConns()
 		case <-done:
 		}
 	}()
@@ -57,8 +73,32 @@ func (s *Server) Serve(ctx context.Context) error {
 			}
 			return err
 		}
+		s.mu.Lock()
+		s.conns[conn] = struct{}{}
+		s.mu.Unlock()
 		session := &Session{ID: s.nextID.Add(1), Conn: conn}
-		go s.serveSession(ctx, session)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() {
+				s.mu.Lock()
+				delete(s.conns, conn)
+				s.mu.Unlock()
+			}()
+			s.serveSession(ctx, session)
+		}()
+	}
+}
+
+func (s *Server) closeAllConns() {
+	s.mu.Lock()
+	conns := make([]net.Conn, 0, len(s.conns))
+	for c := range s.conns {
+		conns = append(conns, c)
+	}
+	s.mu.Unlock()
+	for _, c := range conns {
+		_ = c.Close()
 	}
 }
 

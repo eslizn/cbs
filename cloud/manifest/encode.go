@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"strings"
 )
 
 // Encode serialises the manifest to its on-disk byte form.
@@ -19,11 +20,12 @@ import (
 //
 //	bcvutil.c:797 bcvManifestCompose
 func (m *Manifest) Encode() ([]byte, error) {
-	if m.Version == 0 {
-		m.Version = Version
+	ver := m.Version
+	if ver == 0 {
+		ver = Version
 	}
-	if m.Version != Version {
-		return nil, fmt.Errorf("%w: cannot encode version %d", ErrUnsupportedVersion, m.Version)
+	if ver != Version {
+		return nil, fmt.Errorf("%w: cannot encode version %d", ErrUnsupportedVersion, ver)
 	}
 	if m.BlockSize == 0 {
 		return nil, fmt.Errorf("%w: block_size must be > 0", ErrBlockSizePageSize)
@@ -40,13 +42,17 @@ func (m *Manifest) Encode() ([]byte, error) {
 			return nil, fmt.Errorf("manifest: db %d name too long (%d bytes)",
 				m.DBs[i].DbID, len(m.DBs[i].Name))
 		}
+		if strings.IndexByte(m.DBs[i].Name, 0) >= 0 {
+			return nil, fmt.Errorf("manifest: db %d name contains embedded NUL",
+				m.DBs[i].DbID)
+		}
 	}
 
 	var buf bytes.Buffer
 
 	// 1. Fixed header.
 	hdr := make([]byte, HeaderSize)
-	binary.BigEndian.PutUint32(hdr[0:4], m.Version)
+	binary.BigEndian.PutUint32(hdr[0:4], ver)
 	binary.BigEndian.PutUint32(hdr[4:8], m.BlockSize)
 	binary.BigEndian.PutUint32(hdr[8:12], uint32(len(m.DBs)))
 	binary.BigEndian.PutUint32(hdr[12:16], uint32(len(m.DelBlocks)))
@@ -77,8 +83,7 @@ func (m *Manifest) Encode() ([]byte, error) {
 	dbHdrSliceStart := HeaderSize
 	for i := range m.DBs {
 		db := &m.DBs[i]
-		dataOff := buf.Len()
-		db.dataOffset = uint32(dataOff)
+		dataOffset := uint32(buf.Len())
 
 		nBlkOrig := uint32(len(db.BlocksOrig))
 		var nEntry uint32
@@ -122,7 +127,7 @@ func (m *Manifest) Encode() ([]byte, error) {
 		binary.BigEndian.PutUint32(dbHdr[0:4], db.DbID)
 		binary.BigEndian.PutUint32(dbHdr[4:8], db.ParentID)
 		binary.BigEndian.PutUint32(dbHdr[8:12], db.Version)
-		binary.BigEndian.PutUint32(dbHdr[12:16], db.dataOffset)
+		binary.BigEndian.PutUint32(dbHdr[12:16], dataOffset)
 		nBlkOrigRaw := nBlkOrig
 		if db.Deleted {
 			nBlkOrigRaw |= DBDeletedFlag

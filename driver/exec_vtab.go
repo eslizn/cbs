@@ -19,6 +19,9 @@ import (
 )
 
 func (s *Stmt) execCreateVirtualTable(ctx context.Context, st *ast.CreateVirtualTableStmt) (driver.Result, error) {
+	if err := s.conn.guardDDL(st.Name); err != nil {
+		return nil, err
+	}
 	if queryOnly, _ := s.conn.runtime.Pragma("query_only"); queryOnly.Int != 0 {
 		return nil, errs.New(errs.ReadOnly, "attempt to write a readonly database")
 	}
@@ -71,7 +74,7 @@ func (s *Stmt) execCreateVirtualTable(ctx context.Context, st *ast.CreateVirtual
 	// Persist the schema row so the virtual table survives reopen.
 	// SQLite stores the CREATE VIRTUAL TABLE statement in sqlite_schema
 	// with rootpage 0.
-	sqlText := "CREATE VIRTUAL TABLE " + st.Name + " USING " + st.Module
+	sqlText := "CREATE VIRTUAL TABLE " + quoteIdent(st.Name) + " USING " + st.Module
 	if len(st.Args) > 0 {
 		sqlText += "(" + strings.Join(st.Args, ", ") + ")"
 	}
@@ -184,11 +187,11 @@ func (s *Stmt) execVtabInsert(ctx context.Context, st *ast.InsertStmt, tbl *anal
 	}
 	var rows []vtabRow
 	if st.Select != nil {
-		dmlCat, err := s.dmlCatalog(st.With)
+		dmlCat, err := s.queryCatalog(st.With, st.Select)
 		if err != nil {
 			return nil, err
 		}
-		selAnalyzed, err := analyzer.Analyze(st.Select, dmlCat)
+		selAnalyzed, err := analyzer.AnalyzeQuery(st.Select, dmlCat)
 		if err != nil {
 			return nil, fmt.Errorf("insert-select: %w", err)
 		}

@@ -107,7 +107,10 @@ func jsonbExtractFn(args []format.Value) (format.Value, error) {
 }
 
 // jsonbSetFn implements jsonb_set / jsonb_insert / jsonb_replace.
-func jsonbSetFn(args []format.Value, mode int) (format.Value, error) {
+func jsonbSetFn(args []format.Value, mode int, fnName string) (format.Value, error) {
+	if len(args)%2 == 0 {
+		return format.Value{}, errors.New(fnName + "() needs an odd number of arguments")
+	}
 	blob, ok, err := jsonbArgBlob(args[0])
 	if err != nil || !ok {
 		return format.Value{Kind: format.ValueNull}, err
@@ -428,6 +431,12 @@ func replacePrettyIndent(text, indent string) string {
 // (strict) is set; a non-JSONB blob falls through to the text
 // interpretation (SQLite tag-20240123-a compatibility).
 func jsonValidBlob(args []format.Value) (format.Value, error) {
+	return jsonValidImpl(args)
+}
+
+// jsonValidImpl implements json_valid / jsonb_valid for both text and BLOB
+// inputs, coercing FLAGS with SQLite's integer conversion rules.
+func jsonValidImpl(args []format.Value) (format.Value, error) {
 	if args[0].Kind == format.ValueNull {
 		return format.Value{Kind: format.ValueNull}, nil
 	}
@@ -436,16 +445,22 @@ func jsonValidBlob(args []format.Value) (format.Value, error) {
 		if args[1].Kind == format.ValueNull {
 			return format.Value{Kind: format.ValueNull}, nil
 		}
-		flags = args[1].Int
-		if args[1].Kind == format.ValueFloat {
-			flags = int64(args[1].Float)
+		switch args[1].Kind {
+		case format.ValueInt:
+			flags = args[1].Int
+		case format.ValueFloat:
+			flags = floatToInt64(args[1].Float)
+		case format.ValueText, format.ValueBlob:
+			flags = parseIntPrefix(string(args[1].Bytes))
+		default:
+			flags = 0
 		}
 		if flags < 1 || flags > 15 {
 			return format.Value{}, errors.New("FLAGS parameter to json_valid() must be between 1 and 15")
 		}
 	}
 	if args[0].Kind == format.ValueBlob && jsonbValidOffset(args[0].Bytes) == 0 {
-		if flags&4 != 0 || flags&8 != 0 {
+		if flags&12 != 0 {
 			return format.Value{Kind: format.ValueInt, Int: 1}, nil
 		}
 		return format.Value{Kind: format.ValueInt, Int: 0}, nil
@@ -488,7 +503,10 @@ func jsonErrorPositionBlob(v format.Value) (format.Value, error) {
 
 // jsonSetBlob applies set/insert/replace edits to a JSONB blob and
 // renders the result as text (the text function on a blob input).
-func jsonSetBlob(args []format.Value, mode int) (format.Value, error) {
+func jsonSetBlob(args []format.Value, mode int, fnName string) (format.Value, error) {
+	if len(args)%2 == 0 {
+		return format.Value{}, errors.New(fnName + "() needs an odd number of arguments")
+	}
 	blob, ok, err := jsonbArgBlob(args[0])
 	if err != nil || !ok {
 		return format.Value{Kind: format.ValueNull}, err

@@ -143,7 +143,7 @@ func TestOpenConnThroughDaemonProvider(t *testing.T) {
 
 func TestDaemonlessBcvKVVirtualTable(t *testing.T) {
 	dir := t.TempDir()
-	conn, err := openCBSFs(context.Background(), &DSN{Path: dir, DB: "app.db", Mode: "rw"})
+	conn, err := openCBSFs(context.Background(), &DSN{Path: dir, DB: "app.db", Mode: "rwc"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -272,7 +272,7 @@ func TestDaemonBoundaryErrorPaths(t *testing.T) {
 	if err := os.WriteFile(walPath, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := openCBSContainer(ctx, &DSN{Path: containerDir, DB: "app.db", Mode: "rw"}, containerBackend, t.TempDir(), walPath); err == nil {
+	if _, err := openCBSContainer(ctx, &DSN{Path: containerDir, DB: "app.db", Mode: "rwc"}, containerBackend, t.TempDir(), walPath); err == nil {
 		t.Fatal("openCBSContainer accepted a file as wal directory")
 	}
 	if !isDriveLetter('C') || !isDriveLetter('z') || isDriveLetter('!') {
@@ -311,7 +311,7 @@ func TestOpenCBSContainerClosesTrackerOnWALDirectoryFailure(t *testing.T) {
 	if err := os.WriteFile(walPath, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := openCBSContainer(ctx, &DSN{Path: containerDir, DB: "app.db", Mode: "rw"}, containerBackend, stateDir, walPath); err == nil {
+	if _, err := openCBSContainer(ctx, &DSN{Path: containerDir, DB: "app.db", Mode: "rwc"}, containerBackend, stateDir, walPath); err == nil {
 		t.Fatal("openCBSContainer accepted a file as wal directory")
 	}
 	if err := os.RemoveAll(stateDir); err != nil {
@@ -444,10 +444,15 @@ func (b *testVtabBuilder) str(v string)  { b.blob(append([]byte(v), 0)) }
 func (b *testVtabBuilder) blob(v []byte) { b.u32(uint32(len(v))); b.data = append(b.data, v...) }
 
 func daemonTestDB(ctx context.Context, path string) (*sql.DB, error) {
-	mode := "rw"
-	path = strings.TrimSuffix(path, "?mode=rwc")
-	path = strings.TrimSuffix(path, "?mode=ro")
-	if strings.HasSuffix(path, "?mode=rw") {
+	mode := "rwc"
+	switch {
+	case strings.HasSuffix(path, "?mode=rwc"):
+		path = strings.TrimSuffix(path, "?mode=rwc")
+	case strings.HasSuffix(path, "?mode=ro"):
+		mode = "ro"
+		path = strings.TrimSuffix(path, "?mode=ro")
+	case strings.HasSuffix(path, "?mode=rw"):
+		mode = "rw"
 		path = strings.TrimSuffix(path, "?mode=rw")
 	}
 	db := sql.OpenDB(&Connector{dsn: &DSN{Path: path, Mode: mode}})

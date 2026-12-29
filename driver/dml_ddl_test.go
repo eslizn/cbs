@@ -15,7 +15,7 @@ func rwDSN(t *testing.T) (string, string) {
 	t.Helper()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "test.db")
-	return path + "?mode=rw", path
+	return path + "?mode=rwc", path
 }
 
 func TestDriver_M2_CreateInsertSelect(t *testing.T) {

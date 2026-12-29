@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/eslizn/cbs/cloud/cache"
+	"github.com/eslizn/cbs/cloud/manifest"
 	"github.com/eslizn/cbs/cloud/upload"
 	"github.com/eslizn/cbs/vfs"
 	"github.com/stretchr/testify/require"
@@ -83,4 +84,39 @@ func TestCBSFile_ReviewEdges(t *testing.T) {
 	require.ErrorIs(t, f.Truncate(ctx, 1), vfs.ErrFileClosed)
 	require.ErrorIs(t, f.Sync(ctx, vfs.SyncFull), vfs.ErrFileClosed)
 	require.ErrorIs(t, f.flush(ctx), vfs.ErrFileClosed)
+}
+
+type failCacheProvider struct{}
+
+func (failCacheProvider) GetBlock(context.Context, manifest.BlockID, bool) (cache.BlockRef, error) {
+	return nil, vfs.ErrNotFound
+}
+
+func TestCBSFile_Batch2Regressions(t *testing.T) {
+	ctx := context.Background()
+	b, m, _ := buildContainer(t, "single-int.db", 4096, 24)
+	baseCache := cache.New(b, cache.Config{MaxSlots: 16})
+	snap := &Snapshot{Manifest: m, DB: &m.DBs[0], Cache: baseCache}
+
+	f, err := Open(snap, Options{Uploader: &upload.Uploader{Backend: b}})
+	require.NoError(t, err)
+	defer f.Close()
+
+	// 1. Mid-block Truncate on an untouched manifest block fetches & zeroes tail, then DiscardDirty resets it.
+	require.NoError(t, f.Truncate(ctx, 100))
+	tail := make([]byte, 16)
+	_, err = f.ReadAt(ctx, tail, 90)
+	require.NoError(t, err)
+	f.DiscardDirty()
+	require.Empty(t, f.DirtyBlocks())
+
+	// 2. Mid-block Truncate propagates cache fetch error without mutating size.
+	fFail, err := Open(&Snapshot{Manifest: m, DB: &m.DBs[0], Cache: failCacheProvider{}}, Options{Uploader: &upload.Uploader{Backend: b}})
+	require.NoError(t, err)
+	defer fFail.Close()
+	require.ErrorIs(t, fFail.Truncate(ctx, 100), vfs.ErrNotFound)
+
+	// 3. Invalid LockLevel bounds in Lock and Unlock.
+	require.ErrorIs(t, f.Lock(ctx, vfs.LockLevel(99)), vfs.ErrInvalidLockTrans)
+	require.ErrorIs(t, f.Unlock(ctx, vfs.LockLevel(99)), vfs.ErrInvalidLockTrans)
 }

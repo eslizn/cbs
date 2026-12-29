@@ -67,9 +67,9 @@ func TestBattery22_JsonbSetRemoveEdges(t *testing.T) {
 	db := batteryDB(t)
 	batteryScan(t, db,
 		"SELECT jsonb_set(jsonb('[1,2,3]'), '$[1]', jsonb('9'))",
-		"SELECT jsonb_set(jsonb('[1,2,3]'), '$[5]', jsonb('9'), true)",
-		"SELECT jsonb_set(jsonb('{\"a\":{\"b\":1}}'), '$.a.c', jsonb('2'), true)",
-		"SELECT jsonb_insert(jsonb('[1,2,3]'), '$[1]', jsonb('9'), true)",
+		"SELECT jsonb_set(jsonb('[1,2,3]'), '$[5]', jsonb('9'))",
+		"SELECT jsonb_set(jsonb('{\"a\":{\"b\":1}}'), '$.a.c', jsonb('2'))",
+		"SELECT jsonb_insert(jsonb('[1,2,3]'), '$[1]', jsonb('9'))",
 		"SELECT jsonb_insert(jsonb('[1,2,3]'), '$[5]', jsonb('9'))",
 		"SELECT jsonb_remove(jsonb('[1,2,3]'), '$[1]')",
 		"SELECT jsonb_remove(jsonb('{\"a\":1}'), '$.missing')",
@@ -77,4 +77,5 @@ func TestBattery22_JsonbSetRemoveEdges(t *testing.T) {
 		"SELECT jsonb_set(jsonb('{}'), '$', jsonb('[1]'))",
 		"SELECT jsonb_set(jsonb('{\"a\":1}'), '$.a', jsonb('null'))",
 	)
+	batteryQErr(t, db, "SELECT jsonb_set(jsonb('[1,2,3]'), '$[5]', jsonb('9'), true)", "odd number of arguments")
 }

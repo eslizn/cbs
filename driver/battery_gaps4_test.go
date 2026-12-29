@@ -65,7 +65,7 @@ func TestBattery_UpsertExcluded(t *testing.T) {
 func TestBattery_AttachDetach(t *testing.T) {
 	db := batteryDB(t)
 	aux := filepath.Join(t.TempDir(), "aux.db")
-	other, err := sql.Open("sqlite", aux+"?mode=rw")
+	other, err := sql.Open("sqlite", aux+"?mode=rwc")
 	require.NoError(t, err)
 	require.NoError(t, other.Ping())
 	_, err = other.Exec("CREATE TABLE aux_t(id INTEGER PRIMARY KEY, v TEXT)")

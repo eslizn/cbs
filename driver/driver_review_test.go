@@ -158,7 +158,7 @@ func TestDriverReview_CBSHeaderErrorsAndDrainTruncate(t *testing.T) {
 
 	// 4. Live CBS container: write data, auto-vacuum shrink (exercises drainWALToCBS truncate + skip > dbPages), reloadIfStale.
 	fbOK := newFakeBackend()
-	conn, err := openCBSContainer(ctx, &DSN{DB: "dir/app.db", Mode: "rw"}, fbOK, t.TempDir(), t.TempDir())
+	conn, err := openCBSContainer(ctx, &DSN{DB: "dir/app.db", Mode: "rwc"}, fbOK, t.TempDir(), t.TempDir())
 	require.NoError(t, err)
 	defer conn.Close()
 	roConn, err := openCBSContainer(ctx, &DSN{DB: "dir/app.db", Mode: "ro"}, fbOK, t.TempDir(), t.TempDir())
@@ -766,7 +766,7 @@ func TestDriverReview_ReindexDSNRedactionAndConnInterfaces(t *testing.T) {
 
 	// 5. CBS reader reloads manifest when another writer commits; rw drainWALToCBS invalidates wpager cache.
 	fb := newFakeBackend()
-	rw1, err := openCBSContainer(ctx, &DSN{DB: "shared.db", Mode: "rw"}, fb, t.TempDir(), t.TempDir())
+	rw1, err := openCBSContainer(ctx, &DSN{DB: "shared.db", Mode: "rwc"}, fb, t.TempDir(), t.TempDir())
 	require.NoError(t, err)
 	defer rw1.Close()
 	execReviewSQL(t, rw1, "CREATE TABLE t(a INT)")

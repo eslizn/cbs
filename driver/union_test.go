@@ -40,7 +40,7 @@ func TestInterop_M5_3_UnionAllDiff(t *testing.T) {
 	}
 	dir := t.TempDir()
 	path := filepath.Join(dir, "union.db")
-	dsn := path + "?mode=rw"
+	dsn := path + "?mode=rwc"
 	db, _ := sql.Open("sqlite", dsn)
 	ctx := context.Background()
 	require.NoError(t, exec0(db, ctx, "CREATE TABLE t1(v INTEGER)"))

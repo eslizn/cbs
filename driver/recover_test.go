@@ -25,7 +25,7 @@ func TestRecover_StrayBlock_Cleaned(t *testing.T) {
 	dir := t.TempDir()
 
 	// Phase 1: build a healthy container with one INSERT, then close.
-	dsn := cbsDSN(dir, "rw", "app.db")
+	dsn := cbsDSN(dir, "rwc", "app.db")
 	db, _ := sql.Open("sqlite", dsn)
 	ctx := context.Background()
 	require.NoError(t, exec0(db, ctx, "CREATE TABLE t(a INTEGER)"))
@@ -92,7 +92,7 @@ func TestRecover_StrayBlock_Cleaned(t *testing.T) {
 // data and just delete the state file.
 func TestRecover_CommitLanded_KeepsManifest(t *testing.T) {
 	dir := t.TempDir()
-	dsn := cbsDSN(dir, "rw", "app.db")
+	dsn := cbsDSN(dir, "rwc", "app.db")
 
 	db, _ := sql.Open("sqlite", dsn)
 	ctx := context.Background()

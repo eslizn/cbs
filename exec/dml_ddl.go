@@ -259,8 +259,8 @@ func FixRootPageMoves(ctx context.Context, wp *pager.WriteablePager, schemaRoot 
 
 // BuildIndexKeyRecord is the exported wrapper for buildIndexKeyRecord
 // (used by the driver's REINDEX).
-func BuildIndexKeyRecord(tbl *analyzer.Table, idx *analyzer.Index, vals []format.Value, rowID int64) []byte {
-	return buildIndexKeyRecord(tbl, idx, vals, rowID)
+func BuildIndexKeyRecord(tbl *analyzer.Table, idx *analyzer.Index, vals []format.Value, rowID int64) ([]byte, error) {
+	return buildIndexKeyRecord(tbl, idx, vals, rowID, nil)
 }
 
 // IndexKeySpecs is the exported wrapper for indexKeySpecs.

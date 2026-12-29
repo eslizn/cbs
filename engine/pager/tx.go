@@ -319,6 +319,7 @@ func (p *WriteablePager) PageCount(ctx context.Context) (PageNo, error) {
 	// truncation it is smaller than both, and SQLite readers likewise use
 	// the wal-index nPage.
 	if p.wal != nil {
+		_, _ = p.wal.StateStamp(ctx)
 		if committed := PageNo(p.wal.CommittedSize()); committed > 0 {
 			return committed, nil
 		}
@@ -908,6 +909,32 @@ func (t *Tx) DirtyPage(ctx context.Context, pgno PageNo) ([]byte, error) {
 	return t.dirtyPageLocked(ctx, pgno)
 }
 
+// PageVersion returns the monotonic within-transaction rewrite version for
+// pgno, or 0 if pgno has not been dirtied in this transaction.
+func (t *Tx) PageVersion(pgno PageNo) uint64 {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.pageVer[pgno]
+}
+
+// allocDirtySlotLocked allocates a zeroed dirty buffer for pgno, snapshotting
+// any pre-existing dirty image into active savepoints and preserving dirtySince
+// so ROLLBACK TO an earlier savepoint restores pre-truncation dirty pages.
+func (t *Tx) allocDirtySlotLocked(pgno PageNo) []byte {
+	buf := make([]byte, t.pager.pageSize)
+	t.seq++
+	if old, ok := t.dirty[pgno]; ok {
+		t.saveRewrittenLocked(pgno, old)
+	} else {
+		t.dirtySince[pgno] = t.seq
+		t.pager.cache.pinDirty(pgno, len(buf))
+	}
+	t.dirty[pgno] = buf
+	delete(t.freed, pgno)
+	t.pageVer[pgno] = t.seq
+	return buf
+}
+
 // dirtyPageLocked is DirtyPage for callers that already hold t.mu.
 func (t *Tx) dirtyPageLocked(ctx context.Context, pgno PageNo) ([]byte, error) {
 	if buf, ok := t.dirty[pgno]; ok {
@@ -1004,13 +1031,7 @@ func (t *Tx) Allocate(ctx context.Context) (PageNo, []byte, error) {
 	// gets a real data page (SQLite's allocateFromTail). The new ptrmap
 	// page itself is created zeroed in the dirty set.
 	if needPtrmap {
-		pm := make([]byte, t.pager.pageSize)
-		t.dirty[pgno] = pm
-		delete(t.freed, pgno)
-		t.seq++
-		t.dirtySince[pgno] = t.seq
-		t.pageVer[pgno] = t.seq
-		t.pager.cache.pinDirty(pgno, len(pm))
+		t.allocDirtySlotLocked(pgno)
 		pgno++
 	}
 	if t.truncateTo != 0 {
@@ -1018,13 +1039,7 @@ func (t *Tx) Allocate(ctx context.Context) (PageNo, []byte, error) {
 	} else {
 		t.allocated = pgno - count
 	}
-	buf := make([]byte, t.pager.pageSize)
-	t.dirty[pgno] = buf
-	delete(t.freed, pgno)
-	t.seq++
-	t.dirtySince[pgno] = t.seq
-	t.pageVer[pgno] = t.seq
-	t.pager.cache.pinDirty(pgno, len(buf))
+	buf := t.allocDirtySlotLocked(pgno)
 	return pgno, buf, nil
 }
 
@@ -1141,7 +1156,12 @@ func (t *Tx) Commit(ctx context.Context) error {
 	for i, pgno := range pgnos {
 		frames[i] = wal.Frame{PageNo: uint32(pgno), Content: dirty[pgno]}
 	}
-	if _, err := w.CommitFrames(ctx, frames, uint32(totalCount)); err != nil {
+	var expectedStamp *wal.StateStamp
+	if t.walStampInit {
+		stamp := t.walStamp
+		expectedStamp = &stamp
+	}
+	if _, err := w.CommitFramesExpected(ctx, frames, uint32(totalCount), expectedStamp); err != nil {
 		w.Rollback()
 		t.abortCommit()
 		return err

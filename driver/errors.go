@@ -6,6 +6,8 @@ import (
 	"errors"
 	"io"
 
+	"github.com/eslizn/cbs/cloud/kv"
+	"github.com/eslizn/cbs/cloud/upload"
 	"github.com/eslizn/cbs/engine/format"
 	"github.com/eslizn/cbs/engine/pager"
 	"github.com/eslizn/cbs/engine/wal"
@@ -39,7 +41,7 @@ func resultError(op string, err error) error {
 		return errs.Wrap(errs.CantOpen, op, err)
 	case errors.Is(err, pager.ErrWriterBusy):
 		return errs.WithRetryable(errs.Wrap(errs.Busy, op, err))
-	case errors.Is(err, vfs.ErrBusySnapshot):
+	case errors.Is(err, vfs.ErrBusySnapshot), errors.Is(err, upload.ErrSnapshotConflict), errors.Is(err, kv.ErrBusySnapshot):
 		return errs.WithRetryable(errs.Wrap(errs.BusySnapshot, op, err))
 	case errors.Is(err, pager.ErrTxReadOnly), errors.Is(err, cbsfs.ErrReadOnly), errors.Is(err, membuf.ErrReadOnly):
 		return errs.Wrap(errs.ReadOnly, op, err)

@@ -59,6 +59,20 @@ func TestOSFile_ReviewEdges(t *testing.T) {
 	_, _, err = f2.borrowReader(ctx)
 	require.ErrorIs(t, err, vfs.ErrFileClosed)
 
+	// Invalid LockLevel bounds in Lock and Unlock.
+	require.ErrorIs(t, of.Lock(ctx, vfs.LockLevel(99)), vfs.ErrInvalidLockTrans)
+	require.ErrorIs(t, of.Unlock(ctx, vfs.LockLevel(99)), vfs.ErrInvalidLockTrans)
+
+	// applyOSLocks SharedLock -> ExclusiveLock when osWriteLock fails on a read-only fd restores osReadLock.
+	pRO := filepath.Join(t.TempDir(), "ro.db")
+	require.NoError(t, os.WriteFile(pRO, []byte("ro"), 0o644))
+	roFd, err := os.Open(pRO)
+	require.NoError(t, err)
+	defer roFd.Close()
+	require.NoError(t, applyOSLocks(roFd, vfs.NoLock, vfs.SharedLock))
+	require.Error(t, applyOSLocks(roFd, vfs.SharedLock, vfs.ExclusiveLock))
+	require.NoError(t, applyOSLocks(roFd, vfs.SharedLock, vfs.NoLock))
+
 	require.NoError(t, of.writeFd.Close())
 	require.False(t, of.Replaced())
 	_ = of.Close()

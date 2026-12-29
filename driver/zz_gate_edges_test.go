@@ -19,7 +19,7 @@ import (
 func gateDB(t *testing.T) *sql.DB {
 	t.Helper()
 	dir := t.TempDir()
-	db, err := sql.Open("sqlite", filepath.Join(dir, "g.db")+"?mode=rw")
+	db, err := sql.Open("sqlite", filepath.Join(dir, "g.db")+"?mode=rwc")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -104,7 +104,7 @@ func TestGateEdges_LegacyInterface(t *testing.T) {
 // branches (unopenable target, corrupt header, existing VACUUM target).
 func TestGateEdges_AttachVacuumErrors(t *testing.T) {
 	dir := t.TempDir()
-	db, err := sql.Open("sqlite", filepath.Join(dir, "main.db")+"?mode=rw")
+	db, err := sql.Open("sqlite", filepath.Join(dir, "main.db")+"?mode=rwc")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -211,7 +211,7 @@ func TestGateEdges_SavepointAndClosedQuery(t *testing.T) {
 func TestGateEdges_PragmaErrors(t *testing.T) {
 	dir := t.TempDir()
 	// Build a valid database first, then reopen read-only.
-	seed, err := sql.Open("sqlite", filepath.Join(dir, "ro.db")+"?mode=rw")
+	seed, err := sql.Open("sqlite", filepath.Join(dir, "ro.db")+"?mode=rwc")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -149,7 +149,7 @@ func TestDriver_CreateIndexRejectsSchemaObjectNameConflicts(t *testing.T) {
 func TestDriver_M4_4_Index_PersistsAcrossReopen(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "persist.db")
-	dsn := path + "?mode=rw"
+	dsn := path + "?mode=rwc"
 
 	{
 		db, err := sql.Open("sqlite", dsn)

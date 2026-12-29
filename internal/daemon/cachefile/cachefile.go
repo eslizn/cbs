@@ -13,6 +13,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 
 	"github.com/eslizn/cbs/internal/daemon/encrypt"
@@ -77,6 +78,7 @@ type ContainerMeta struct {
 	Container string
 	Manifest  []byte
 	ETag      string
+	Secure    bool
 }
 
 // DBOpener opens the SQLite metadata database. It is injected so this daemon
@@ -284,6 +286,40 @@ func (c *CacheFile) SetKey(key []byte) error {
 	return nil
 }
 
+func (c *CacheFile) SetBlockSize(blockSize int64) {
+	c.mu.Lock()
+	c.blockSize = blockSize
+	c.mu.Unlock()
+}
+
+func (c *CacheFile) ConfigInt(ctx context.Context, key string) (int64, bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.db == nil {
+		return 0, false, errors.New("cachefile: closed")
+	}
+	var raw string
+	err := c.db.QueryRowContext(ctx, `SELECT v FROM config WHERE k=?`, key).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	v, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil {
+		return 0, false, err
+	}
+	return v, true, nil
+}
+
+func (c *CacheFile) SetConfigInt(ctx context.Context, key string, value int64) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	_, err := c.db.ExecContext(ctx, `INSERT INTO config(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, key, strconv.FormatInt(value, 10))
+	return err
+}
+
 func (c *CacheFile) DB() *sql.DB { return c.db }
 
 func (c *CacheFile) PutContainer(ctx context.Context, meta ContainerMeta) error {
@@ -295,9 +331,17 @@ func (c *CacheFile) PutContainer(ctx context.Context, meta ContainerMeta) error 
 	if c.db == nil {
 		return errors.New("cachefile: closed")
 	}
-	_, err := c.db.ExecContext(ctx, `INSERT INTO container(name,storage,user,container,manifest,etag)
+	if _, err := c.db.ExecContext(ctx, `INSERT INTO container(name,storage,user,container,manifest,etag)
 VALUES(?,?,?,?,?,?) ON CONFLICT(name) DO UPDATE SET storage=excluded.storage,user=excluded.user,container=excluded.container,manifest=excluded.manifest,etag=excluded.etag`,
-		meta.Name, meta.Storage, meta.User, meta.Container, meta.Manifest, meta.ETag)
+		meta.Name, meta.Storage, meta.User, meta.Container, meta.Manifest, meta.ETag); err != nil {
+		return err
+	}
+	cfgKey := "secure:" + meta.Name
+	if meta.Secure {
+		_, err := c.db.ExecContext(ctx, `INSERT INTO config(k,v) VALUES(?,'1') ON CONFLICT(k) DO UPDATE SET v='1'`, cfgKey)
+		return err
+	}
+	_, err := c.db.ExecContext(ctx, `DELETE FROM config WHERE k=?`, cfgKey)
 	return err
 }
 
@@ -307,7 +351,8 @@ func (c *CacheFile) ListContainers(ctx context.Context) ([]ContainerMeta, error)
 	if c.db == nil {
 		return nil, errors.New("cachefile: closed")
 	}
-	rows, err := c.db.QueryContext(ctx, "SELECT name,storage,user,container,manifest,etag FROM container ORDER BY name")
+	rows, err := c.db.QueryContext(ctx, `SELECT c.name,c.storage,c.user,c.container,c.manifest,c.etag,cfg.v
+FROM container c LEFT JOIN config cfg ON cfg.k = 'secure:' || c.name ORDER BY c.name`)
 	if err != nil {
 		return nil, err
 	}
@@ -315,10 +360,12 @@ func (c *CacheFile) ListContainers(ctx context.Context) ([]ContainerMeta, error)
 	var result []ContainerMeta
 	for rows.Next() {
 		var m ContainerMeta
-		if err := rows.Scan(&m.Name, &m.Storage, &m.User, &m.Container, &m.Manifest, &m.ETag); err != nil {
+		var sec sql.NullString
+		if err := rows.Scan(&m.Name, &m.Storage, &m.User, &m.Container, &m.Manifest, &m.ETag, &sec); err != nil {
 			return nil, err
 		}
 		m.Manifest = append([]byte(nil), m.Manifest...)
+		m.Secure = sec.Valid && sec.String == "1"
 		result = append(result, m)
 	}
 	return result, rows.Err()
@@ -333,6 +380,7 @@ func (c *CacheFile) DeleteContainer(ctx context.Context, name string) error {
 	if c.db == nil {
 		return errors.New("cachefile: closed")
 	}
+	_, _ = c.db.ExecContext(ctx, "DELETE FROM config WHERE k=?", "secure:"+name)
 	_, err := c.db.ExecContext(ctx, "DELETE FROM container WHERE name=?", name)
 	return err
 }

@@ -321,19 +321,20 @@ func applyOSLocks(fd *os.File, from, to vfs.LockLevel) error {
 		// Promote the shared range read lock to a write lock. POSIX fcntl
 		// converts the lock in place; Windows LockFileEx rejects re-locking
 		// an overlapping range even from the same handle, so the read lock
-		// is released first. The PENDING byte held at this level blocks new
-		// readers, so the brief gap cannot admit a foreign SHARED lock.
+		// is released first. Restore the read lock if write lock contention
+		// blocks promotion so held SHARED ownership is never lost mid-poll.
 		if from >= vfs.SharedLock {
 			if err := osUnlockRange(fd, sharedFirst, sharedSize); err != nil {
 				return err
 			}
 		}
 		if err := osWriteLock(fd, sharedFirst, sharedSize); err != nil {
+			if from >= vfs.SharedLock {
+				_ = osReadLock(fd, sharedFirst, sharedSize)
+			}
 			return err
 		}
-		return osUnlockRange(fd, pendingByte, 1)
-	}
-	if to >= vfs.SharedLock && from < vfs.SharedLock {
+	} else if to >= vfs.SharedLock && from < vfs.SharedLock {
 		if err := osReadLock(fd, sharedFirst, sharedSize); err != nil {
 			return err
 		}

@@ -19,9 +19,10 @@ import (
 )
 
 type HashJoin struct {
-	Left, Right Iterator
-	LeftKeys    []int
-	RightKeys   []int
+	Left, Right   Iterator
+	LeftKeys      []int
+	RightKeys     []int
+	KeyAffinities []valuecmp.Affinity
 
 	schema   *Schema
 	hashInt  map[int64]hashBucket // fast path: int64 keys → row chain
@@ -85,6 +86,10 @@ func NewHashJoin(left, right Iterator, lKeys, rKeys []int) *HashJoin {
 		LeftKeys: lKeys, RightKeys: rKeys,
 		schema: &Schema{Names: names},
 	}
+}
+
+func (h *HashJoin) SetKeyAffinities(affs []valuecmp.Affinity) {
+	h.KeyAffinities = affs
 }
 
 func (h *HashJoin) Schema() *Schema { return h.schema }
@@ -369,12 +374,22 @@ func (h *HashJoin) appendEntry(b *hashBucket, entry hashEntry) {
 	b.tail = idx
 }
 
+func (h *HashJoin) coerceKeyVal(v format.Value, keyIdx int) format.Value {
+	if keyIdx < len(h.KeyAffinities) {
+		aff := h.KeyAffinities[keyIdx]
+		if aff != valuecmp.AffinityNone && aff != valuecmp.AffinityBlob {
+			v = valuecmp.ApplyAffinity(v, aff)
+		}
+	}
+	return v
+}
+
 func (h *HashJoin) intKeyValue(values []format.Value, cols []int) (int64, bool) {
 	ci := cols[0]
 	if ci < 0 || ci >= len(values) {
 		return 0, false
 	}
-	v := values[ci]
+	v := h.coerceKeyVal(values[ci], 0)
 	if v.Kind == format.ValueInt {
 		return v.Int, true
 	}
@@ -389,17 +404,35 @@ func (h *HashJoin) intKeyValue(values []format.Value, cols []int) (int64, bool) 
 
 func (h *HashJoin) encodeKey(values []format.Value, cols []int) (string, bool) {
 	h.keyValues = h.keyValues[:0]
-	for _, ci := range cols {
+	for i, ci := range cols {
 		if ci < 0 || ci >= len(values) {
 			return "", false
 		}
-		h.keyValues = append(h.keyValues, values[ci])
+		h.keyValues = append(h.keyValues, h.coerceKeyVal(values[ci], i))
 	}
 	return valuecmp.JoinKey(h.keyValues)
 }
 
 func isBinaryCollation(coll string) bool {
 	return coll == "" || strings.EqualFold(coll, "BINARY")
+}
+
+// HashJoinKeyAffinities returns the SQLite comparison affinity for a single
+// equi-join predicate accepted by CanHashJoin.
+func HashJoinKeyAffinities(on ast.Expr) []valuecmp.Affinity {
+	for {
+		p, ok := on.(*ast.ParenExpr)
+		if !ok {
+			break
+		}
+		on = p.Expr
+	}
+	be, ok := on.(*ast.BinaryOp)
+	if !ok {
+		return nil
+	}
+	aff, _ := comparisonSemantics(be.Left, be.Right)
+	return []valuecmp.Affinity{aff}
 }
 
 func CanHashJoin(on ast.Expr, leftBase, rightBase int) (lKeys, rKeys []int, ok bool) {
@@ -415,11 +448,11 @@ func CanHashJoin(on ast.Expr, leftBase, rightBase int) (lKeys, rKeys []int, ok b
 		return nil, nil, false
 	}
 	lCol, ok := be.Left.(*ast.ColumnRef)
-	if !ok || lCol.Resolved == nil || lCol.Resolved.Outer {
+	if !ok || lCol.Resolved == nil || lCol.Resolved.Outer || len(lCol.Resolved.AltSlots) > 0 {
 		return nil, nil, false
 	}
 	rCol, ok := be.Right.(*ast.ColumnRef)
-	if !ok || rCol.Resolved == nil || rCol.Resolved.Outer {
+	if !ok || rCol.Resolved == nil || rCol.Resolved.Outer || len(rCol.Resolved.AltSlots) > 0 {
 		return nil, nil, false
 	}
 	if !isBinaryCollation(lCol.Resolved.Collation) || !isBinaryCollation(rCol.Resolved.Collation) {

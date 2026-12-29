@@ -259,9 +259,8 @@ func (t *Tx) relocatePageLocked(ctx context.Context, iDbPage uint32, etype uint8
 		return err
 	}
 	copy(dst, content)
-	// The old location is beyond the truncation point; drop it from the
-	// dirty set so it is not written at commit.
-	delete(t.dirty, PageNo(iDbPage))
+	// Keep t.dirty[PageNo(iDbPage)] intact so ROLLBACK TO an earlier savepoint
+	// can restore pre-relocation dirty pages; Commit prunes pgno > totalCount.
 	delete(t.freed, PageNo(iFreePage))
 
 	if etype == PtrmapBTree || etype == PtrmapRootPage {
@@ -294,7 +293,21 @@ func (t *Tx) relocatePageLocked(ctx context.Context, iDbPage uint32, etype uint8
 			return err
 		}
 		if t.movedRoots != nil {
-			t.movedRoots[iDbPage] = iFreePage
+			chained := false
+			for orig, cur := range t.movedRoots {
+				if cur == iDbPage {
+					if orig == iFreePage {
+						delete(t.movedRoots, orig)
+					} else {
+						t.movedRoots[orig] = iFreePage
+					}
+					chained = true
+					break
+				}
+			}
+			if !chained {
+				t.movedRoots[iDbPage] = iFreePage
+			}
 		}
 	}
 	return nil

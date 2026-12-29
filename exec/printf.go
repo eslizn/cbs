@@ -21,6 +21,15 @@ func sqlitePrintf(formatString string, args []format.Value) (string, bool) {
 	return s, isNull
 }
 
+var maxPrintfLen = maxSQLStringOrBlobLen
+
+func checkPrintfLen(outLen, add int) error {
+	if add > maxPrintfLen || outLen > maxPrintfLen-add {
+		return errs.New(errs.TooBig, "string or blob too big")
+	}
+	return nil
+}
+
 func sqlitePrintfErr(formatString string, args []format.Value) (string, bool, error) {
 	a := &printfArgs{args: args}
 	var out strings.Builder
@@ -29,12 +38,18 @@ func sqlitePrintfErr(formatString string, args []format.Value) (string, bool, er
 	for i := 0; i < len(f); i++ {
 		c := f[i]
 		if c != '%' {
+			if err := checkPrintfLen(out.Len(), 1); err != nil {
+				return "", false, err
+			}
 			out.WriteByte(c)
 			null = false
 			continue
 		}
 		i++
 		if i >= len(f) {
+			if err := checkPrintfLen(out.Len(), 1); err != nil {
+				return "", false, err
+			}
 			out.WriteByte('%')
 			null = false
 			break
@@ -376,6 +391,9 @@ func sqlitePrintfErr(formatString string, args []format.Value) (string, bool, er
 			// Width padding.
 			if length < width {
 				nPad := width - length
+				if err := checkPrintfLen(out.Len(), width); err != nil {
+					return "", false, err
+				}
 				if flagLeftJustify {
 					for k := 0; k < nPad; k++ {
 						sb.WriteByte(' ')
@@ -401,6 +419,9 @@ func sqlitePrintfErr(formatString string, args []format.Value) (string, bool, er
 				}
 				bufpt = sb.String()
 				length = len(bufpt)
+			}
+			if err := checkPrintfLen(out.Len(), len(bufpt)); err != nil {
+				return "", false, err
 			}
 			out.WriteString(bufpt)
 			null = false
@@ -673,11 +694,17 @@ func sqlitePrintfErr(formatString string, args []format.Value) (string, bool, er
 				nPrior := 1
 				width -= precision - 1
 				if width > 1 && !flagLeftJustify {
+					if err := checkPrintfLen(out.Len(), width-1); err != nil {
+						return "", false, err
+					}
 					for k := 0; k < width-1; k++ {
 						out.WriteByte(' ')
 					}
 					null = false
 					width = 0
+				}
+				if err := checkPrintfLen(out.Len(), length); err != nil {
+					return "", false, err
 				}
 				out.Write(buf[:length])
 				null = false
@@ -690,6 +717,9 @@ func sqlitePrintfErr(formatString string, args []format.Value) (string, bool, er
 						nPrior = precision - 1
 					}
 					nCopyBytes := length * nPrior
+					if err := checkPrintfLen(out.Len(), nCopyBytes); err != nil {
+						return "", false, err
+					}
 					for nCopyBytes > 0 {
 						out.Write(buf[:length])
 						nCopyBytes -= length
@@ -728,6 +758,9 @@ func sqlitePrintfErr(formatString string, args []format.Value) (string, bool, er
 	doWidth:
 		width -= length
 		if width > 0 {
+			if err := checkPrintfLen(out.Len(), width+length); err != nil {
+				return "", false, err
+			}
 			if !flagLeftJustify {
 				for k := 0; k < width; k++ {
 					out.WriteByte(' ')
@@ -740,6 +773,9 @@ func sqlitePrintfErr(formatString string, args []format.Value) (string, bool, er
 				}
 			}
 		} else {
+			if err := checkPrintfLen(out.Len(), length); err != nil {
+				return "", false, err
+			}
 			out.WriteString(bufpt[:length])
 		}
 		null = false

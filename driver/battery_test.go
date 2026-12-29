@@ -20,7 +20,7 @@ import (
 func batteryDB(t *testing.T) *sql.DB {
 	t.Helper()
 	dir := t.TempDir()
-	db, err := sql.Open("sqlite", dir+"/battery.db?mode=rw")
+	db, err := sql.Open("sqlite", dir+"/battery.db?mode=rwc")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Close() })
 	return db

@@ -112,4 +112,43 @@ func TestDaemon_ResolveFSContainer(t *testing.T) {
 	bkFS, err := fEnabled(ctx, "fs", "", "app", "")
 	require.NoError(t, err)
 	require.NotNil(t, bkFS)
+
+	_, _, err = listen("127.0.0.1", -1)
+	require.Error(t, err)
+	_, _, err = listen("127.0.0.1", 70000)
+	require.Error(t, err)
+}
+
+func TestDaemon_ParseBlockSizeAndFlag(t *testing.T) {
+	bs, err := parseBlockSize("64K")
+	require.NoError(t, err)
+	require.Equal(t, int64(65536), bs)
+
+	bs, err = parseBlockSize("4M")
+	require.NoError(t, err)
+	require.Equal(t, int64(4*1024*1024), bs)
+
+	for _, bad := range []string{"", "bad", "100", "8G"} {
+		_, err := parseBlockSize(bad)
+		require.Error(t, err, bad)
+	}
+
+	var stderr bytes.Buffer
+	err = RunContext(context.Background(), []string{"-cache-dir", t.TempDir(), "-block-size", "bad", "-port", "0"}, &stderr)
+	require.ErrorContains(t, err, "invalid block size")
+
+	dir := t.TempDir()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		var out bytes.Buffer
+		done <- RunContext(ctx, []string{"-cache-dir", dir, "-cachesize", "1M", "-block-size", "64K", "-port", "0"}, &out)
+	}()
+	portPath := filepath.Join(dir, "portnumber.bcv")
+	require.Eventually(t, func() bool {
+		_, e := os.Stat(portPath)
+		return e == nil
+	}, 5*time.Second, 10*time.Millisecond)
+	cancel()
+	require.ErrorIs(t, <-done, context.Canceled)
 }

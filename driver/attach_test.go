@@ -25,7 +25,7 @@ func TestDriver_Attach_StatementsParse(t *testing.T) {
 
 	// Create the other database.
 	{
-		otherDB, _ := sql.Open("sqlite", otherPath+"?mode=rw")
+		otherDB, _ := sql.Open("sqlite", otherPath+"?mode=rwc")
 		require.NoError(t, exec0(otherDB, ctx, "CREATE TABLE t(x INTEGER)"))
 		otherDB.Close()
 	}
@@ -48,7 +48,7 @@ func TestDriver_AttachDetach_Idempotent(t *testing.T) {
 	dir := t.TempDir()
 	otherPath := filepath.Join(dir, "other.db")
 	{
-		otherDB, _ := sql.Open("sqlite", otherPath+"?mode=rw")
+		otherDB, _ := sql.Open("sqlite", otherPath+"?mode=rwc")
 		require.NoError(t, exec0(otherDB, ctx, "CREATE TABLE t(x INTEGER)"))
 		otherDB.Close()
 	}
@@ -75,7 +75,7 @@ func TestDriver_Attach_MainUnaffected(t *testing.T) {
 	dir := t.TempDir()
 	otherPath := filepath.Join(dir, "other.db")
 	{
-		otherDB, _ := sql.Open("sqlite", otherPath+"?mode=rw")
+		otherDB, _ := sql.Open("sqlite", otherPath+"?mode=rwc")
 		require.NoError(t, exec0(otherDB, ctx, "CREATE TABLE t(x INTEGER)"))
 		otherDB.Close()
 	}
@@ -104,7 +104,7 @@ func TestDriver_Attach_CrossDBSimpleSelect(t *testing.T) {
 	dir := t.TempDir()
 	otherPath := filepath.Join(dir, "other.db")
 	{
-		otherDB, _ := sql.Open("sqlite", otherPath+"?mode=rw")
+		otherDB, _ := sql.Open("sqlite", otherPath+"?mode=rwc")
 		require.NoError(t, exec0(otherDB, ctx, "CREATE TABLE t(x INTEGER, y TEXT)"))
 		require.NoError(t, exec0(otherDB, ctx, "INSERT INTO t VALUES (1, 'hello')"))
 		require.NoError(t, exec0(otherDB, ctx, "INSERT INTO t VALUES (2, 'world')"))
@@ -155,7 +155,7 @@ func TestDriver_Attach_CrossDBJoin(t *testing.T) {
 	dir := t.TempDir()
 	otherPath := filepath.Join(dir, "other.db")
 	{
-		otherDB, _ := sql.Open("sqlite", otherPath+"?mode=rw")
+		otherDB, _ := sql.Open("sqlite", otherPath+"?mode=rwc")
 		require.NoError(t, exec0(otherDB, ctx, "CREATE TABLE scores(user_id INTEGER, score INTEGER)"))
 		require.NoError(t, exec0(otherDB, ctx, "INSERT INTO scores VALUES (1, 100)"))
 		require.NoError(t, exec0(otherDB, ctx, "INSERT INTO scores VALUES (2, 200)"))
@@ -205,7 +205,7 @@ func TestDriver_Attach_CrossDBAggregate(t *testing.T) {
 	dir := t.TempDir()
 	otherPath := filepath.Join(dir, "other.db")
 	{
-		otherDB, _ := sql.Open("sqlite", otherPath+"?mode=rw")
+		otherDB, _ := sql.Open("sqlite", otherPath+"?mode=rwc")
 		require.NoError(t, exec0(otherDB, ctx, "CREATE TABLE items(price INTEGER)"))
 		require.NoError(t, exec0(otherDB, ctx, "INSERT INTO items VALUES (10)"))
 		require.NoError(t, exec0(otherDB, ctx, "INSERT INTO items VALUES (20)"))
@@ -232,7 +232,7 @@ func TestDriver_Attach_CrossDBReattach(t *testing.T) {
 	dir := t.TempDir()
 	otherPath := filepath.Join(dir, "other.db")
 	{
-		otherDB, _ := sql.Open("sqlite", otherPath+"?mode=rw")
+		otherDB, _ := sql.Open("sqlite", otherPath+"?mode=rwc")
 		require.NoError(t, exec0(otherDB, ctx, "CREATE TABLE t(x INTEGER)"))
 		require.NoError(t, exec0(otherDB, ctx, "INSERT INTO t VALUES (42)"))
 		otherDB.Close()
@@ -263,7 +263,7 @@ func TestDriver_Attach_CrossDBInsertSelect(t *testing.T) {
 	dir := t.TempDir()
 	otherPath := filepath.Join(dir, "other.db")
 	{
-		otherDB, _ := sql.Open("sqlite", otherPath+"?mode=rw")
+		otherDB, _ := sql.Open("sqlite", otherPath+"?mode=rwc")
 		require.NoError(t, exec0(otherDB, ctx, "CREATE TABLE t(x INTEGER, y TEXT)"))
 		require.NoError(t, exec0(otherDB, ctx, "INSERT INTO t VALUES (1, 'one')"))
 		require.NoError(t, exec0(otherDB, ctx, "INSERT INTO t VALUES (2, 'two')"))

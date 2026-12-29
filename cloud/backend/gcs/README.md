@@ -13,7 +13,7 @@ b, err := gcs.New(gcs.Config{
 `database/sql` DSN：
 
 ```text
-gcs://<bucket>/<key-prefix>?db=app.db&mode=rw&access_token=<oauth-token>
+gcs://<bucket>/<key-prefix>?db=app.db&mode=rwc&access_token=<oauth-token>
 ```
 
 `access_token` 对应 `AccessTokenAuth.Token`，路径第一段之后为 `KeyPrefix`。

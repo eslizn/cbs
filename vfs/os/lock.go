@@ -34,6 +34,9 @@ func (f *File) Lock(ctx context.Context, level vfs.LockLevel) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if level > vfs.ExclusiveLock {
+		return vfs.ErrInvalidLockTrans
+	}
 
 	f.lockMu.Lock()
 	defer f.lockMu.Unlock()
@@ -43,11 +46,9 @@ func (f *File) Lock(ctx context.Context, level vfs.LockLevel) error {
 		// frequently re-Lock at the same level).
 		return nil
 	}
-	// Only allow strict upgrades along the chain.
+	// Only allow strict upgrades along the chain (or direct jump from NoLock).
 	if level > f.lockLevel+1 && f.lockLevel != vfs.NoLock {
-		if !(f.lockLevel == vfs.NoLock && level == vfs.SharedLock) {
-			return vfs.ErrInvalidLockTrans
-		}
+		return vfs.ErrInvalidLockTrans
 	}
 	f.writeMu.Lock()
 	defer f.writeMu.Unlock()
@@ -59,12 +60,15 @@ func (f *File) Lock(ctx context.Context, level vfs.LockLevel) error {
 }
 
 // Unlock downgrades the lock to level. level must be ≤ current level.
-// Unlock ignores context cancellation so deferred cleanup reliably releases
-// held locks even after a request times out, and is a no-op when already at
-// the target level.
+// Unlock ignores context cancellation and writer-fd cancellation (f.closed
+// before Close's f.cleaned) so deferred cleanup reliably releases held locks
+// even after a request times out, and is a no-op when already at the target.
 func (f *File) Unlock(_ context.Context, level vfs.LockLevel) error {
-	if f.closed.Load() {
+	if f.cleaned.Load() {
 		return vfs.ErrFileClosed
+	}
+	if level > vfs.ExclusiveLock {
+		return vfs.ErrInvalidLockTrans
 	}
 
 	f.lockMu.Lock()

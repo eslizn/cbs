@@ -719,8 +719,27 @@ func (s *Sort) Close(ctx context.Context) error {
 
 // encodeRowForSort serialises a Row for storage in the external sorter.
 func encodeRowForSort(r *Row) []byte {
-	vals := append(append([]format.Value(nil), r.Values...),
-		format.Value{Kind: format.ValueInt, Int: r.RowID})
+	hasSubtype := false
+	for _, v := range r.Values {
+		if v.Subtype != 0 {
+			hasSubtype = true
+			break
+		}
+	}
+	extra := 1
+	if hasSubtype {
+		extra = 2
+	}
+	vals := make([]format.Value, len(r.Values)+extra)
+	copy(vals, r.Values)
+	vals[len(r.Values)] = format.Value{Kind: format.ValueInt, Int: r.RowID}
+	if hasSubtype {
+		subtypes := make([]byte, len(r.Values))
+		for i, v := range r.Values {
+			subtypes[i] = v.Subtype
+		}
+		vals[len(r.Values)+1] = format.Value{Kind: format.ValueBlob, Bytes: subtypes}
+	}
 	return format.EncodeRecord(vals)
 }
 
@@ -731,7 +750,14 @@ func decodeRowFromSort(data []byte) (*Row, error) {
 		return nil, err
 	}
 	row := &Row{Values: rec.Values}
-	if n := len(rec.Values); n > 0 {
+	if n := len(rec.Values); n >= 2 && rec.Values[n-1].Kind == format.ValueBlob {
+		subtypes := rec.Values[n-1].Bytes
+		row.RowID = rec.Values[n-2].Int
+		row.Values = rec.Values[:n-2]
+		for i := 0; i < len(row.Values) && i < len(subtypes); i++ {
+			row.Values[i].Subtype = subtypes[i]
+		}
+	} else if n > 0 {
 		row.RowID = rec.Values[n-1].Int
 		row.Values = rec.Values[:n-1]
 	}

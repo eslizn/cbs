@@ -134,7 +134,8 @@ func (r *run) peek() (Entry, error) {
 		return r.diskCur, nil
 	}
 	if r.cursor != nil {
-		return decodeSpilledEntry(r.cursor.Payload())
+		raw := append([]byte(nil), r.cursor.Payload()...)
+		return decodeSpilledEntry(raw)
 	}
 	return r.entries[r.pos], nil
 }
@@ -187,6 +188,12 @@ func decodeSpilledEntry(raw []byte) (Entry, error) {
 	}
 	key := rec.Values[1 : 1+keyCount]
 	payload := rec.Values[1+keyCount]
+	if len(rec.Values) > 2+keyCount && rec.Values[2+keyCount].Kind == format.ValueBlob {
+		subtypes := rec.Values[2+keyCount].Bytes
+		for i := 0; i < len(key) && i < len(subtypes); i++ {
+			key[i].Subtype = subtypes[i]
+		}
+	}
 	return Entry{Key: key, Payload: payload.Bytes}, nil
 }
 
@@ -518,6 +525,7 @@ func (s *Sorter) spill(ctx context.Context) error {
 	spillOK = true
 	s.runs = append(s.runs, &run{cursor: cur, rootPgno: rootPgno})
 
+	clear(s.entries)
 	s.entries = s.entries[:0]
 	s.memUsed = 0
 	return nil
@@ -555,6 +563,7 @@ func (s *Sorter) spillDisk(ctx context.Context) error {
 		return err
 	}
 	s.runs = append(s.runs, r)
+	clear(s.entries)
 	s.entries = s.entries[:0]
 	s.memUsed = 0
 	return nil
@@ -563,12 +572,30 @@ func (s *Sorter) spillDisk(ctx context.Context) error {
 // encodeEntry serialises an Entry as a Record for storage in a temp B-Tree.
 // Layout: [keyCount:Int, key[0], key[1], ..., payload:Blob]
 func encodeEntry(e Entry) []byte {
-	vals := make([]format.Value, 2+len(e.Key))
+	hasSubtype := false
+	for _, k := range e.Key {
+		if k.Subtype != 0 {
+			hasSubtype = true
+			break
+		}
+	}
+	extra := 2
+	if hasSubtype {
+		extra = 3
+	}
+	vals := make([]format.Value, extra+len(e.Key))
 	vals[0] = format.Value{Kind: format.ValueInt, Int: int64(len(e.Key))}
 	for i, k := range e.Key {
 		vals[1+i] = k
 	}
 	vals[1+len(e.Key)] = format.Value{Kind: format.ValueBlob, Bytes: e.Payload}
+	if hasSubtype {
+		subtypes := make([]byte, len(e.Key))
+		for i, k := range e.Key {
+			subtypes[i] = k.Subtype
+		}
+		vals[2+len(e.Key)] = format.Value{Kind: format.ValueBlob, Bytes: subtypes}
+	}
 	return format.EncodeRecord(vals)
 }
 
@@ -586,7 +613,10 @@ type mergeHeap struct {
 
 func (h mergeHeap) Len() int { return len(h.items) }
 func (h mergeHeap) Less(i, j int) bool {
-	return CompareKeysOrdered(h.items[i].entry.Key, h.items[j].entry.Key, h.orders) < 0
+	if c := CompareKeysOrdered(h.items[i].entry.Key, h.items[j].entry.Key, h.orders); c != 0 {
+		return c < 0
+	}
+	return h.items[i].runIdx < h.items[j].runIdx
 }
 func (h mergeHeap) Swap(i, j int) { h.items[i], h.items[j] = h.items[j], h.items[i] }
 func (h *mergeHeap) Push(x any)   { h.items = append(h.items, x.(heapItem)) }

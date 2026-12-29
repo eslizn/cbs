@@ -76,9 +76,12 @@ type AggSpec struct {
 	Distinct      bool
 	FilterEval    Eval // FILTER (WHERE <expr>) evaluation; nil when absent
 	// OrderBy holds the per-row ORDER BY key evals of an aggregate call
-	// (e.g. group_concat(x ORDER BY y)); OrderDesc parallels them.
-	OrderBy   []Eval
-	OrderDesc []bool
+	// (e.g. group_concat(x ORDER BY y), json_group_array(x ORDER BY y)).
+	OrderBy         []Eval
+	OrderDesc       []bool
+	OrderNullsFirst []bool
+	OrderNullsSet   []bool
+	OrderCollations []string
 	// JsonBlob selects the jsonb_group_* variants (blob output).
 	JsonBlob bool
 }
@@ -124,19 +127,23 @@ func (h *HashAggregate) Schema() *Schema {
 
 // aggState holds the running accumulator for one (group, aggregate) cell.
 type aggState struct {
-	count       int64
-	sumI        int64
-	sumF        float64
-	useF        bool // sum has been promoted to float
-	hasNum      bool // any non-NULL numeric value seen
-	minMax      format.Value
-	hasItem     bool
-	sb          strings.Builder // group_concat accumulator
-	firstGC     bool            // true once at least one non-NULL value has been appended
-	gcItems     []gcItem        // (value, order keys) collected when OrderBy is set
-	gcSeparator string          // separator seen so far (OrderBy path)
-	gcHasSep    bool            // separator has been initialized (OrderBy path)
-	gcOrderDesc []bool          // per-key DESC flags (OrderBy path)
+	count           int64
+	sumI            int64
+	sumF            float64
+	useF            bool // sum has been promoted to float
+	hasNum          bool // any non-NULL numeric value seen
+	minMax          format.Value
+	hasItem         bool
+	sb              strings.Builder // group_concat accumulator
+	firstGC         bool            // true once at least one non-NULL value has been appended
+	gcItems         []gcItem        // (label, value, order keys) collected when OrderBy is set
+	gcSeparator     string          // separator seen so far (OrderBy path)
+	gcHasSep        bool            // separator has been initialized (OrderBy path)
+	gcOrderInit     bool
+	gcOrderDesc     []bool
+	gcOrderNullsF   []bool
+	gcOrderNullsSet []bool
+	gcOrderColls    []string
 
 	// JSON group aggregates: json_group_array values and
 	// json_group_object label/value pairs.
@@ -147,10 +154,71 @@ type aggState struct {
 	jsonStarted bool // at least one step ran (empty input yields NULL)
 }
 
-// gcItem is one group_concat input together with its ORDER BY keys.
+// gcItem is one ordered aggregate input together with its ORDER BY keys.
 type gcItem struct {
-	val  format.Value
-	keys []format.Value
+	label format.Value
+	val   format.Value
+	keys  []format.Value
+}
+
+func (s *aggState) initOrderMeta(spec AggSpec) {
+	if s.gcOrderInit {
+		return
+	}
+	s.gcOrderInit = true
+	s.gcOrderDesc = append(s.gcOrderDesc, spec.OrderDesc...)
+	s.gcOrderNullsF = append(s.gcOrderNullsF, spec.OrderNullsFirst...)
+	s.gcOrderNullsSet = append(s.gcOrderNullsSet, spec.OrderNullsSet...)
+	s.gcOrderColls = append(s.gcOrderColls, spec.OrderCollations...)
+}
+
+func (s *aggState) sortOrderedItems() {
+	sort.SliceStable(s.gcItems, func(i, j int) bool {
+		a, b := s.gcItems[i].keys, s.gcItems[j].keys
+		for c := 0; c < len(a) && c < len(b); c++ {
+			var desc, nf, ns bool
+			var coll string
+			if c < len(s.gcOrderDesc) {
+				desc = s.gcOrderDesc[c]
+			}
+			if c < len(s.gcOrderNullsF) {
+				nf = s.gcOrderNullsF[c]
+			}
+			if c < len(s.gcOrderNullsSet) {
+				ns = s.gcOrderNullsSet[c]
+			}
+			if c < len(s.gcOrderColls) {
+				coll = s.gcOrderColls[c]
+			}
+			if cmp := compareOrderedKey(a[c], b[c], desc, nf, ns, coll); cmp != 0 {
+				return cmp < 0
+			}
+		}
+		return false
+	})
+}
+
+func compareOrderedKey(lv, rv format.Value, desc, nullsFirst, nullsSet bool, collation string) int {
+	lNull := lv.Kind == format.ValueNull
+	rNull := rv.Kind == format.ValueNull
+	if lNull && rNull {
+		return 0
+	}
+	if lNull != rNull {
+		nf := !desc
+		if nullsSet {
+			nf = nullsFirst
+		}
+		if lNull == nf {
+			return -1
+		}
+		return 1
+	}
+	cmp := compareValuesWithCollation(lv, rv, collation)
+	if desc {
+		return -cmp
+	}
+	return cmp
 }
 
 // updateNumeric folds v into a SUM/AVG accumulator. NULL is ignored.
@@ -250,9 +318,17 @@ func (s *aggState) finalize(kind AggKind) (format.Value, error) {
 			// Empty input (no-GROUP-BY mode): SQLite returns [].
 			return jsonGroupResultErr("[]", s.jsonBlob)
 		}
+		items := s.jsonItems
+		if s.gcItems != nil {
+			s.sortOrderedItems()
+			items = make([]format.Value, len(s.gcItems))
+			for i := range s.gcItems {
+				items[i] = s.gcItems[i].val
+			}
+		}
 		var sb strings.Builder
 		sb.WriteByte('[')
-		for i, item := range s.jsonItems {
+		for i, item := range items {
 			if i > 0 {
 				sb.WriteByte(',')
 			}
@@ -267,10 +343,21 @@ func (s *aggState) finalize(kind AggKind) (format.Value, error) {
 			// Empty input (no-GROUP-BY mode): SQLite returns {}.
 			return jsonGroupResultErr("{}", s.jsonBlob)
 		}
+		labels := s.jsonLabels
+		vals := s.jsonVals
+		if s.gcItems != nil {
+			s.sortOrderedItems()
+			labels = make([]format.Value, len(s.gcItems))
+			vals = make([]format.Value, len(s.gcItems))
+			for i := range s.gcItems {
+				labels[i] = s.gcItems[i].label
+				vals[i] = s.gcItems[i].val
+			}
+		}
 		var sb strings.Builder
 		sb.WriteByte('{')
 		first := true
-		for i, label := range s.jsonLabels {
+		for i, label := range labels {
 			lt, _ := sqliteValueToText(label)
 			if !first {
 				sb.WriteByte(',')
@@ -278,7 +365,7 @@ func (s *aggState) finalize(kind AggKind) (format.Value, error) {
 			first = false
 			sb.WriteString(quoteJSONString([]byte(lt)))
 			sb.WriteByte(':')
-			if err := jsonAppendSQLValue(&sb, s.jsonVals[i]); err != nil {
+			if err := jsonAppendSQLValue(&sb, vals[i]); err != nil {
 				return format.Value{}, err
 			}
 		}
@@ -289,22 +376,7 @@ func (s *aggState) finalize(kind AggKind) (format.Value, error) {
 			return format.Value{Kind: format.ValueNull}, nil
 		}
 		if s.gcItems != nil {
-			// Sort the collected items by their ORDER BY keys before
-			// concatenating (SQLite aggregate-ORDER BY semantics).
-			sort.SliceStable(s.gcItems, func(i, j int) bool {
-				a, b := s.gcItems[i].keys, s.gcItems[j].keys
-				for c := 0; c < len(a) && c < len(b); c++ {
-					cmp := compareValues(a[c], b[c])
-					if cmp == 0 {
-						continue
-					}
-					if c < len(s.gcOrderDesc) && s.gcOrderDesc[c] {
-						return cmp > 0
-					}
-					return cmp < 0
-				}
-				return false
-			})
+			s.sortOrderedItems()
 			var sb strings.Builder
 			first := true
 			for _, item := range s.gcItems {
@@ -467,7 +539,20 @@ func (h *HashAggregate) Open(ctx context.Context) error {
 				// NULL values are included as "null".
 				st.jsonBlob = spec.JsonBlob
 				st.jsonStarted = true
-				st.jsonItems = append(st.jsonItems, CloneValue(v))
+				if len(spec.OrderBy) > 0 {
+					st.initOrderMeta(spec)
+					item := gcItem{val: CloneValue(v)}
+					for _, ke := range spec.OrderBy {
+						kv, err := ke(row, h.Params)
+						if err != nil {
+							return err
+						}
+						item.keys = append(item.keys, CloneValue(kv))
+					}
+					st.gcItems = append(st.gcItems, item)
+				} else {
+					st.jsonItems = append(st.jsonItems, CloneValue(v))
+				}
 			case AggJsonGroupObject:
 				label, err := spec.ArgEval(row, h.Params)
 				if err != nil {
@@ -480,8 +565,21 @@ func (h *HashAggregate) Open(ctx context.Context) error {
 				st.jsonBlob = spec.JsonBlob
 				st.jsonStarted = true
 				if label.Kind != format.ValueNull {
-					st.jsonLabels = append(st.jsonLabels, CloneValue(label))
-					st.jsonVals = append(st.jsonVals, CloneValue(val))
+					if len(spec.OrderBy) > 0 {
+						st.initOrderMeta(spec)
+						item := gcItem{label: CloneValue(label), val: CloneValue(val)}
+						for _, ke := range spec.OrderBy {
+							kv, err := ke(row, h.Params)
+							if err != nil {
+								return err
+							}
+							item.keys = append(item.keys, CloneValue(kv))
+						}
+						st.gcItems = append(st.gcItems, item)
+					} else {
+						st.jsonLabels = append(st.jsonLabels, CloneValue(label))
+						st.jsonVals = append(st.jsonVals, CloneValue(val))
+					}
 				}
 			case AggGroupConcat:
 				v, err := spec.ArgEval(row, h.Params)
@@ -513,8 +611,8 @@ func (h *HashAggregate) Open(ctx context.Context) error {
 									st.gcSeparator = ""
 								}
 							}
-							st.gcOrderDesc = append(st.gcOrderDesc, spec.OrderDesc...)
 						}
+						st.initOrderMeta(spec)
 						item := gcItem{val: CloneValue(v)}
 						for _, ke := range spec.OrderBy {
 							kv, err := ke(row, h.Params)

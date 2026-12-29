@@ -176,4 +176,13 @@ func TestGCSBackendCRUDAndEscaping(t *testing.T) {
 	require.NoError(t, b.Delete(ctx, "del.bcv"))
 	require.NoError(t, b.DeleteIfMatch(ctx, "a+b.bcv", et2))
 	require.NoError(t, b.Delete(ctx, "a+b.bcv"))
+
+	_, err = b.Put(ctx, "nil.bcv", nil, backend.PutOptions{})
+	require.NoError(t, err)
+	_, err = b.Put(ctx, "errbody.bcv", errBodyReader{}, backend.PutOptions{})
+	require.Error(t, err)
 }
+
+type errBodyReader struct{}
+
+func (errBodyReader) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }

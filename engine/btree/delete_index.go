@@ -358,22 +358,7 @@ func freeOverflowChainIndex(ctx context.Context, tx *pager.Tx, pageSize, reserve
 	if err != nil {
 		return nil // malformed or interior cell: nothing to free
 	}
-	pgno := cell.OverflowFirstPage
-	for pgno != 0 {
-		page, err := tx.Page(ctx, pager.PageNo(pgno))
-		if err != nil {
-			return err
-		}
-		next := uint32(0)
-		if len(page) >= 4 {
-			next = uint32(page[0])<<24 | uint32(page[1])<<16 | uint32(page[2])<<8 | uint32(page[3])
-		}
-		if err := tx.Free(ctx, pager.PageNo(pgno)); err != nil {
-			return err
-		}
-		pgno = next
-	}
-	return nil
+	return freeOverflowPages(ctx, tx, cell.OverflowFirstPage)
 }
 
 // freeOverflowChainIndexInterior returns the overflow pages of the
@@ -387,22 +372,7 @@ func freeOverflowChainIndexInterior(ctx context.Context, tx *pager.Tx, pageSize,
 	if err != nil {
 		return nil // malformed cell: nothing to free
 	}
-	pgno := cell.OverflowFirstPage
-	for pgno != 0 {
-		page, err := tx.Page(ctx, pager.PageNo(pgno))
-		if err != nil {
-			return err
-		}
-		next := uint32(0)
-		if len(page) >= 4 {
-			next = uint32(page[0])<<24 | uint32(page[1])<<16 | uint32(page[2])<<8 | uint32(page[3])
-		}
-		if err := tx.Free(ctx, pager.PageNo(pgno)); err != nil {
-			return err
-		}
-		pgno = next
-	}
-	return nil
+	return freeOverflowPages(ctx, tx, cell.OverflowFirstPage)
 }
 
 // descendToLeaf walks from RootPage down to the leaf that would contain

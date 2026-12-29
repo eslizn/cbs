@@ -58,7 +58,7 @@ func TestCorpusReplayCoverage(t *testing.T) {
 				t.Fatal(err)
 			}
 			dir := t.TempDir()
-			db, err := sql.Open("sqlite", filepath.ToSlash(filepath.Join(dir, "corpus.db"))+"?mode=rw")
+			db, err := sql.Open("sqlite", filepath.ToSlash(filepath.Join(dir, "corpus.db"))+"?mode=rwc")
 			if err != nil {
 				t.Fatal(err)
 			}

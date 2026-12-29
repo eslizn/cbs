@@ -58,7 +58,7 @@ func withoutRowIDPayloadOrdinals(table *analyzer.Table, pkOrdinals []int) []int 
 	}
 	out := make([]int, 0, len(table.Columns)-len(pkOrdinals))
 	for i := range table.Columns {
-		if _, ok := isPK[i]; ok {
+		if _, ok := isPK[i]; ok || !columnIsOnDisk(table.Columns[i]) {
 			continue
 		}
 		out = append(out, i)

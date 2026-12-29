@@ -22,15 +22,22 @@ import (
 type BackendFactory func(context.Context, string, string, string, string) (backend.Backend, error)
 
 type Service struct {
-	mu         sync.Mutex
-	blockSize  int64
-	backends   BackendFactory
-	cache      *cachefile.CacheFile
-	manager    *cachefile.Manager
-	containers map[string]*containerState
-	sessions   map[uint64]*sessionState
-	httpLog    []httpLogEntry
-	nextLogID  int64
+	mu               sync.Mutex
+	blockSize        int64
+	blockSizePending bool
+	backends         BackendFactory
+	cache            *cachefile.CacheFile
+	manager          *cachefile.Manager
+	containers       map[string]*containerState
+	sessions         map[uint64]*sessionState
+	httpLog          []httpLogEntry
+	nextLogID        int64
+}
+
+func (s *Service) BlockSize() int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.blockSize
 }
 
 type httpLogEntry struct {
@@ -65,16 +72,39 @@ type sessionState struct {
 }
 
 func New(ctx context.Context, dir string, blockSize, maxCacheBytes int64, openDB cachefile.DBOpener, factory BackendFactory) (*Service, error) {
-	cf, err := cachefile.Open(ctx, dir, blockSize, openDB)
+	if blockSize < 0 {
+		return nil, errors.New("cloudsqlite daemon: block size must not be negative")
+	}
+	autoBlockSize := blockSize == 0
+	openBlockSize := blockSize
+	if autoBlockSize {
+		openBlockSize = int64(manifest.DefaultBlockSize)
+	}
+	cf, err := cachefile.Open(ctx, dir, openBlockSize, openDB)
 	if err != nil {
 		return nil, err
+	}
+	persistedBS, hasPersisted, err := cf.ConfigInt(ctx, "blocksize")
+	if err != nil {
+		cf.Close()
+		return nil, err
+	}
+	if hasPersisted && persistedBS > 0 {
+		if autoBlockSize {
+			openBlockSize = persistedBS
+			cf.SetBlockSize(openBlockSize)
+			autoBlockSize = false
+		} else if openBlockSize != persistedBS {
+			cf.Close()
+			return nil, fmt.Errorf("cloudsqlite daemon: block size %d does not match existing cache block size %d", openBlockSize, persistedBS)
+		}
 	}
 	m, err := cachefile.NewManager(cf, maxCacheBytes)
 	if err != nil {
 		cf.Close()
 		return nil, err
 	}
-	s := &Service{blockSize: blockSize, backends: factory, cache: cf, manager: m, containers: make(map[string]*containerState), sessions: make(map[uint64]*sessionState)}
+	s := &Service{blockSize: openBlockSize, backends: factory, cache: cf, manager: m, containers: make(map[string]*containerState), sessions: make(map[uint64]*sessionState)}
 	metas, err := cf.ListContainers(ctx)
 	if err != nil {
 		cf.Close()
@@ -86,8 +116,25 @@ func New(ctx context.Context, dir string, blockSize, maxCacheBytes int64, openDB
 			cf.Close()
 			return nil, fmt.Errorf("cloudsqlite daemon: restore container %q: %w", meta.Name, err)
 		}
-		s.containers[meta.Name] = &containerState{alias: meta.Name, storage: meta.Storage, account: meta.User, remote: meta.Container, manifest: man}
+		if autoBlockSize {
+			s.blockSize = int64(man.BlockSize)
+			m.ResizeBlockSize(s.blockSize)
+			autoBlockSize = false
+		}
+		st := &containerState{alias: meta.Name, storage: meta.Storage, account: meta.User, remote: meta.Container, manifest: man, secure: meta.Secure}
+		if meta.Secure {
+			st.key = make([]byte, protocol.LocalKeySize)
+			_, _ = rand.Read(st.key)
+		}
+		s.containers[meta.Name] = st
 	}
+	if !autoBlockSize && !hasPersisted {
+		if err := cf.SetConfigInt(ctx, "blocksize", s.blockSize); err != nil {
+			cf.Close()
+			return nil, err
+		}
+	}
+	s.blockSizePending = autoBlockSize && m.Empty()
 	return s, nil
 }
 
@@ -154,26 +201,30 @@ func (s *Service) attach(ctx context.Context, req protocol.AttachBody) (*protoco
 	}
 	if existing, ok := s.containers[req.Alias]; ok {
 		if req.Flags&protocol.AttachIfNot != 0 {
-			if req.Flags&protocol.AttachSecure != 0 && !existing.secure && existing.backend != nil {
-				return reply(5, "container already attached without encryption"), nil
+			if existing.storage != req.Storage || existing.remote != req.Container {
+				return reply(5, "container alias already attached to a different target"), nil
+			}
+			wantSecure := req.Flags&protocol.AttachSecure != 0
+			if wantSecure != existing.secure {
+				return reply(5, "container encryption mode mismatch"), nil
 			}
 			// ATTACH_IFNOT is also the reconnect path after daemon restart.
 			// Refresh the backend handle with the caller's current
-			// credentials; a restored container intentionally has no live
-			// credential-bearing backend object.
+			// credentials; probe before overwriting a live backend with new auth.
 			b, backendErr := s.backends(ctx, req.Storage, req.Account, req.Container, req.Auth)
 			if backendErr != nil {
 				return reply(23, backendErr.Error()), nil
 			}
-			existing.backend = b
-			existing.auth = req.Auth
-			if req.Flags&protocol.AttachSecure != 0 && !existing.secure {
-				existing.secure = true
-				existing.key = make([]byte, protocol.LocalKeySize)
-				if _, randErr := rand.Read(existing.key); randErr != nil {
-					return reply(7, randErr.Error()), nil
+			if existing.backend != nil && req.Auth != existing.auth {
+				if _, _, probeErr := s.backendReadAll(ctx, b, manifest.ManifestFile, "attach"); probeErr != nil {
+					return reply(23, probeErr.Error()), nil
+				}
+				if s.containers == nil || s.containers[req.Alias] != existing {
+					return reply(14, "container detached"), nil
 				}
 			}
+			existing.backend = b
+			existing.auth = req.Auth
 			return &protocol.Message{Type: protocol.Reply, Body: protocol.ReplyBody{BlockSize: uint32(existing.manifest.BlockSize)}}, nil
 		}
 		return reply(5, "container already attached"), nil
@@ -182,14 +233,9 @@ func (s *Service) attach(ctx context.Context, req protocol.AttachBody) (*protoco
 	if err != nil {
 		return reply(1, err.Error()), nil
 	}
-	obj, err := s.backendGet(ctx, b, manifest.ManifestFile, "attach")
+	data, etag, err := s.backendReadAll(ctx, b, manifest.ManifestFile, "attach")
 	if err != nil {
 		return reply(1, err.Error()), nil
-	}
-	data, readErr := io.ReadAll(obj.Body)
-	obj.Body.Close()
-	if readErr != nil {
-		return reply(1, readErr.Error()), nil
 	}
 	if s.containers == nil {
 		return reply(1, "service shut down"), nil
@@ -200,6 +246,14 @@ func (s *Service) attach(ctx context.Context, req protocol.AttachBody) (*protoco
 	man, err := manifest.Decode(data)
 	if err != nil {
 		return reply(11, err.Error()), nil
+	}
+	if s.blockSizePending {
+		if err := s.cache.SetConfigInt(ctx, "blocksize", int64(man.BlockSize)); err != nil {
+			return reply(10, err.Error()), nil
+		}
+		s.blockSize = int64(man.BlockSize)
+		s.manager.ResizeBlockSize(s.blockSize)
+		s.blockSizePending = false
 	}
 	if int64(man.BlockSize) != s.blockSize {
 		return reply(11, fmt.Sprintf("manifest block size %d does not match cache block size %d", man.BlockSize, s.blockSize)), nil
@@ -212,7 +266,7 @@ func (s *Service) attach(ctx context.Context, req protocol.AttachBody) (*protoco
 			return reply(7, err.Error()), nil
 		}
 	}
-	if err := s.cache.PutContainer(ctx, cachefile.ContainerMeta{Name: req.Alias, Storage: req.Storage, User: req.Account, Container: req.Container, Manifest: data, ETag: string(obj.ETag)}); err != nil {
+	if err := s.cache.PutContainer(ctx, cachefile.ContainerMeta{Name: req.Alias, Storage: req.Storage, User: req.Account, Container: req.Container, Manifest: data, ETag: string(etag), Secure: state.secure}); err != nil {
 		return reply(10, err.Error()), nil
 	}
 	s.containers[req.Alias] = state
@@ -242,10 +296,10 @@ func (s *Service) hello(id uint64, req protocol.HelloBody) (*protocol.Message, e
 	}
 	var db *manifest.DB
 	if req.Database != "" {
-		db = c.manifest.FindDBByName(req.Database)
-	}
-	if req.Database != "" && (db == nil || db.Deleted) {
-		return &protocol.Message{Type: protocol.HelloReply, Body: protocol.HelloReplyBody{ErrCode: 14, ErrMsg: "database not found"}}, nil
+		db = c.manifest.FindActiveDBByName(req.Database)
+		if db == nil {
+			return &protocol.Message{Type: protocol.HelloReply, Body: protocol.HelloReplyBody{ErrCode: 14, ErrMsg: "database not found"}}, nil
+		}
 	}
 	release(s.sessions[id])
 	s.sessions[id] = &sessionState{container: c, db: db}
@@ -264,10 +318,10 @@ func (s *Service) read(ctx context.Context, id uint64, req protocol.ReadBody) (*
 	if st == nil || st.db == nil || st.container == nil {
 		return readReply(14, "database session not open", nil), nil
 	}
-	release(st)
 	if int(req.Block) >= len(st.db.BlocksOrig) {
 		return readReply(11, "block out of range", nil), nil
 	}
+	release(st)
 	reqIdx := int(req.Block)
 	reqBlockID := st.db.BlocksOrig[reqIdx]
 	meta := cachefile.BlockMeta{Position: -1, BlockID: append([]byte(nil), reqBlockID...), Database: int64(st.db.DbID), DBPos: int64(reqIdx), DBVersion: int64(st.db.Version)}
@@ -275,17 +329,15 @@ func (s *Service) read(ctx context.Context, id uint64, req protocol.ReadBody) (*
 		if st.container.backend == nil {
 			return nil, errors.New("cloudsqlite daemon: backend authentication required")
 		}
-		obj, err := s.backendGet(ctx, st.container.backend, reqBlockID.Filename(), st.clientName)
-		if err != nil {
-			return nil, err
-		}
-		defer obj.Body.Close()
-		return io.ReadAll(obj.Body)
+		data, _, err := s.backendReadAll(ctx, st.container.backend, reqBlockID.Filename(), st.clientName)
+		return data, err
 	}
 	var lease *cachefile.Lease
 	var err error
+	var sessKey []byte
 	if st.container.secure {
-		lease, err = s.manager.EnsureSecure(ctx, meta, st.container.key, fetch)
+		sessKey = st.container.key
+		lease, err = s.manager.EnsureSecure(ctx, meta, sessKey, fetch)
 	} else {
 		lease, err = s.manager.Ensure(ctx, meta, fetch)
 	}
@@ -301,15 +353,15 @@ func (s *Service) read(ctx context.Context, id uint64, req protocol.ReadBody) (*
 		if i == reqIdx {
 			continue
 		}
-		if _, ok := s.manager.Position(blockID); ok {
-			if sibLease, err := s.manager.Acquire(ctx, blockID); err == nil {
+		if _, ok := s.manager.PositionWithKey(blockID, sessKey); ok {
+			if sibLease, err := s.manager.AcquireWithKey(ctx, blockID, sessKey); err == nil {
 				st.leases = append(st.leases, sibLease)
 			}
 		}
 	}
 	mapSlots := make([]uint32, len(st.db.BlocksOrig))
 	for i, blockID := range st.db.BlocksOrig {
-		if pos, ok := s.manager.Position(blockID); ok {
+		if pos, ok := s.manager.PositionWithKey(blockID, sessKey); ok {
 			mapSlots[i] = uint32(pos + 1)
 		}
 	}
@@ -328,11 +380,7 @@ func (s *Service) pass(ctx context.Context, id uint64, req protocol.PassBody) (*
 	if err != nil {
 		return &protocol.Message{Type: protocol.PassReply, Body: protocol.PassReplyBody{ErrCode: 23, ErrMsg: err.Error()}}, nil
 	}
-	obj, err := s.backendGet(ctx, b, manifest.ManifestFile, st.clientName)
-	if err == nil {
-		obj.Body.Close()
-	}
-	if err != nil {
+	if _, _, err := s.backendReadAll(ctx, b, manifest.ManifestFile, st.clientName); err != nil {
 		return &protocol.Message{Type: protocol.PassReply, Body: protocol.PassReplyBody{ErrCode: 23, ErrMsg: err.Error()}}, nil
 	}
 	if s.sessions == nil || s.sessions[id] != st {
@@ -362,12 +410,7 @@ func (s *Service) command(ctx context.Context, id uint64, req protocol.CommandBo
 		if err != nil {
 			return reply(23, err.Error()), nil
 		}
-		obj, err := s.backendGet(ctx, b, manifest.ManifestFile, st.clientName)
-		if err != nil {
-			return reply(10, err.Error()), nil
-		}
-		data, err := io.ReadAll(obj.Body)
-		obj.Body.Close()
+		data, etag, err := s.backendReadAll(ctx, b, manifest.ManifestFile, st.clientName)
 		if err != nil {
 			return reply(10, err.Error()), nil
 		}
@@ -381,7 +424,7 @@ func (s *Service) command(ctx context.Context, id uint64, req protocol.CommandBo
 		if int64(man.BlockSize) != s.blockSize {
 			return reply(11, fmt.Sprintf("manifest block size %d does not match cache block size %d", man.BlockSize, s.blockSize)), nil
 		}
-		if err := s.cache.PutContainer(ctx, cachefile.ContainerMeta{Name: st.container.alias, Storage: st.container.storage, User: st.container.account, Container: st.container.remote, Manifest: data, ETag: string(obj.ETag)}); err != nil {
+		if err := s.cache.PutContainer(ctx, cachefile.ContainerMeta{Name: st.container.alias, Storage: st.container.storage, User: st.container.account, Container: st.container.remote, Manifest: data, ETag: string(etag), Secure: st.container.secure}); err != nil {
 			return reply(10, err.Error()), nil
 		}
 		st.container.backend = b
@@ -389,11 +432,7 @@ func (s *Service) command(ctx context.Context, id uint64, req protocol.CommandBo
 		st.container.manifest = man
 		for _, sess := range s.sessions {
 			if sess.container == st.container && sess.db != nil {
-				db := man.FindDBByName(sess.db.Name)
-				if db != nil && db.Deleted {
-					db = nil
-				}
-				sess.db = db
+				sess.db = man.FindActiveDBByName(sess.db.Name)
 				sess.prefetchNext = 0
 			}
 		}
@@ -415,7 +454,8 @@ func (s *Service) prefetch(ctx context.Context, id uint64, req protocol.Prefetch
 	if limit <= 0 {
 		return &protocol.Message{Type: protocol.PrefetchReply, Body: protocol.PrefetchReplyBody{}}, nil
 	}
-	blocks := st.db.BlocksOrig
+	origDB := st.db
+	blocks := origDB.BlocksOrig
 	if st.prefetchNext >= len(blocks) {
 		return &protocol.Message{Type: protocol.PrefetchReply, Body: protocol.PrefetchReplyBody{ErrCode: protocol.SQLiteDone}}, nil
 	}
@@ -425,17 +465,13 @@ func (s *Service) prefetch(ctx context.Context, id uint64, req protocol.Prefetch
 	}
 	for i := st.prefetchNext; i < end; i++ {
 		blockID := blocks[i]
-		meta := cachefile.BlockMeta{Position: -1, BlockID: append([]byte(nil), blockID...), Database: int64(st.db.DbID), DBPos: int64(i), DBVersion: int64(st.db.Version)}
+		meta := cachefile.BlockMeta{Position: -1, BlockID: append([]byte(nil), blockID...), Database: int64(origDB.DbID), DBPos: int64(i), DBVersion: int64(origDB.Version)}
 		fetch := func(ctx context.Context) ([]byte, error) {
 			if st.container.backend == nil {
 				return nil, errors.New("cloudsqlite daemon: backend authentication required")
 			}
-			obj, err := s.backendGet(ctx, st.container.backend, blockID.Filename(), st.clientName)
-			if err != nil {
-				return nil, err
-			}
-			defer obj.Body.Close()
-			return io.ReadAll(obj.Body)
+			data, _, err := s.backendReadAll(ctx, st.container.backend, blockID.Filename(), st.clientName)
+			return data, err
 		}
 		var lease *cachefile.Lease
 		var err error
@@ -450,6 +486,9 @@ func (s *Service) prefetch(ctx context.Context, id uint64, req protocol.Prefetch
 		lease.Release()
 		if s.sessions == nil || s.sessions[id] != st || st.db == nil {
 			return &protocol.Message{Type: protocol.PrefetchReply, Body: protocol.PrefetchReplyBody{ErrCode: 14, ErrMsg: "database session closed"}}, nil
+		}
+		if st.db != origDB {
+			return &protocol.Message{Type: protocol.PrefetchReply, Body: protocol.PrefetchReplyBody{}}, nil
 		}
 	}
 	st.prefetchNext = end
@@ -487,6 +526,10 @@ func (s *Service) vtabData(req protocol.VTabBody) ([]byte, error) {
 			if req.Container != "" && req.Container != c.alias {
 				continue
 			}
+			var ckey []byte
+			if c.secure {
+				ckey = c.key
+			}
 			for i := range c.manifest.DBs {
 				db := &c.manifest.DBs[i]
 				if req.Database != "" && req.Database != db.Name {
@@ -494,7 +537,7 @@ func (s *Service) vtabData(req protocol.VTabBody) ([]byte, error) {
 				}
 				nCache := uint32(0)
 				for _, id := range db.BlocksOrig {
-					if _, ok := s.manager.Position(id); ok {
+					if _, ok := s.manager.PositionWithKey(id, ckey); ok {
 						nCache++
 					}
 				}
@@ -520,6 +563,10 @@ func (s *Service) vtabData(req protocol.VTabBody) ([]byte, error) {
 			if req.Container != "" && req.Container != c.alias {
 				continue
 			}
+			var ckey []byte
+			if c.secure {
+				ckey = c.key
+			}
 			for i := range c.manifest.DBs {
 				db := &c.manifest.DBs[i]
 				if req.Database != "" && req.Database != db.Name {
@@ -527,7 +574,7 @@ func (s *Service) vtabData(req protocol.VTabBody) ([]byte, error) {
 				}
 				for blockNo, id := range db.BlocksOrig {
 					cached := uint32(0)
-					if _, ok := s.manager.Position(id); ok {
+					if _, ok := s.manager.PositionWithKey(id, ckey); ok {
 						cached = 1
 					}
 					b.str(c.alias)
@@ -579,16 +626,24 @@ func sqliteTimestamp(t time.Time) int64 {
 	return julianUnixEpochMs + t.UnixMilli()
 }
 
-func (s *Service) backendGet(ctx context.Context, b backend.Backend, key, clientName string) (*backend.Object, error) {
+func (s *Service) backendReadAll(ctx context.Context, b backend.Backend, key, clientName string) ([]byte, backend.ETag, error) {
 	// Handle holds s.mu when calling this helper. Release it while the
-	// backend performs network I/O so another client can make progress. The
-	// lock is reacquired before recording the request log.
+	// backend performs network I/O and body streaming so other sessions
+	// can make progress concurrently.
 	s.mu.Unlock()
 	start := time.Now()
 	obj, err := b.Get(ctx, key)
+	var data []byte
+	var etag backend.ETag
+	if err == nil {
+		etag = obj.ETag
+		data, err = io.ReadAll(obj.Body)
+		_ = obj.Body.Close()
+	}
+	end := time.Now()
 	s.mu.Lock()
 	s.nextLogID++
-	entry := httpLogEntry{id: s.nextLogID, start: start, end: time.Now(), method: "GET", client: clientName, uri: key}
+	entry := httpLogEntry{id: s.nextLogID, start: start, end: end, method: "GET", client: clientName, uri: key}
 	if err == nil {
 		entry.httpcode = 200
 	} else if errors.Is(err, backend.ErrNotFound) {
@@ -600,7 +655,7 @@ func (s *Service) backendGet(ctx context.Context, b backend.Backend, key, client
 	if len(s.httpLog) > 4096 {
 		s.httpLog = s.httpLog[len(s.httpLog)-4096:]
 	}
-	return obj, err
+	return data, etag, err
 }
 
 func (s *Service) dbClientCounts(alias, database string) (clients, readers int) {

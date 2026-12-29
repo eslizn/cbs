@@ -214,3 +214,68 @@ func TestSorter_ErrorPaths(t *testing.T) {
 		t.Fatal("Insert after Sort must fail")
 	}
 }
+
+func TestSorter_SpillStabilityAndSubtype(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		name string
+		new  func(t *testing.T) *sorter.Sorter
+	}{
+		{"btree", func(t *testing.T) *sorter.Sorter { return sorter.New(newSorterTx(t), 4096, 0, 128) }},
+		{"disk", func(t *testing.T) *sorter.Sorter { return sorter.NewDisk(128) }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := tc.new(t)
+			s.SetKeyOrders([]sorter.KeyOrder{{Collation: "NOCASE"}, {}})
+			var entries []sorter.Entry
+			keys := []string{"A", "a", "B", "b"}
+			for i := 0; i < 60; i++ {
+				kText := keys[i%len(keys)]
+				sub := byte(0)
+				if i%3 == 0 {
+					sub = format.JSONSubtype
+				}
+				entries = append(entries, sorter.Entry{
+					Key: []format.Value{
+						{Kind: format.ValueText, Bytes: []byte(kText), Subtype: sub},
+						{Kind: format.ValueText, Bytes: []byte(`{"k":1}`), Subtype: sub},
+					},
+					Payload: []byte{byte(i)},
+				})
+			}
+			got := collectSorter(t, s, entries)
+			if len(got) != len(entries) {
+				t.Fatalf("got %d entries, want %d", len(got), len(entries))
+			}
+			// Verify equal-key groups keep original insertion order (stable tie-break by runIdx)
+			// and Subtype survives spill round-trip.
+			var prevGroup int
+			var prevIdx = -1
+			for _, g := range got {
+				idx := int(g.Payload[0])
+				var grp int
+				switch string(g.Key[0].Bytes) {
+				case "A", "a":
+					grp = 0
+				case "B", "b":
+					grp = 1
+				}
+				if grp < prevGroup || (grp == prevGroup && idx <= prevIdx) {
+					t.Fatalf("stability broken: prev=(grp=%d,idx=%d) cur=(grp=%d,idx=%d)", prevGroup, prevIdx, grp, idx)
+				}
+				prevGroup, prevIdx = grp, idx
+				wantSub := byte(0)
+				if idx%3 == 0 {
+					wantSub = format.JSONSubtype
+				}
+				if g.Key[0].Subtype != wantSub || g.Key[1].Subtype != wantSub {
+					t.Fatalf("idx %d subtypes = (%d,%d), want %d", idx, g.Key[0].Subtype, g.Key[1].Subtype, wantSub)
+				}
+			}
+			if err := s.Close(ctx); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+		})
+	}
+}

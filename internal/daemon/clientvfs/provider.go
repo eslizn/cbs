@@ -105,10 +105,12 @@ func (p *Provider) GetBlock(ctx context.Context, id manifest.BlockID, _ bool) (c
 	if p.slots[index] == 0 {
 		reply, err := p.client.Read(ctx, uint32(index), append([]uint32(nil), p.mru...), p.auth)
 		if err != nil {
+			clear(p.slots)
 			p.mu.Unlock()
 			return nil, err
 		}
 		if len(reply.Blocks) != len(p.blocks) {
+			clear(p.slots)
 			p.mu.Unlock()
 			return nil, errors.New("cloudsqlite clientvfs: READ_REPLY map length mismatch")
 		}

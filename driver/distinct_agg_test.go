@@ -134,7 +134,7 @@ func TestInterop_M4_9_DistinctAggDiff(t *testing.T) {
 	}
 	dir := t.TempDir()
 	path := filepath.Join(dir, "distinct.db")
-	dsn := path + "?mode=rw"
+	dsn := path + "?mode=rwc"
 	db, err := sql.Open("sqlite", dsn)
 	require.NoError(t, err)
 	defer db.Close()

@@ -13,6 +13,7 @@ import (
 type MergeJoin struct {
 	Left, Right       Iterator
 	LeftKey, RightKey int
+	KeyAffinity       valuecmp.Affinity
 	schema            *Schema
 
 	left, right *Row
@@ -27,6 +28,10 @@ func NewMergeJoin(left, right Iterator, leftKey, rightKey int) *MergeJoin {
 	names := append([]string(nil), left.Schema().Names...)
 	names = append(names, right.Schema().Names...)
 	return &MergeJoin{Left: left, Right: right, LeftKey: leftKey, RightKey: rightKey, schema: &Schema{Names: names}}
+}
+
+func (m *MergeJoin) SetKeyAffinity(aff valuecmp.Affinity) {
+	m.KeyAffinity = aff
 }
 
 func (m *MergeJoin) Schema() *Schema { return m.schema }
@@ -141,4 +146,10 @@ func (m *MergeJoin) Next(ctx context.Context) (*Row, error) {
 	}
 }
 
-func (m *MergeJoin) keyCompare(left, right format.Value) int { return valuecmp.Compare(left, right) }
+func (m *MergeJoin) keyCompare(left, right format.Value) int {
+	if m.KeyAffinity != valuecmp.AffinityNone && m.KeyAffinity != valuecmp.AffinityBlob {
+		left = valuecmp.ApplyAffinity(left, m.KeyAffinity)
+		right = valuecmp.ApplyAffinity(right, m.KeyAffinity)
+	}
+	return valuecmp.Compare(left, right)
+}

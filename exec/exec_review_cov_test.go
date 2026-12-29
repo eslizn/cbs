@@ -236,7 +236,7 @@ func TestExecReviewSmallFilesCoverage(t *testing.T) {
 			format.Value{Kind: format.ValueInt, Int: 3},
 		)
 		require.NoError(t, err)
-		require.Equal(t, `[1,2]`, string(v.Bytes))
+		require.Equal(t, `[1,2,{"a":3}]`, string(v.Bytes))
 
 		v, err = evalCall("JSON_PATCH",
 			format.Value{Kind: format.ValueText, Bytes: []byte(`{"a":1}`)},
@@ -380,7 +380,9 @@ func TestExecReviewSmallFilesCoverage(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, (&btree.IndexInserter{Tx: tx, RootPage: wrRoot, PageSize: 4096, KeySpecs: withoutRowIDKeySpecs(wrTbl)}).Insert(ctx, rec1))
 		for _, idx := range wrTbl.Indexes {
-			require.NoError(t, (&btree.IndexInserter{Tx: tx, RootPage: pager.PageNo(idx.RootPage), PageSize: 4096, Unique: true, UniqueCols: 1, KeySpecs: indexKeySpecs(wrTbl, idx)}).Insert(ctx, buildIndexKeyRecord(wrTbl, idx, row1, 0)))
+			keyRec, err := buildIndexKeyRecord(wrTbl, idx, row1, 0, nil)
+			require.NoError(t, err)
+			require.NoError(t, (&btree.IndexInserter{Tx: tx, RootPage: pager.PageNo(idx.RootPage), PageSize: 4096, Unique: true, UniqueCols: 1, KeySpecs: indexKeySpecs(wrTbl, idx)}).Insert(ctx, keyRec))
 		}
 		// Conflicting on BOTH u1 and u2 against the SAME existing PK [1] -> dedup loop L196-198!
 		row2 := []format.Value{
@@ -1595,7 +1597,7 @@ func TestExecReviewCov_UniqueConflictResetIndexAndWindowEdges(t *testing.T) {
 	brPB, err := format.NewLeafPage(format.LeafTable, badRowBuf, uint32(badRowPg))
 	require.NoError(t, err)
 	require.NoError(t, brPB.InsertLeafCell(0, format.EncodeTableLeafCell(1, 2, []byte{0xFF, 0xFF}, 0).Bytes))
-	require.Error(t, (&AlterTableExec{Tx: txA}).visitRowsRowid(ctx, &analyzer.Table{Name: "bad_row", RootPage: uint32(badRowPg), Columns: stTbl.Columns}, func([]format.Value) error { return nil }))
+	require.Error(t, (&AlterTableExec{Tx: txA}).visitRowsRowid(ctx, &analyzer.Table{Name: "bad_row", RootPage: uint32(badRowPg), Columns: stTbl.Columns}, func(int64, []format.Value) error { return nil }))
 
 	// ForeignKeyViolations: missing FK column (fk.go:296-297) and missing parent table (fk.go:309).
 	stTbl.Constraints = []*analyzer.TableConstraint{

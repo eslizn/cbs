@@ -101,7 +101,7 @@ func CheckIntegrity(ctx context.Context, pg pager.Pager, hdr *format.DBHeader, c
 								break
 							}
 						} else {
-							recordExpectedIndexKeys(tbl, rowVals, 0, eval, expectedKeys, expectedCounts)
+							recordExpectedIndexKeys(tbl, rowVals, 0, eval, expectedKeys, expectedCounts, addProblem)
 						}
 					}
 					if err := cur.Next(ctx); err != nil {
@@ -139,7 +139,7 @@ func CheckIntegrity(ctx context.Context, pg pager.Pager, hdr *format.DBHeader, c
 								break
 							}
 						} else {
-							recordExpectedIndexKeys(tbl, row.Values, rid, eval, expectedKeys, expectedCounts)
+							recordExpectedIndexKeys(tbl, row.Values, rid, eval, expectedKeys, expectedCounts, addProblem)
 						}
 					}
 					if err := cur.Next(ctx); err != nil {
@@ -261,7 +261,7 @@ func checkTableTree(ctx context.Context, pg pager.Pager, root pager.PageNo, name
 	}
 }
 
-func recordExpectedIndexKeys(tbl *analyzer.Table, rowVals []format.Value, rowID int64, eval *EvalContext, expectedKeys []map[string]int, expectedCounts []int) {
+func recordExpectedIndexKeys(tbl *analyzer.Table, rowVals []format.Value, rowID int64, eval *EvalContext, expectedKeys []map[string]int, expectedCounts []int, addProblem func(string) bool) {
 	for i, idx := range tbl.Indexes {
 		if idx.RootPage == 0 {
 			continue
@@ -270,7 +270,11 @@ func recordExpectedIndexKeys(tbl *analyzer.Table, rowVals []format.Value, rowID 
 		if err != nil || !includes {
 			continue
 		}
-		keyBytes := buildIndexKeyRecord(tbl, idx, rowVals, rowID)
+		keyBytes, err := buildIndexKeyRecord(tbl, idx, rowVals, rowID, eval)
+		if err != nil {
+			addProblem(fmt.Sprintf("index %s key evaluation failed on table %s row %d: %v", idx.Name, tbl.Name, rowID, err))
+			continue
+		}
 		expectedKeys[i][string(keyBytes)]++
 		expectedCounts[i]++
 	}

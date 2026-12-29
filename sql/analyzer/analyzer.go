@@ -645,6 +645,7 @@ type Analyzed struct {
 	UnionMembers    []*Analyzed
 	UnionOps        []string
 	UnionAffinities []Affinity // per-column affinities from the first member
+	UnionCollations []string   // per-column collations from the first member
 	// UnionOrderSlots holds the resolved output-column slot for each
 	// compound ORDER BY term (ordinals, names or matching result exprs).
 	UnionOrderSlots []int
@@ -704,12 +705,12 @@ type resolveContext struct {
 	fromSources map[ast.FromItem][]int
 
 	// joinCols maps a USING/NATURAL join column name (lowercase) to the
-	// coalesced output slot: the preserved side's slot. joinColOrder is
-	// the ordered common-column list for star projection. joinColBySource
-	// records which sources participate in coalescing for a name, so
-	// qualified references to either side also resolve to the coalesced
-	// value (SQLite semantics).
+	// coalesced output slot: the preserved side's slot (plus optional
+	// fallback slots for FULL JOIN). joinColOrder is the ordered common-column
+	// list for star projection. joinColBySource records which sources
+	// participate in star-projection deduplication for a name.
 	joinCols        map[string]resolvedJoinCol
+	subtreeJoinCols map[ast.FromItem]map[string]resolvedJoinCol
 	joinColOrder    []string
 	joinColBySource map[int]map[string]bool
 
@@ -730,6 +731,7 @@ type resolvedJoinCol struct {
 	TableIndex int
 	ColIndex   int
 	SlotIndex  int
+	AltSlots   []int
 }
 
 // single returns the single source if there's exactly one; otherwise nil.
@@ -830,6 +832,7 @@ func AnalyzeOuter(s *ast.SelectStmt, cat *Catalog, outer *OuterScope) (*Analyzed
 						Name:       col.Name,
 						Affinity:   uint8(col.Affinity),
 						Collation:  col.Collation,
+						AltSlots:   jc.AltSlots,
 					},
 				}
 				out.OutputCols = append(out.OutputCols, ast.ResultCol{Expr: cr})
@@ -1121,6 +1124,7 @@ func analyzeCompoundOuter(u *ast.UnionStmt, cat *Catalog, outer *OuterScope) (*A
 	}
 	out.OutputNames = append(out.OutputNames, out.UnionMembers[0].OutputNames...)
 	out.UnionAffinities = OutputAffinities(out.UnionMembers[0])
+	out.UnionCollations = OutputCollations(out.UnionMembers[0])
 	// Resolve compound ORDER BY terms against the first member's result
 	// columns (SQLite: ordinals, output names, or expressions matching a
 	// result expression of the first select).
@@ -1267,14 +1271,65 @@ func resolveWindowSpec(over *ast.OverClause, rc *resolveContext) (*ast.OverClaus
 }
 
 // OutputAffinities derives the per-column affinity of an analyzed
-// SELECT's result, used for compound row comparisons and CTE column
-// typing (SQLite: the first member's affinities drive compound compares).
+// SELECT's result, used for compound row comparisons and CTE/view/subquery
+// column typing (SQLite: the first member's affinities drive compounds).
 func OutputAffinities(a *Analyzed) []Affinity {
+	if len(a.UnionMembers) > 0 {
+		return OutputAffinities(a.UnionMembers[0])
+	}
 	affs := make([]Affinity, len(a.OutputCols))
 	for i, rc := range a.OutputCols {
 		affs[i] = exprAffinity(rc.Expr)
 	}
 	return affs
+}
+
+// ColumnAffinities derives the SQLite expression affinity (sqlite3ExprAffinity)
+// of an analyzed query's output columns: column references inherit their table
+// column's affinity and CAST(x AS T) carries T's affinity, while bare literals
+// and general expressions have AffinityNone.
+func ColumnAffinities(a *Analyzed) []Affinity {
+	if len(a.UnionMembers) > 0 {
+		return ColumnAffinities(a.UnionMembers[0])
+	}
+	affs := make([]Affinity, len(a.OutputCols))
+	for i, rc := range a.OutputCols {
+		affs[i] = exprColumnAffinity(rc.Expr)
+	}
+	return affs
+}
+
+func exprColumnAffinity(e ast.Expr) Affinity {
+	switch v := e.(type) {
+	case *ast.ColumnRef:
+		if v.Resolved != nil {
+			return Affinity(v.Resolved.Affinity)
+		}
+	case *ast.CollateExpr:
+		return exprColumnAffinity(v.Expr)
+	case *ast.ParenExpr:
+		return exprColumnAffinity(v.Expr)
+	case *ast.FuncCall:
+		if strings.EqualFold(v.Name, "CAST") && len(v.Args) == 2 {
+			if lit, ok := v.Args[1].(*ast.Literal); ok {
+				return AffinityForDeclType(lit.Str)
+			}
+		}
+	}
+	return AffinityNone
+}
+
+// OutputCollations derives the per-column collation sequence of an analyzed
+// SELECT's result (empty string means BINARY).
+func OutputCollations(a *Analyzed) []string {
+	if len(a.UnionMembers) > 0 {
+		return OutputCollations(a.UnionMembers[0])
+	}
+	colls := make([]string, len(a.OutputCols))
+	for i, rc := range a.OutputCols {
+		colls[i] = exprCollation(rc.Expr)
+	}
+	return colls
 }
 
 func exprAffinity(e ast.Expr) Affinity {
@@ -1302,6 +1357,24 @@ func exprAffinity(e ast.Expr) Affinity {
 		return exprAffinity(v.Expr)
 	}
 	return AffinityNone
+}
+
+func exprCollation(e ast.Expr) string {
+	switch v := e.(type) {
+	case *ast.CollateExpr:
+		return v.Name
+	case *ast.ColumnRef:
+		if v.Resolved != nil {
+			return v.Resolved.Collation
+		}
+	case *ast.ParenExpr:
+		return exprCollation(v.Expr)
+	case *ast.FuncCall:
+		if strings.EqualFold(v.Name, "NULLIF") && len(v.Args) >= 1 {
+			return exprCollation(v.Args[0])
+		}
+	}
+	return ""
 }
 
 // ProcessWithClause pre-processes WITH CTE definitions and returns the
@@ -1486,17 +1559,16 @@ func processWithClause(w *ast.WithClause, cat *Catalog) (*Catalog, error) {
 		if !recursive {
 			// SQLite accepts a self-referencing UNION / UNION ALL compound CTE
 			// even without the RECURSIVE keyword and treats it as recursive.
-			if u, ok := cte.Query.(*ast.UnionStmt); ok && queryReferencesTable(u, cte.Name) {
-				members, ops := u.Members()
-				if len(ops) > 0 && (ops[0] == "UNION" || ops[0] == "UNION ALL") {
-					cte.Query = members[0]
-					cte.RecursiveQuery = u.TrimFirstMember()
-					cte.RecursiveAll = ops[0] == "UNION ALL"
+			if u, ok := cte.Query.(*ast.UnionStmt); ok {
+				if anchor, rec, all, splitOK := u.SplitRecursiveCTE(cte.Name); splitOK {
+					cte.Query = anchor
+					cte.RecursiveQuery = rec
+					cte.RecursiveAll = all
 					recursive = true
 				}
 			}
 		}
-		if recursive && queryReferencesTable(cte.Query, cte.Name) {
+		if (w.Recursive || recursive) && queryReferencesTable(cte.Query, cte.Name) {
 			return nil, fmt.Errorf("%w: circular reference: %s", ErrAnalyze, cte.Name)
 		}
 		// Compute expanded cursor cost before analyzing to stop exponential
@@ -1517,16 +1589,21 @@ func processWithClause(w *ast.WithClause, cat *Catalog) (*Catalog, error) {
 			return nil, fmt.Errorf("analyzing CTE %q: %w", cte.Name, err)
 		}
 		// Build a catalog.Table from the output columns. The anchor's
-		// column affinities carry over (SQLite types CTE columns from
-		// the anchor).
-		anchorAffs := OutputAffinities(subAnalyzed)
+		// column affinities and collations carry over (SQLite types CTE
+		// columns from the anchor).
+		anchorAffs := ColumnAffinities(subAnalyzed)
+		anchorColls := OutputCollations(subAnalyzed)
 		cols := make([]Column, len(subAnalyzed.OutputNames))
 		for j, name := range subAnalyzed.OutputNames {
 			aff := AffinityNone
 			if j < len(anchorAffs) {
 				aff = anchorAffs[j]
 			}
-			cols[j] = Column{Name: name, Affinity: aff}
+			var coll string
+			if j < len(anchorColls) {
+				coll = anchorColls[j]
+			}
+			cols[j] = Column{Name: name, Affinity: aff, Collation: coll}
 		}
 		// If explicit column aliases were given, use them (and must match count).
 		if len(cte.Columns) > 0 {
@@ -1535,7 +1612,7 @@ func processWithClause(w *ast.WithClause, cat *Catalog) (*Catalog, error) {
 					ErrAnalyze, cte.Name, len(cte.Columns), len(subAnalyzed.OutputNames))
 			}
 			for j, name := range cte.Columns {
-				cols[j] = Column{Name: name, Affinity: cols[j].Affinity}
+				cols[j].Name = name
 			}
 		}
 		cteTable := &Table{
@@ -1555,7 +1632,29 @@ func processWithClause(w *ast.WithClause, cat *Catalog) (*Catalog, error) {
 		cteCat.AddTable(cteTable)
 		// Analyze the recursive half against the catalog including self.
 		if cte.RecursiveQuery != nil {
-			recAnalyzed, err := AnalyzeQuery(cte.RecursiveQuery, cteCat)
+			var recAnalyzed *Analyzed
+			if recU, ok := cte.RecursiveQuery.(*ast.UnionStmt); ok && len(recU.OrderBy) > 0 {
+				recCopy := *recU
+				recCopy.OrderBy = nil
+				recAnalyzed, err = AnalyzeQuery(&recCopy, cteCat)
+				if err == nil {
+					recAnalyzed.Union = recU
+					firstAnchor := subAnalyzed
+					if len(subAnalyzed.UnionMembers) > 0 {
+						firstAnchor = subAnalyzed.UnionMembers[0]
+					}
+					for oi, ot := range recU.OrderBy {
+						slot, oerr := resolveCompoundOrderTerm(ot.Expr, firstAnchor)
+						if oerr != nil {
+							err = fmt.Errorf("%w: %d%s ORDER BY term does not match any column in the result set", ErrAnalyze, oi+1, ordinalSuffix(oi+1))
+							break
+						}
+						recAnalyzed.UnionOrderSlots = append(recAnalyzed.UnionOrderSlots, slot)
+					}
+				}
+			} else {
+				recAnalyzed, err = AnalyzeQuery(cte.RecursiveQuery, cteCat)
+			}
 			if err != nil {
 				return nil, fmt.Errorf("analyzing recursive CTE %q: %w", cte.Name, err)
 			}
@@ -1643,12 +1742,22 @@ func expandViewTable(view *View, name, schemaKey string, cat *Catalog) (*Table, 
 	}
 	// Build a synthetic Table from the view's output columns; the
 	// declared column list overrides the inferred names.
+	viewAffs := ColumnAffinities(viewAnalyzed)
+	viewColls := OutputCollations(viewAnalyzed)
 	cols := make([]Column, len(viewAnalyzed.OutputNames))
 	for i, colName := range viewAnalyzed.OutputNames {
 		if i < len(view.Columns) && view.Columns[i] != "" {
 			colName = view.Columns[i]
 		}
-		cols[i] = Column{Name: colName, Affinity: AffinityNone}
+		aff := AffinityNone
+		if i < len(viewAffs) {
+			aff = viewAffs[i]
+		}
+		var coll string
+		if i < len(viewColls) {
+			coll = viewColls[i]
+		}
+		cols[i] = Column{Name: colName, Affinity: aff, Collation: coll}
 	}
 	return &Table{
 		Name:        name,
@@ -1778,9 +1887,19 @@ func flattenFromItem(fi ast.FromItem, cat *Catalog, rc *resolveContext) error {
 		if err != nil {
 			return fmt.Errorf("subquery %q: %w", v.Alias, err)
 		}
+		subAffs := ColumnAffinities(subAnalyzed)
+		subColls := OutputCollations(subAnalyzed)
 		cols := make([]Column, len(subAnalyzed.OutputNames))
 		for i, name := range subAnalyzed.OutputNames {
-			cols[i] = Column{Name: name, Affinity: AffinityNone}
+			aff := AffinityNone
+			if i < len(subAffs) {
+				aff = subAffs[i]
+			}
+			var coll string
+			if i < len(subColls) {
+				coll = subColls[i]
+			}
+			cols[i] = Column{Name: name, Affinity: aff, Collation: coll}
 		}
 		t := &Table{
 			Name:        v.Alias,
@@ -1957,12 +2076,14 @@ func resolveJoinOnExpr(je *ast.JoinExpr, rc *resolveContext, ranges map[*ast.Joi
 	if err := resolveJoinOnTree(je.Right, rc, ranges); err != nil {
 		return err
 	}
+	expandedUsing := false
 	if je.Natural {
 		expanded, err := expandNatural(je, rc)
 		if err != nil {
 			return err
 		}
 		je.On = expanded
+		expandedUsing = true
 	}
 	if je.On == nil && len(je.Using) > 0 {
 		expanded, err := expandUsing(je, rc)
@@ -1970,15 +2091,18 @@ func resolveJoinOnExpr(je *ast.JoinExpr, rc *resolveContext, ranges map[*ast.Joi
 			return err
 		}
 		je.On = expanded
+		expandedUsing = true
 	}
 	if je.On == nil {
 		return fmt.Errorf("%w: JOIN without ON or USING", ErrUnsupported)
 	}
-	rc.suppressJoinCoalesce = true
-	err := resolveExpr(je.On, rc)
-	rc.suppressJoinCoalesce = false
-	if err != nil {
-		return err
+	if !expandedUsing {
+		rc.suppressJoinCoalesce = true
+		err := resolveExpr(je.On, rc)
+		rc.suppressJoinCoalesce = false
+		if err != nil {
+			return err
+		}
 	}
 	if exprHasAggregate(je.On) {
 		return fmt.Errorf("%w: aggregate not allowed in JOIN ON", ErrAggregate)
@@ -2140,30 +2264,33 @@ func expandNatural(je *ast.JoinExpr, rc *resolveContext) (ast.Expr, error) {
 	return expandUsing(je, rc)
 }
 
-// expandUsing turns je.Using into `preserved.c = optional.c AND ...`.
+// expandUsing turns je.Using into `preserved.c = optional.c AND ...`,
+// pre-resolving each operand so nested FULL OUTER JOINs preserve AltSlots.
 // For INNER/LEFT/FULL joins the preserved side is je.Left and the optional
 // side is je.Right; for RIGHT joins they are swapped.
 func expandUsing(je *ast.JoinExpr, rc *resolveContext) (ast.Expr, error) {
+	presItem, optItem := je.Left, je.Right
 	presSIs := rc.fromSources[je.Left]
 	optSIs := rc.fromSources[je.Right]
 	if je.Type == ast.JoinRight {
+		presItem, optItem = optItem, presItem
 		presSIs, optSIs = optSIs, presSIs
 	}
 
 	var conj ast.Expr
 	for _, col := range je.Using {
-		presSI, _, err := findRightmostColumnSource(presSIs, col, rc)
+		leftRef, err := usingOperandExpr(presItem, presSIs, col, rc)
 		if err != nil {
 			return nil, err
 		}
-		optSI, _, err := findRightmostColumnSource(optSIs, col, rc)
+		rightRef, err := usingOperandExpr(optItem, optSIs, col, rc)
 		if err != nil {
 			return nil, err
 		}
 		eq := &ast.BinaryOp{
 			Op:    "=",
-			Left:  &ast.ColumnRef{Table: rc.aliases[presSI], Column: col},
-			Right: &ast.ColumnRef{Table: rc.aliases[optSI], Column: col},
+			Left:  leftRef,
+			Right: rightRef,
 		}
 		if conj == nil {
 			conj = eq
@@ -2172,6 +2299,42 @@ func expandUsing(je *ast.JoinExpr, rc *resolveContext) (ast.Expr, error) {
 		}
 	}
 	return conj, nil
+}
+
+func usingOperandExpr(item ast.FromItem, sis []int, col string, rc *resolveContext) (*ast.ColumnRef, error) {
+	if jc, ok := rc.subtreeJoinCols[item][strings.ToLower(col)]; ok {
+		colDef := rc.sources[jc.TableIndex].Columns[jc.ColIndex]
+		return &ast.ColumnRef{
+			Table:  rc.aliases[jc.TableIndex],
+			Column: col,
+			Resolved: &ast.ResolvedColumn{
+				TableIndex: jc.TableIndex,
+				ColIndex:   jc.ColIndex,
+				SlotIndex:  jc.SlotIndex,
+				Name:       colDef.Name,
+				Affinity:   uint8(colDef.Affinity),
+				Collation:  colDef.Collation,
+				AltSlots:   append([]int(nil), jc.AltSlots...),
+			},
+		}, nil
+	}
+	si, ci, err := findRightmostColumnSource(sis, col, rc)
+	if err != nil {
+		return nil, err
+	}
+	colDef := rc.sources[si].Columns[ci]
+	return &ast.ColumnRef{
+		Table:  rc.aliases[si],
+		Column: col,
+		Resolved: &ast.ResolvedColumn{
+			TableIndex: si,
+			ColIndex:   ci,
+			SlotIndex:  rc.offsets[si] + ci,
+			Name:       colDef.Name,
+			Affinity:   uint8(colDef.Affinity),
+			Collation:  colDef.Collation,
+		},
+	}, nil
 }
 
 // findRightmostColumnSource picks the rightmost source index in sis whose
@@ -2893,23 +3056,6 @@ func resolveColumn(c *ast.ColumnRef, rc *resolveContext) error {
 		src := rc.sources[si]
 		for i, col := range src.Columns {
 			if strings.ToLower(col.Name) == colName {
-				// A USING/NATURAL join column is exposed under both
-				// original names, resolving to the coalesced value
-				// (except inside the join's own ON expression).
-				if !rc.suppressJoinCoalesce && rc.joinColBySource[si] != nil && rc.joinColBySource[si][colName] {
-					if jc, ok := rc.joinCols[colName]; ok {
-						pres := rc.sources[jc.TableIndex]
-						c.Resolved = &ast.ResolvedColumn{
-							TableIndex: jc.TableIndex,
-							ColIndex:   jc.ColIndex,
-							SlotIndex:  jc.SlotIndex,
-							Name:       pres.Columns[jc.ColIndex].Name,
-							Affinity:   uint8(pres.Columns[jc.ColIndex].Affinity),
-							Collation:  pres.Columns[jc.ColIndex].Collation,
-						}
-						return nil
-					}
-				}
 				c.Resolved = &ast.ResolvedColumn{
 					TableIndex: si,
 					ColIndex:   i,
@@ -2956,6 +3102,7 @@ func resolveColumn(c *ast.ColumnRef, rc *resolveContext) error {
 				Name:       src.Columns[jc.ColIndex].Name,
 				Affinity:   uint8(src.Columns[jc.ColIndex].Affinity),
 				Collation:  src.Columns[jc.ColIndex].Collation,
+				AltSlots:   jc.AltSlots,
 			}
 			return nil
 		}
@@ -3357,15 +3504,28 @@ func exprSQLText(expression ast.Expr) string {
 // USING/NATURAL join under both original names, resolving to the preserved
 // side's value (left for INNER/LEFT/FULL, right for RIGHT).
 func buildJoinColumns(fi ast.FromItem, rc *resolveContext) error {
+	rc.subtreeJoinCols = make(map[ast.FromItem]map[string]resolvedJoinCol)
+	_, err := buildJoinColumnsNode(fi, rc)
+	return err
+}
+
+func buildJoinColumnsNode(fi ast.FromItem, rc *resolveContext) (map[string]resolvedJoinCol, error) {
 	switch v := fi.(type) {
 	case *ast.ParenJoinRef:
-		return buildJoinColumns(v.Inner, rc)
-	case *ast.JoinExpr:
-		if err := buildJoinColumns(v.Left, rc); err != nil {
-			return err
+		cols, err := buildJoinColumnsNode(v.Inner, rc)
+		if err != nil {
+			return nil, err
 		}
-		if err := buildJoinColumns(v.Right, rc); err != nil {
-			return err
+		rc.subtreeJoinCols[v] = cols
+		return cols, nil
+	case *ast.JoinExpr:
+		leftCols, err := buildJoinColumnsNode(v.Left, rc)
+		if err != nil {
+			return nil, err
+		}
+		rightCols, err := buildJoinColumnsNode(v.Right, rc)
+		if err != nil {
+			return nil, err
 		}
 		var common []string
 		if v.Natural {
@@ -3375,18 +3535,52 @@ func buildJoinColumns(fi ast.FromItem, rc *resolveContext) error {
 		}
 		presSIs := rc.fromSources[v.Left]
 		optSIs := rc.fromSources[v.Right]
+		presCols, optCols := leftCols, rightCols
 		if v.Type == ast.JoinRight {
 			presSIs, optSIs = optSIs, presSIs
+			presCols, optCols = optCols, presCols
+		}
+		curCols := make(map[string]resolvedJoinCol, len(optCols)+len(presCols))
+		for k, jc := range optCols {
+			curCols[k] = jc
+		}
+		for k, jc := range presCols {
+			curCols[k] = jc
 		}
 		for _, col := range common {
 			colLower := strings.ToLower(col)
-			presSI, presCI, err := findRightmostColumnSource(presSIs, col, rc)
-			if err != nil {
-				return err
+			var presSI, presCI int
+			var altSlots []int
+			if prev, ok := presCols[colLower]; ok {
+				presSI = prev.TableIndex
+				presCI = prev.ColIndex
+				altSlots = append(altSlots, prev.AltSlots...)
+			} else {
+				presSI, presCI, err = findRightmostColumnSource(presSIs, col, rc)
+				if err != nil {
+					return nil, err
+				}
 			}
-			rc.joinCols[colLower] = resolvedJoinCol{
-				TableIndex: presSI, ColIndex: presCI, SlotIndex: rc.offsets[presSI] + presCI,
+			if v.Type == ast.JoinFull {
+				if optPrev, ok := optCols[colLower]; ok {
+					altSlots = append(altSlots, optPrev.SlotIndex)
+					altSlots = append(altSlots, optPrev.AltSlots...)
+				} else {
+					optSI, optCI, err := findRightmostColumnSource(optSIs, col, rc)
+					if err != nil {
+						return nil, err
+					}
+					altSlots = append(altSlots, rc.offsets[optSI]+optCI)
+				}
 			}
+			jc := resolvedJoinCol{
+				TableIndex: presSI,
+				ColIndex:   presCI,
+				SlotIndex:  rc.offsets[presSI] + presCI,
+				AltSlots:   altSlots,
+			}
+			curCols[colLower] = jc
+			rc.joinCols[colLower] = jc
 			if rc.joinColBySource[presSI] == nil {
 				rc.joinColBySource[presSI] = make(map[string]bool)
 			}
@@ -3405,8 +3599,10 @@ func buildJoinColumns(fi ast.FromItem, rc *resolveContext) error {
 				rc.joinColOrder = append(rc.joinColOrder, colLower)
 			}
 		}
+		rc.subtreeJoinCols[v] = curCols
+		return curCols, nil
 	}
-	return nil
+	return nil, nil
 }
 
 func columnIndex(sources []*Table, si int, col string) (int, error) {

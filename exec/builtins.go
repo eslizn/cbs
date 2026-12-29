@@ -253,22 +253,21 @@ func init() {
 			if args[0].Kind == format.ValueNull || args[1].Kind == format.ValueNull || args[2].Kind == format.ValueNull {
 				return format.Value{Kind: format.ValueNull}, nil
 			}
-			if args[1].Kind == format.ValueText && len(args[1].Bytes) == 0 {
-				// SQLite: an empty pattern returns the input unchanged.
-				return args[0], nil
-			}
 			if args[0].Kind == format.ValueBlob && args[1].Kind == format.ValueBlob && args[2].Kind == format.ValueBlob {
 				if len(args[1].Bytes) == 0 {
 					return args[0], nil
 				}
 				return format.Value{Kind: format.ValueBlob, Bytes: bytes.ReplaceAll(args[0].Bytes, args[1].Bytes, args[2].Bytes)}, nil
 			}
-			s := valueToText(args[0])
 			from := valueToText(args[1])
-			to := valueToText(args[2])
 			if from == "" {
+				if args[0].Kind == format.ValueBlob {
+					return format.Value{Kind: format.ValueText, Bytes: append([]byte(nil), args[0].Bytes...)}, nil
+				}
 				return args[0], nil
 			}
+			s := valueToText(args[0])
+			to := valueToText(args[2])
 			return format.Value{Kind: format.ValueText, Bytes: []byte(strings.ReplaceAll(s, from, to))}, nil
 		},
 	})
@@ -670,20 +669,20 @@ func init() {
 	regJSON("JSON_QUOTE", 1, 1)
 	regJSON("JSON_ARRAY", 0, -1)
 	regJSON("JSON_OBJECT", 0, -1)
-	regJSON("JSON_SET", 3, -1)
-	regJSON("JSON_REPLACE", 3, -1)
-	regJSON("JSON_INSERT", 3, -1)
-	regJSON("JSON_REMOVE", 2, -1)
+	regJSON("JSON_SET", 1, -1)
+	regJSON("JSON_REPLACE", 1, -1)
+	regJSON("JSON_INSERT", 1, -1)
+	regJSON("JSON_REMOVE", 1, -1)
 	regJSON("JSON_ARRAY_LENGTH", 1, 2)
 	regJSON("JSON_PATCH", 2, 2)
 
 	regJSON("JSONB", 1, 1)
 	regJSON("JSONB_ARRAY", 0, -1)
 	regJSON("JSONB_EXTRACT", 2, -1)
-	regJSON("JSONB_SET", 3, -1)
-	regJSON("JSONB_REPLACE", 3, -1)
-	regJSON("JSONB_INSERT", 3, -1)
-	regJSON("JSONB_REMOVE", 2, -1)
+	regJSON("JSONB_SET", 1, -1)
+	regJSON("JSONB_REPLACE", 1, -1)
+	regJSON("JSONB_INSERT", 1, -1)
+	regJSON("JSONB_REMOVE", 1, -1)
 	regJSON("JSONB_OBJECT", 0, -1)
 	regJSON("JSONB_PATCH", 2, 2)
 	regJSON("JSONB_TYPE", 1, 2)
@@ -699,6 +698,9 @@ func regJSON(name string, min, max int) {
 }
 
 func jsonFunc(name string, args []format.Value) (format.Value, error) {
+	if name == "JSON_PATCH" && len(args) == 2 && (args[0].Kind == format.ValueBlob || args[1].Kind == format.ValueBlob) {
+		return jsonPatchBlob(args)
+	}
 	// JSONB functions return blobs; the text functions accept JSONB
 	// blob inputs and render text output (SQLite 3.53 shared code).
 	if len(args) > 0 && args[0].Kind == format.ValueBlob {
@@ -718,11 +720,11 @@ func jsonFunc(name string, args []format.Value) (format.Value, error) {
 		case "JSON_QUOTE":
 			return jsonQuoteBlob(args[0])
 		case "JSON_SET":
-			return jsonSetBlob(args, jsonbEditSet)
+			return jsonSetBlob(args, jsonbEditSet, "json_set")
 		case "JSON_REPLACE":
-			return jsonSetBlob(args, jsonbEditReplace)
+			return jsonSetBlob(args, jsonbEditReplace, "json_replace")
 		case "JSON_INSERT":
-			return jsonSetBlob(args, jsonbEditInsert)
+			return jsonSetBlob(args, jsonbEditInsert, "json_insert")
 		case "JSON_REMOVE":
 			return jsonRemoveBlob(args)
 		case "JSON_ARRAY_LENGTH":
@@ -751,11 +753,11 @@ func jsonFunc(name string, args []format.Value) (format.Value, error) {
 	case "JSON_OBJECT":
 		return jsonObject(args)
 	case "JSON_SET":
-		return jsonSet(args, false, false)
+		return jsonSet(args, false, false, "json_set")
 	case "JSON_REPLACE":
-		return jsonSet(args, true, false)
+		return jsonSet(args, true, false, "json_replace")
 	case "JSON_INSERT":
-		return jsonSet(args, false, true)
+		return jsonSet(args, false, true, "json_insert")
 	case "JSON_REMOVE":
 		return jsonRemove(args)
 	case "JSON_ARRAY_LENGTH":
@@ -773,11 +775,11 @@ func jsonFunc(name string, args []format.Value) (format.Value, error) {
 	case "JSONB_EXTRACT":
 		return jsonbExtractFn(args)
 	case "JSONB_SET":
-		return jsonbSetFn(args, jsonbEditSet)
+		return jsonbSetFn(args, jsonbEditSet, "jsonb_set")
 	case "JSONB_REPLACE":
-		return jsonbSetFn(args, jsonbEditReplace)
+		return jsonbSetFn(args, jsonbEditReplace, "jsonb_replace")
 	case "JSONB_INSERT":
-		return jsonbSetFn(args, jsonbEditInsert)
+		return jsonbSetFn(args, jsonbEditInsert, "jsonb_insert")
 	case "JSONB_REMOVE":
 		return jsonbRemoveFn(args)
 	case "JSONB_PATCH":
@@ -806,7 +808,7 @@ func valueToBytes(v format.Value) []byte {
 	case format.ValueInt:
 		return []byte(strconv.FormatInt(v.Int, 10))
 	case format.ValueFloat:
-		return []byte(strconv.FormatFloat(v.Float, 'g', -1, 64))
+		return []byte(valueToText(v))
 	default:
 		return nil
 	}
@@ -896,11 +898,10 @@ func roundHelper(args []format.Value) (format.Value, error) {
 	case format.ValueFloat:
 		f = a.Float
 	default:
-		parsed, err := strconv.ParseFloat(strings.TrimSpace(valueToText(a)), 64)
-		if err != nil || math.IsNaN(parsed) || math.IsInf(parsed, 0) {
+		f = parseRealPrefix(valueToText(a))
+		if math.IsNaN(f) || math.IsInf(f, 0) {
 			return format.Value{Kind: format.ValueFloat, Float: 0}, nil
 		}
-		f = parsed
 	}
 	if math.IsNaN(f) || math.IsInf(f, 0) || f > 4503599627370496.0 || f < -4503599627370496.0 {
 		// No fractional part (or special float): nothing to round.
@@ -1082,16 +1083,17 @@ func substrBytes(s []byte, start, length int64, haveLen bool, kind format.ValueK
 	return format.Value{Kind: kind, Bytes: out}
 }
 
-// coerceInt best-effort converts a Value to an int64; returns false on
-// unparseable text/blob.
+// coerceInt best-effort converts a Value to an int64 matching SQLite's
+// sqlite3_value_int64 rules (saturating float conversion and leading-prefix
+// integer parsing).
 func coerceInt(v format.Value) (int64, bool) {
 	switch v.Kind {
 	case format.ValueInt:
 		return v.Int, true
 	case format.ValueFloat:
-		return int64(v.Float), true
+		return floatToInt64(v.Float), true
 	case format.ValueText, format.ValueBlob:
-		return parseIntFast(string(v.Bytes))
+		return parseIntPrefix(string(v.Bytes)), true
 	}
 	return 0, false
 }

@@ -366,7 +366,7 @@ func runTriggerDelete(ctx context.Context, tx *pager.Tx, catalog Catalog, tbl *a
 // returned rows feed INSERT...SELECT trigger bodies; side-effect SELECTs
 // (RAISE) discard them.
 type TriggerSelectEvaluator interface {
-	EvalTriggerSelect(ctx context.Context, tx *pager.Tx, stmt *ast.SelectStmt, params *EvalContext) ([]Row, error)
+	EvalTriggerSelect(ctx context.Context, tx *pager.Tx, stmt ast.Query, params *EvalContext) ([]Row, error)
 }
 
 // runTriggerSelect evaluates a SELECT body statement for its side effects.
@@ -660,11 +660,7 @@ func substStmt(stmt ast.Stmt, tbl *analyzer.Table, refs triggerRowRefs) ast.Stmt
 			}
 		}
 		if s.Select != nil {
-			if substituted := substStmt(s.Select, tbl, refs); substituted != nil {
-				if sel, ok := substituted.(*ast.SelectStmt); ok {
-					clone.Select = sel
-				}
-			}
+			clone.Select = substQuery(s.Select, tbl, refs)
 		}
 		if s.Upsert != nil {
 			up := *s.Upsert

@@ -170,7 +170,7 @@ func init() {
 				case format.ValueInt:
 					return format.Value{Kind: format.ValueBlob, Bytes: []byte(strconv.FormatInt(v.Int, 10))}, nil
 				case format.ValueFloat:
-					return format.Value{Kind: format.ValueBlob, Bytes: []byte(strconv.FormatFloat(v.Float, 'g', -1, 64))}, nil
+					return format.Value{Kind: format.ValueBlob, Bytes: []byte(valueToText(v))}, nil
 				}
 				return v, nil
 			case "TEXT":
@@ -286,18 +286,25 @@ func unistrQuote(value format.Value) format.Value {
 		if value.Kind == format.ValueBlob {
 			return format.Value{Kind: format.ValueText, Bytes: []byte(fmt.Sprintf("X'%X'", value.Bytes))}
 		}
+		if value.Kind == format.ValueFloat {
+			return format.Value{Kind: format.ValueText, Bytes: []byte(formatFloatShort(value.Float))}
+		}
 		return format.Value{Kind: format.ValueText, Bytes: []byte(valueToText(value))}
 	}
 	text := string(value.Bytes)
 	needsUnistr := false
+	for _, r := range text {
+		if r >= 0x01 && r <= 0x1f {
+			needsUnistr = true
+			break
+		}
+	}
 	var escaped strings.Builder
 	for _, r := range text {
 		switch {
 		case r >= 0x01 && r <= 0x1f:
-			needsUnistr = true
 			escaped.WriteString(fmt.Sprintf("\\u%04x", r))
-		case r == '\\':
-			needsUnistr = true
+		case r == '\\' && needsUnistr:
 			escaped.WriteString("\\\\")
 		case r == '\'':
 			escaped.WriteString("''")

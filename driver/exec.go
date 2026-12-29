@@ -55,6 +55,9 @@ func (s *Stmt) ExecContext(ctx context.Context, args []driver.NamedValue) (resul
 	if s.conn.isClosed() {
 		return nil, ErrConnClosed
 	}
+	if err := s.conn.maybeReloadIfStale(ctx); err != nil {
+		return nil, err
+	}
 	if err := s.ensureCurrent(); err != nil {
 		return nil, err
 	}
@@ -171,8 +174,8 @@ type triggerCatalog struct {
 	s *Stmt
 }
 
-func (tc triggerCatalog) EvalTriggerSelect(ctx context.Context, tx *pager.Tx, stmt *ast.SelectStmt, params *exec.EvalContext) ([]exec.Row, error) {
-	analyzed, err := analyzer.Analyze(stmt, tc.s.catalog)
+func (tc triggerCatalog) EvalTriggerSelect(ctx context.Context, tx *pager.Tx, stmt ast.Query, params *exec.EvalContext) ([]exec.Row, error) {
+	analyzed, err := analyzer.AnalyzeQuery(stmt, tc.s.catalog)
 	if err != nil {
 		return nil, err
 	}
@@ -232,6 +235,7 @@ func (s *Stmt) withTx(ctx context.Context, fn func(tx *pager.Tx) (*ExecResult, b
 		if err != nil {
 			return nil, err
 		}
+		s.notifyVtabSavepoint("savepoint", statement)
 		s.conn.stmtTx = s.conn.openTx
 		r, schemaChanged, err := fn(s.conn.openTx)
 		s.conn.stmtTx = nil
@@ -240,6 +244,7 @@ func (s *Stmt) withTx(ctx context.Context, fn func(tx *pager.Tx) (*ExecResult, b
 				switch conflict.Action {
 				case exec.ConflictFail:
 					_ = s.conn.openTx.Release(statement)
+					s.notifyVtabSavepoint("release", statement)
 					return r, err
 				case exec.ConflictRollback:
 					_ = s.conn.openTx.Rollback()
@@ -251,12 +256,14 @@ func (s *Stmt) withTx(ctx context.Context, fn func(tx *pager.Tx) (*ExecResult, b
 				}
 			}
 			_ = s.conn.openTx.RollbackStatement(statement)
+			s.notifyVtabSavepoint("rollbackto", statement)
 			s.restoreCatalogAfterStatement(ctx, s.conn.openTx.AsReader())
 			return r, err
 		}
 		if schemaChanged {
 			if err := bumpSchemaCookieInTx(ctx, s.conn.openTx); err != nil {
 				_ = s.conn.openTx.RollbackStatement(statement)
+				s.notifyVtabSavepoint("rollbackto", statement)
 				s.restoreCatalogAfterStatement(ctx, s.conn.openTx.AsReader())
 				return nil, err
 			}
@@ -264,8 +271,9 @@ func (s *Stmt) withTx(ctx context.Context, fn func(tx *pager.Tx) (*ExecResult, b
 		if err := s.conn.openTx.Release(statement); err != nil {
 			return nil, err
 		}
+		s.notifyVtabSavepoint("release", statement)
 		if schemaChanged {
-			s.conn.schemaVersion++
+			s.restoreCatalogAfterStatement(ctx, s.conn.openTx.AsReader())
 		}
 		return r, nil
 	}
@@ -278,6 +286,7 @@ func (s *Stmt) withTx(ctx context.Context, fn func(tx *pager.Tx) (*ExecResult, b
 		_ = tx.Rollback()
 		return nil, err
 	}
+	s.notifyVtabSavepoint("savepoint", statement)
 	s.conn.stmtTx = tx
 	res, schemaChanged, err := fn(tx)
 	s.conn.stmtTx = nil
@@ -287,15 +296,26 @@ func (s *Stmt) withTx(ctx context.Context, fn func(tx *pager.Tx) (*ExecResult, b
 				_ = tx.Rollback()
 				return nil, releaseErr
 			}
+			s.notifyVtabSavepoint("release", statement)
 			before, _ := s.conn.pager.DataVersion(ctx)
 			if commitErr := tx.Commit(ctx); commitErr != nil {
+				_ = s.conn.notifyVtabTransaction("rollback")
+				s.restoreCatalogAfterStatement(ctx, s.conn.pager)
 				return nil, commitErr
 			}
 			s.conn.recordOwnCommit(ctx, before)
+			s.conn.pristine = false
+			if s.conn.cbs != nil {
+				if drainErr := s.conn.drainWALToCBS(ctx); drainErr != nil {
+					return res, drainErr
+				}
+			}
 			return res, err
 		}
 		_ = tx.RollbackStatement(statement)
+		s.notifyVtabSavepoint("rollbackto", statement)
 		_ = tx.Rollback()
+		_ = s.conn.notifyVtabTransaction("rollback")
 		s.restoreCatalogAfterStatement(ctx, s.conn.pager)
 		return res, err
 	}
@@ -303,8 +323,11 @@ func (s *Stmt) withTx(ctx context.Context, fn func(tx *pager.Tx) (*ExecResult, b
 		_ = tx.Rollback()
 		return nil, err
 	}
+	s.notifyVtabSavepoint("release", statement)
 	before, _ := s.conn.pager.DataVersion(ctx)
 	if err := tx.Commit(ctx); err != nil {
+		_ = s.conn.notifyVtabTransaction("rollback")
+		s.restoreCatalogAfterStatement(ctx, s.conn.pager)
 		return nil, err
 	}
 	if s.conn.cbs != nil && s.conn.cbs.kvStore != nil {
@@ -403,7 +426,7 @@ func countInsertParams(s *ast.InsertStmt) int {
 		}
 	}
 	if s.Select != nil {
-		countWalkSelect(walker, s.Select, &max)
+		countWalkQuery(walker, s.Select, &max)
 	}
 	if s.Upsert != nil {
 		for _, set := range s.Upsert.Sets {

@@ -457,7 +457,7 @@ func TestBattery7_ExplainEveryKind(t *testing.T) {
 // changes on another connection (driver re-parse + re-analysis paths).
 func TestBattery7_StaleReprepare(t *testing.T) {
 	dir := t.TempDir()
-	db, err := sql.Open("sqlite", dir+"/re.db?mode=rw")
+	db, err := sql.Open("sqlite", dir+"/re.db?mode=rwc")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Close() })
 	ctx := context.Background()

@@ -146,12 +146,6 @@ func TestGateEdges_SmallHelpers(t *testing.T) {
 		t.Fatal("intKeyValue out-of-range index should be rejected")
 	}
 
-	// jsonValueToFormat type switch.
-	cases := []interface{}{nil, true, false, float64(3), float64(3.5), "txt", map[string]interface{}{"a": 1}, []interface{}{1, 2}, int(5)}
-	for _, c := range cases {
-		jsonValueToFormat(c)
-	}
-
 	// Distinct wrapper with a stub source.
 	distinct := NewDistinct(stub)
 	if distinct.Schema() == nil {

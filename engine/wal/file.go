@@ -355,6 +355,9 @@ func (w *File) refreshLocked(ctx context.Context) error {
 		w.scannedFrames = 0
 		w.scanCksum = w.cksum
 	}
+	if len(w.pendingFrames) > 0 {
+		return nil
+	}
 	return w.scanFramesLocked(ctx, h)
 }
 
@@ -417,6 +420,11 @@ func (w *File) AppendFrame(ctx context.Context, pageNo uint32, content []byte, c
 	if w.closed {
 		return 0, ErrFileClosed
 	}
+	if len(w.pendingFrames) == 0 {
+		if err := w.refreshLocked(ctx); err != nil {
+			return 0, err
+		}
+	}
 
 	idx := w.uncommittedFrameCountLocked()
 	off := FrameOffset(w.pageSize, idx)
@@ -441,6 +449,13 @@ type Frame struct {
 // CommitFrames encodes all frames into a single contiguous buffer, writes
 // them with one WriteAt, syncs the WAL once, and promotes them atomically.
 func (w *File) CommitFrames(ctx context.Context, frames []Frame, commitSize uint32) (uint32, error) {
+	return w.CommitFramesExpected(ctx, frames, commitSize, nil)
+}
+
+// CommitFramesExpected behaves like CommitFrames, additionally checking after
+// refreshing the WAL that the committed StateStamp still matches expected when
+// expected is non-nil (returning vfs.ErrBusySnapshot on concurrent commits).
+func (w *File) CommitFramesExpected(ctx context.Context, frames []Frame, commitSize uint32, expected *StateStamp) (uint32, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.closed {
@@ -451,6 +466,14 @@ func (w *File) CommitFrames(ctx context.Context, frames []Frame, commitSize uint
 	}
 	if commitSize == 0 {
 		return 0, ErrMissingCommit
+	}
+	if len(w.pendingFrames) == 0 {
+		if err := w.refreshLocked(ctx); err != nil {
+			return 0, err
+		}
+	}
+	if expected != nil && w.stateStampLocked() != *expected {
+		return 0, vfs.ErrBusySnapshot
 	}
 	frameSize := FrameSize(w.pageSize)
 	baseIdx := w.uncommittedFrameCountLocked()
@@ -469,9 +492,11 @@ func (w *File) CommitFrames(ctx context.Context, frames []Frame, commitSize uint
 		c = encodeFrame(buf[i*frameSize:(i+1)*frameSize], fr.PageNo, cs, w.header.Salt1, w.header.Salt2, fr.Content, c, order)
 	}
 	if _, err := w.file.WriteAt(ctx, buf, off); err != nil {
+		_ = w.file.Truncate(ctx, off)
 		return 0, err
 	}
 	if err := w.file.Sync(ctx, vfs.SyncFull); err != nil {
+		_ = w.file.Truncate(ctx, off)
 		return 0, err
 	}
 	w.ensurePageMapWritableLocked()
@@ -581,12 +606,14 @@ func (w *File) Commit(ctx context.Context) (uint32, error) {
 	return w.mxFrame, nil
 }
 
-// Rollback discards any uncommitted appended frames. The underlying bytes
-// remain on disk but are unreachable: subsequent AppendFrame overwrites
-// them, and recovery skips them because they're past mxFrame.
+// Rollback discards any uncommitted appended frames and truncates the WAL back
+// to the last committed frame so rolled-back frames cannot resurrect on scan.
 func (w *File) Rollback() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if len(w.pendingFrames) > 0 && !w.closed {
+		_ = w.file.Truncate(context.Background(), FrameOffset(w.pageSize, w.mxFrame))
+	}
 	w.pendingFrames = w.pendingFrames[:0]
 	w.pendingChain = w.pendingChain[:0]
 }
@@ -616,6 +643,18 @@ func (w *File) MaxPageNo() uint32 {
 	return max
 }
 
+func (w *File) readVerifiedFrameLocked(ctx context.Context, idx, pageNo, salt1, salt2 uint32) ([]byte, error) {
+	raw := make([]byte, FrameSize(w.pageSize))
+	if _, err := w.file.ReadAt(ctx, raw, FrameOffset(w.pageSize, idx)); err != nil {
+		return nil, err
+	}
+	fh, _ := DecodeFrameHeader(raw[:FrameHeaderSize])
+	if fh.Salt1 != salt1 || fh.Salt2 != salt2 || fh.PageNo != pageNo {
+		return nil, ErrSaltMismatch
+	}
+	return raw[FrameHeaderSize:], nil
+}
+
 // Read returns the page bytes for pageNo from the WAL if a committed frame
 // exists, plus a flag indicating presence. ok==false means the caller
 // should fall back to the main db file.
@@ -629,9 +668,8 @@ func (w *File) Read(ctx context.Context, pageNo uint32) ([]byte, bool, error) {
 	if !ok {
 		return nil, false, nil
 	}
-	off := FrameOffset(w.pageSize, idx) + int64(FrameHeaderSize)
-	buf := make([]byte, w.pageSize)
-	if _, err := w.file.ReadAt(ctx, buf, off); err != nil {
+	buf, err := w.readVerifiedFrameLocked(ctx, idx, pageNo, w.header.Salt1, w.header.Salt2)
+	if err != nil {
 		return nil, false, err
 	}
 	return buf, true, nil
@@ -729,9 +767,8 @@ func (s *Snapshot) Read(ctx context.Context, pageNo uint32) ([]byte, bool, error
 	if !ok {
 		return nil, false, nil
 	}
-	off := FrameOffset(w.pageSize, idx) + int64(FrameHeaderSize)
-	buf := make([]byte, w.pageSize)
-	if _, err := w.file.ReadAt(ctx, buf, off); err != nil {
+	buf, err := w.readVerifiedFrameLocked(ctx, idx, pageNo, s.stamp.Salt1, s.stamp.Salt2)
+	if err != nil {
 		return nil, false, err
 	}
 	return buf, true, nil

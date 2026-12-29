@@ -718,7 +718,7 @@ func jsonParsePath(path string) ([]jPathElement, error) {
 				return nil, &jsonPathError{path}
 			}
 			if neg {
-				idx = -idx
+				return nil, &jsonPathError{path}
 			}
 			if pos >= len(path) || path[pos] != ']' {
 				return nil, &jsonPathError{path}
@@ -857,7 +857,21 @@ func jsonSetRec(cur *jNode, elems []jPathElement, val *jNode, depth int) (*jNode
 				cur.vals = append(cur.vals, val)
 				return cur, true
 			}
-			return cur, false
+			next := elems[depth+1]
+			var child *jNode
+			if (next.kind == jPathIndex && next.idx == 0) ||
+				next.kind == jPathAppend ||
+				(next.kind == jPathFromEnd && next.idx == 0) {
+				child = &jNode{kind: jArray}
+			} else {
+				child = &jNode{kind: jObject}
+			}
+			newChild, ok := jsonSetRec(child, elems, val, depth+1)
+			if !ok {
+				return cur, false
+			}
+			cur.vals = append(cur.vals, newChild)
+			return cur, true
 		}
 		child := cur.vals[e.idx]
 		if last {
@@ -880,7 +894,21 @@ func jsonSetRec(cur *jNode, elems []jPathElement, val *jNode, depth int) (*jNode
 				cur.vals = append(cur.vals, val)
 				return cur, true
 			}
-			return cur, false
+			next := elems[depth+1]
+			var child *jNode
+			if (next.kind == jPathIndex && next.idx == 0) ||
+				next.kind == jPathAppend ||
+				(next.kind == jPathFromEnd && next.idx == 0) {
+				child = &jNode{kind: jArray}
+			} else {
+				child = &jNode{kind: jObject}
+			}
+			newChild, ok := jsonSetRec(child, elems, val, depth+1)
+			if !ok {
+				return cur, false
+			}
+			cur.vals = append(cur.vals, newChild)
+			return cur, true
 		}
 		if i < 0 || i >= int64(len(cur.vals)) {
 			return cur, false
@@ -904,7 +932,21 @@ func jsonSetRec(cur *jNode, elems []jPathElement, val *jNode, depth int) (*jNode
 			cur.vals = append(cur.vals, val)
 			return cur, true
 		}
-		return cur, false
+		next := elems[depth+1]
+		var child *jNode
+		if (next.kind == jPathIndex && next.idx == 0) ||
+			next.kind == jPathAppend ||
+			(next.kind == jPathFromEnd && next.idx == 0) {
+			child = &jNode{kind: jArray}
+		} else {
+			child = &jNode{kind: jObject}
+		}
+		newChild, ok := jsonSetRec(child, elems, val, depth+1)
+		if !ok {
+			return cur, false
+		}
+		cur.vals = append(cur.vals, newChild)
+		return cur, true
 	}
 	return cur, false
 }
@@ -1012,6 +1054,11 @@ func jsonValueFromSQL(v format.Value) (*jNode, error) {
 		}
 		return &jNode{kind: jText, raw: quoteKey(string(v.Bytes)), str: string(v.Bytes)}, nil
 	case format.ValueBlob:
+		if jsonbValidOffset(v.Bytes) == 0 {
+			if text, err := jsonbRenderText(v.Bytes); err == nil {
+				return jsonParse(text)
+			}
+		}
 		return nil, errors.New("JSON cannot hold BLOB values")
 	}
 	return jNullNode(), nil
@@ -1255,38 +1302,7 @@ func jsonType(args []format.Value) (format.Value, error) {
 
 // jsonValid implements json_valid(X[, FLAGS]).
 func jsonValid(args []format.Value) (format.Value, error) {
-	if args[0].Kind == format.ValueNull {
-		return format.Value{Kind: format.ValueNull}, nil
-	}
-	flags := int64(1)
-	if len(args) == 2 {
-		if args[1].Kind == format.ValueNull {
-			return format.Value{Kind: format.ValueNull}, nil
-		}
-		flags = args[1].Int
-		if args[1].Kind == format.ValueFloat {
-			flags = int64(args[1].Float)
-		}
-		if flags < 1 || flags > 15 {
-			return format.Value{}, errors.New("FLAGS parameter to json_valid() must be between 1 and 15")
-		}
-	}
-	s := valueToText(args[0])
-	if _, err := jsonParse(s); err != nil {
-		// Strict JSON mode (flag 1) rejects JSON5 constructs.
-		if flags&2 == 0 {
-			return format.Value{Kind: format.ValueInt, Int: 0}, nil
-		}
-		return format.Value{Kind: format.ValueInt, Int: 0}, nil
-	}
-	// In strict mode, JSON5-only constructs must be rejected. Detect by
-	// re-parsing with a strict parser.
-	if flags&2 == 0 {
-		if !jsonStrictValid(s) {
-			return format.Value{Kind: format.ValueInt, Int: 0}, nil
-		}
-	}
-	return format.Value{Kind: format.ValueInt, Int: 1}, nil
+	return jsonValidImpl(args)
 }
 
 // jsonStrictValid reports whether s is strict JSON (no JSON5).
@@ -1305,7 +1321,10 @@ func jsonStrictValid(s string) bool {
 }
 
 // jsonSet implements json_set/json_replace/json_insert.
-func jsonSet(args []format.Value, replace, insert bool) (format.Value, error) {
+func jsonSet(args []format.Value, replace, insert bool, fnName string) (format.Value, error) {
+	if len(args)%2 == 0 {
+		return format.Value{}, errors.New(fnName + "() needs an odd number of arguments")
+	}
 	if args[0].Kind == format.ValueNull {
 		return format.Value{Kind: format.ValueNull}, nil
 	}
@@ -1332,8 +1351,8 @@ func jsonSet(args []format.Value, replace, insert bool) (format.Value, error) {
 			}
 		}
 		if replace {
-			// json_replace only updates existing paths.
-			if len(elems) == 0 || jsonGetPath(n, elems) == nil {
+			// json_replace only updates existing paths (including root '$').
+			if jsonGetPath(n, elems) == nil {
 				continue
 			}
 		}

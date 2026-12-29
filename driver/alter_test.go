@@ -105,7 +105,7 @@ func TestDriver_M4_15_Alter_AddColumn_NoType(t *testing.T) {
 func TestDriver_M4_15_Alter_PersistsAcrossReopen(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "alter.db")
-	dsn := path + "?mode=rw"
+	dsn := path + "?mode=rwc"
 
 	{
 		db, _ := sql.Open("sqlite", dsn)
@@ -129,7 +129,7 @@ func TestInterop_M4_15_AlterDiff(t *testing.T) {
 	}
 	dir := t.TempDir()
 	path := filepath.Join(dir, "alter.db")
-	dsn := path + "?mode=rw"
+	dsn := path + "?mode=rwc"
 	db, _ := sql.Open("sqlite", dsn)
 	ctx := context.Background()
 	require.NoError(t, exec0(db, ctx, "CREATE TABLE t(a INTEGER, b TEXT)"))
@@ -274,7 +274,7 @@ func TestDriver_TempTable_IfNotExists(t *testing.T) {
 func TestDriver_DropColumn_PersistsAcrossReopen(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "dropcol.db")
-	dsn := path + "?mode=rw"
+	dsn := path + "?mode=rwc"
 	{
 		db, _ := sql.Open("sqlite", dsn)
 		ctx := context.Background()
@@ -293,7 +293,7 @@ func TestDriver_DropColumn_PersistsAcrossReopen(t *testing.T) {
 func TestDriver_RenameColumn_PersistsAcrossReopen(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "rencol.db")
-	dsn := path + "?mode=rw"
+	dsn := path + "?mode=rwc"
 	{
 		db, _ := sql.Open("sqlite", dsn)
 		ctx := context.Background()
