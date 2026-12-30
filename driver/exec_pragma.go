@@ -104,8 +104,10 @@ func (s *Stmt) execPragma(ctx context.Context, statement *ast.PragmaStmt) (drive
 		return &ExecResult{}, nil
 	}
 	if name == "wal_checkpoint" {
-		// No-op for rollback-journal databases.
-		return &ExecResult{}, nil
+		s.conn.mu.Lock()
+		_, _, _, cpErr := s.conn.checkpointLocalWAL(ctx, parseCheckpointMode(statement.Value))
+		s.conn.mu.Unlock()
+		return &ExecResult{}, cpErr
 	}
 	if name == "busy_timeout" {
 		v, err := strconv.ParseInt(statement.Value, 10, 64)

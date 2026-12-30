@@ -688,6 +688,7 @@ type Conn struct {
 	// successful write tx, the conn drains committed WAL frames to the
 	// CBS file so the next pager commit can upload them.
 	cbs             *cbsState
+	localFile       vfs.File
 	openTx          *pager.Tx // explicit transaction; nil when not in a BEGIN block
 	stmtTx          *pager.Tx // current statement's write tx (set inside withTx)
 	savepoints      []string
@@ -973,6 +974,7 @@ func OpenLocalFile(ctx context.Context, path, mode string) (*Conn, error) {
 		c.pager = wp
 		c.wpager = wp
 		c.wal = w
+		c.localFile = f
 		c.closer = func() {
 			_ = wp.Close(context.Background())
 			_ = w.Close()
@@ -1021,7 +1023,171 @@ func OpenLocalFile(ctx context.Context, path, mode string) (*Conn, error) {
 		return nil, err
 	}
 	c.catalog = cat
+	if writable && c.wal != nil && c.localFile != nil {
+		c.mu.Lock()
+		c.maybeAutoCheckpointLocalWAL(ctx)
+		c.mu.Unlock()
+	}
 	return c, nil
+}
+
+type walCheckpointMode int
+
+const (
+	checkpointPassive walCheckpointMode = iota
+	checkpointFull
+	checkpointRestart
+	checkpointTruncate
+)
+
+func parseCheckpointMode(raw string) walCheckpointMode {
+	s := strings.ToUpper(strings.Trim(strings.TrimSpace(raw), "'\""))
+	switch s {
+	case "FULL":
+		return checkpointFull
+	case "RESTART":
+		return checkpointRestart
+	case "TRUNCATE":
+		return checkpointTruncate
+	default:
+		return checkpointPassive
+	}
+}
+
+func (c *Conn) checkpointLocalWAL(ctx context.Context, mode walCheckpointMode) (busy, logFrames, checkpointed int64, err error) {
+	if c.wal == nil {
+		return 0, -1, -1, nil
+	}
+	if c.cbs != nil {
+		if c.wal.MxFrame() > 0 {
+			if dErr := c.drainWALToCBS(ctx); dErr != nil {
+				return 0, 0, 0, dErr
+			}
+		}
+		return 0, 0, 0, nil
+	}
+	if c.localFile == nil {
+		return 0, 0, 0, nil
+	}
+	logFrames = int64(c.wal.MxFrame())
+	if logFrames == 0 {
+		if mode == checkpointTruncate && c.openTx == nil && c.stmtTx == nil && c.wal.ActiveSnapshots() == 0 {
+			if rErr := c.wal.ResetWithTruncate(ctx, true); rErr != nil {
+				return 0, 0, 0, rErr
+			}
+		}
+		return 0, 0, 0, nil
+	}
+	if c.openTx != nil || c.stmtTx != nil || c.wal.ActiveSnapshots() > 0 {
+		return 1, logFrames, 0, nil
+	}
+
+	pages := c.wal.CommittedPages()
+	sort.Slice(pages, func(i, j int) bool { return pages[i] < pages[j] })
+	dbPages := c.wal.CommittedSize()
+	pageSize := int(c.hdr.PageSize)
+
+	var (
+		wrotePage1 bool
+		page1Buf   []byte
+	)
+	for _, pn := range pages {
+		if dbPages > 0 && pn > dbPages {
+			continue
+		}
+		buf, ok, rErr := c.wal.Read(ctx, pn)
+		if rErr != nil {
+			return 0, logFrames, 0, rErr
+		}
+		if !ok {
+			continue
+		}
+		off := int64(pn-1) * int64(pageSize)
+		if _, wErr := c.localFile.WriteAt(ctx, buf, off); wErr != nil {
+			return 0, logFrames, 0, wErr
+		}
+		if pn == 1 {
+			wrotePage1 = true
+			page1Buf = append([]byte(nil), buf...)
+		}
+	}
+
+	// Synchronize Page 1 header DBSizePages / FileChangeCounter / VersionValidFor
+	// so external SQLite readers (e.g. sqlite3 CLI) agree on file size after WAL reset.
+	targetPages := dbPages
+	if targetPages == 0 && pageSize > 0 {
+		if sz, szErr := c.localFile.FileSize(ctx); szErr == nil && sz >= int64(pageSize) {
+			targetPages = uint32(sz / int64(pageSize))
+		}
+	}
+	if targetPages > 0 && pageSize >= format.HeaderSize {
+		if !wrotePage1 {
+			page1Buf = make([]byte, pageSize)
+			if _, rErr := c.localFile.ReadAt(ctx, page1Buf, 0); rErr != nil {
+				return 0, logFrames, 0, rErr
+			}
+		}
+		if len(page1Buf) == pageSize {
+			curDBSize := binary.BigEndian.Uint32(page1Buf[28:32])
+			if !wrotePage1 || curDBSize != targetPages {
+				curChange := binary.BigEndian.Uint32(page1Buf[24:28])
+				newChange := curChange + 1
+				binary.BigEndian.PutUint32(page1Buf[24:28], newChange)
+				binary.BigEndian.PutUint32(page1Buf[28:32], targetPages)
+				binary.BigEndian.PutUint32(page1Buf[92:96], newChange)
+				if _, wErr := c.localFile.WriteAt(ctx, page1Buf, 0); wErr != nil {
+					return 0, logFrames, 0, wErr
+				}
+				c.hdr.DBSizePages = targetPages
+				c.hdr.FileChangeCounter = newChange
+				c.hdr.VersionValidFor = newChange
+			}
+		}
+	}
+
+	if dbPages > 0 {
+		wantSize := int64(dbPages) * int64(pageSize)
+		if curSize, szErr := c.localFile.FileSize(ctx); szErr == nil && curSize > wantSize {
+			if tErr := c.localFile.Truncate(ctx, wantSize); tErr != nil {
+				return 0, logFrames, 0, tErr
+			}
+		}
+	}
+
+	// Strictly sync main DB file BEFORE resetting/truncating the WAL so a crash
+	// mid-checkpoint preserves the full WAL for idempotent replay.
+	if sErr := c.localFile.Sync(ctx, vfs.SyncFull); sErr != nil {
+		return 0, logFrames, 0, sErr
+	}
+
+	prevDV, _ := c.dataVersion(ctx)
+	if rErr := c.wal.ResetWithTruncate(ctx, mode == checkpointTruncate); rErr != nil {
+		return 0, logFrames, 0, rErr
+	}
+	if c.wpager != nil {
+		c.wpager.InvalidateCache()
+	}
+	c.dataVersionOwnFrames = -prevDV
+	return 0, logFrames, logFrames, nil
+}
+
+func (c *Conn) maybeAutoCheckpointLocalWAL(ctx context.Context) {
+	if c.cbs != nil || c.wal == nil || c.localFile == nil {
+		return
+	}
+	if c.openTx != nil || c.stmtTx != nil || c.wal.ActiveSnapshots() > 0 {
+		return
+	}
+	threshold := int64(1000)
+	if v, ok := c.runtime.Pragma("wal_autocheckpoint"); ok {
+		threshold = v.Int
+	}
+	if threshold <= 0 {
+		return
+	}
+	if int64(c.wal.MxFrame()) >= threshold {
+		_, _, _, _ = c.checkpointLocalWAL(ctx, checkpointTruncate)
+	}
 }
 
 // OpenMemory creates an in-memory database backed entirely by membuf.File
@@ -1719,6 +1885,9 @@ func (c *Conn) Close() error {
 	if c.openTx != nil {
 		_ = c.rollbackOpenTx(context.Background())
 	}
+	if c.cbs == nil && c.wal != nil && c.localFile != nil && c.wal.MxFrame() > 0 && c.wal.ActiveSnapshots() == 0 {
+		c.maybeAutoCheckpointLocalWAL(context.Background())
+	}
 	c.closed = true
 	// Clean up attached databases.
 	for name, adb := range c.attached {
@@ -1923,12 +2092,14 @@ func (s *Stmt) QueryContext(ctx context.Context, args []driver.NamedValue) (rows
 			return pragmaStorageValue(s.conn.runtime, name, pragma.Value), nil
 		}
 		if name == "wal_checkpoint" {
-			// In WAL mode a checkpoint returns the frame counts; on a
-			// rollback-journal database SQLite reports log=-1,
-			// checkpointed=-1.
-			busy, logFrames, checkpointed := int64(0), int64(0), int64(0)
-			if mode, ok := s.conn.runtime.Pragma("journal_mode"); !ok || string(mode.Bytes) != "wal" {
-				logFrames, checkpointed = -1, -1
+			if jm, ok := s.conn.runtime.Pragma("journal_mode"); ok && strings.ToLower(string(jm.Bytes)) != "wal" {
+				return &multiRowRows{cols: []string{"busy", "log", "checkpointed"}, rows: [][]driver.Value{{int64(0), int64(-1), int64(-1)}}}, nil
+			}
+			s.conn.mu.Lock()
+			busy, logFrames, checkpointed, cpErr := s.conn.checkpointLocalWAL(ctx, parseCheckpointMode(pragma.Value))
+			s.conn.mu.Unlock()
+			if cpErr != nil {
+				return nil, cpErr
 			}
 			return &multiRowRows{cols: []string{"busy", "log", "checkpointed"}, rows: [][]driver.Value{{busy, logFrames, checkpointed}}}, nil
 		}

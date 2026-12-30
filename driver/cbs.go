@@ -3,6 +3,7 @@ package driver
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -640,6 +641,10 @@ func (c *Conn) drainWALToCBS(ctx context.Context) error {
 	}
 	pageSize := int(c.hdr.PageSize)
 	dbPages := c.wal.CommittedSize()
+	var (
+		wrotePage1 bool
+		page1Buf   []byte
+	)
 	for _, pn := range pages {
 		if dbPages > 0 && uint32(pn) > dbPages {
 			continue
@@ -654,6 +659,30 @@ func (c *Conn) drainWALToCBS(ctx context.Context) error {
 		off := int64(pn-1) * int64(pageSize)
 		if _, err := c.cbs.cbsFile.WriteAt(ctx, buf, off); err != nil {
 			return abortDrain(err)
+		}
+		if pn == 1 {
+			wrotePage1 = true
+			page1Buf = append([]byte(nil), buf...)
+		}
+	}
+	if dbPages > 0 && pageSize >= format.HeaderSize {
+		if !wrotePage1 {
+			page1Buf = make([]byte, pageSize)
+			if _, rErr := c.cbs.cbsFile.ReadAt(ctx, page1Buf, 0); rErr != nil {
+				return abortDrain(rErr)
+			}
+		}
+		if len(page1Buf) == pageSize && binary.BigEndian.Uint32(page1Buf[28:32]) != dbPages {
+			newChange := binary.BigEndian.Uint32(page1Buf[24:28]) + 1
+			binary.BigEndian.PutUint32(page1Buf[24:28], newChange)
+			binary.BigEndian.PutUint32(page1Buf[28:32], dbPages)
+			binary.BigEndian.PutUint32(page1Buf[92:96], newChange)
+			if _, wErr := c.cbs.cbsFile.WriteAt(ctx, page1Buf, 0); wErr != nil {
+				return abortDrain(wErr)
+			}
+			c.hdr.DBSizePages = dbPages
+			c.hdr.FileChangeCounter = newChange
+			c.hdr.VersionValidFor = newChange
 		}
 	}
 	if dbPages > 0 {

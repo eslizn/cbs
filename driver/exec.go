@@ -309,6 +309,8 @@ func (s *Stmt) withTx(ctx context.Context, fn func(tx *pager.Tx) (*ExecResult, b
 				if drainErr := s.conn.drainWALToCBS(ctx); drainErr != nil {
 					return res, drainErr
 				}
+			} else {
+				s.conn.maybeAutoCheckpointLocalWAL(ctx)
 			}
 			return res, err
 		}
@@ -360,6 +362,8 @@ func (s *Stmt) withTx(ctx context.Context, fn func(tx *pager.Tx) (*ExecResult, b
 		if err := s.conn.drainWALToCBS(ctx); err != nil {
 			return nil, err
 		}
+	} else {
+		s.conn.maybeAutoCheckpointLocalWAL(ctx)
 	}
 	if schemaChanged {
 		// Reload the catalog from sqlite_schema so subsequent statements

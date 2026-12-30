@@ -52,9 +52,12 @@ type File struct {
 	// folding that frame into the chain.
 	pendingFrames []pendingFrame
 	pendingChain  []Checksum
-	headerBuf     []byte
-	frameBuf      []byte
-	observer      Observer
+	// headerBuf/frameBuf are reused scratch buffers for header and frame IO.
+	headerBuf       []byte
+	frameBuf        []byte
+	scanBuf         []byte
+	needsHeaderInit bool
+	observer        Observer
 
 	closed bool
 }
@@ -174,6 +177,13 @@ func (w *File) MxFrame() uint32 {
 	return w.mxFrame
 }
 
+// ActiveSnapshots returns the count of active read snapshots pinning the WAL.
+func (w *File) ActiveSnapshots() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.activeSnapshots
+}
+
 // Header returns a copy of the current WAL header.
 func (w *File) Header() Header {
 	w.mu.Lock()
@@ -238,46 +248,79 @@ func (w *File) scanFramesLocked(ctx context.Context, h *Header) error {
 		return nil
 	}
 	order := byteOrderForMagic(h.Magic)
-	frameBuf := w.frameScratch(int(frameSize))
+	const scanChunkFrames = 256
+	remFrames := maxFrames - w.scannedFrames
+	chunkFrames := remFrames
+	if chunkFrames > scanChunkFrames {
+		chunkFrames = scanChunkFrames
+	}
+	needCap := int(chunkFrames) * int(frameSize)
+	if cap(w.scanBuf) < needCap {
+		w.scanBuf = make([]byte, needCap)
+	}
 	pendingMap := make(map[uint32]uint32)
 	c := w.scanCksum
-	for i := w.scannedFrames; i < maxFrames; i++ {
+	corrupt := false
+	for i := w.scannedFrames; i < maxFrames && !corrupt; {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		batch := maxFrames - i
+		if batch > scanChunkFrames {
+			batch = scanChunkFrames
+		}
+		chunkLen := int(batch) * int(frameSize)
+		chunk := w.scanBuf[:chunkLen]
 		off := FrameOffset(w.pageSize, i)
-		if _, err := w.file.ReadAt(ctx, frameBuf, off); err != nil {
+		n, rErr := w.file.ReadAt(ctx, chunk, off)
+		if n < int(frameSize) {
 			break
 		}
-		fh, err := DecodeFrameHeader(frameBuf[:FrameHeaderSize])
-		if err != nil {
-			break
+		availFrames := uint32(n / int(frameSize))
+		if availFrames > batch {
+			availFrames = batch
 		}
-		if fh.Salt1 != h.Salt1 || fh.Salt2 != h.Salt2 {
-			break
-		}
-		// Continue cksum.
-		probe := c
-		probe.Update(frameBuf[:8], order)
-		probe.Update(frameBuf[FrameHeaderSize:], order)
-		if probe.S1 != fh.Cksum1 || probe.S2 != fh.Cksum2 {
-			break
-		}
-		pendingMap[fh.PageNo] = i
-		c = probe
-		if fh.CommitSize != 0 {
-			// Commit boundary: promote pendingMap into pageMap and advance the
-			// incremental scan watermark only for committed frames.
-			w.ensurePageMapWritableLocked()
-			for k, v := range pendingMap {
-				w.pageMap[k] = v
+		for j := uint32(0); j < availFrames; j++ {
+			frameIdx := i + j
+			frameStart := int(j) * int(frameSize)
+			frameBuf := chunk[frameStart : frameStart+int(frameSize)]
+			fh, err := DecodeFrameHeader(frameBuf[:FrameHeaderSize])
+			if err != nil {
+				corrupt = true
+				break
 			}
-			pendingMap = make(map[uint32]uint32)
-			w.mxFrame = i + 1
-			w.committedSize = fh.CommitSize
-			w.cksum = c
-			w.scannedFrames = i + 1
-			w.scanCksum = c
+			if fh.Salt1 != h.Salt1 || fh.Salt2 != h.Salt2 {
+				corrupt = true
+				break
+			}
+			// Continue cksum.
+			probe := c
+			probe.Update(frameBuf[:8], order)
+			probe.Update(frameBuf[FrameHeaderSize:], order)
+			if probe.S1 != fh.Cksum1 || probe.S2 != fh.Cksum2 {
+				corrupt = true
+				break
+			}
+			pendingMap[fh.PageNo] = frameIdx
+			c = probe
+			if fh.CommitSize != 0 {
+				// Commit boundary: promote pendingMap into pageMap and advance the
+				// incremental scan watermark only for committed frames.
+				w.ensurePageMapWritableLocked()
+				for k, v := range pendingMap {
+					w.pageMap[k] = v
+				}
+				clear(pendingMap)
+				w.mxFrame = frameIdx + 1
+				w.committedSize = fh.CommitSize
+				w.cksum = c
+				w.scannedFrames = frameIdx + 1
+				w.scanCksum = c
+			}
+		}
+		i += availFrames
+		if rErr != nil && availFrames < batch {
+			break
 		}
 	}
 	return nil
@@ -326,7 +369,9 @@ func (w *File) refreshLocked(ctx context.Context) error {
 	hdrBuf := w.headerScratch()
 	if n, err := w.file.ReadAt(ctx, hdrBuf, 0); err != nil || n < HeaderSize {
 		if size, serr := w.file.FileSize(ctx); serr == nil && size == 0 {
-			w.header = Header{}
+			seq := w.header.CheckpointSeq
+			w.header = Header{CheckpointSeq: seq}
+			w.needsHeaderInit = true
 			w.pageMap = make(map[uint32]uint32)
 			w.pageMapShared = false
 			w.mxFrame = 0
@@ -341,6 +386,7 @@ func (w *File) refreshLocked(ctx context.Context) error {
 	if err != nil {
 		return nil
 	}
+	w.needsHeaderInit = false
 	if uint32(w.pageSize) != h.PageSize {
 		return ErrPageSizeMismatch
 	}
@@ -363,6 +409,10 @@ func (w *File) refreshLocked(ctx context.Context) error {
 
 // initFreshLocked writes a brand-new WAL header (caller holds w.mu).
 func (w *File) initFreshLocked(ctx context.Context) error {
+	return w.initFreshWithSeqLocked(ctx, 0)
+}
+
+func (w *File) initFreshWithSeqLocked(ctx context.Context, checkpointSeq uint32) error {
 	if err := w.file.Truncate(ctx, 0); err != nil {
 		return err
 	}
@@ -374,7 +424,7 @@ func (w *File) initFreshLocked(ctx context.Context) error {
 		Magic:         MagicLE,
 		FormatVersion: FormatVersion,
 		PageSize:      uint32(w.pageSize),
-		CheckpointSeq: 0,
+		CheckpointSeq: checkpointSeq,
 		Salt1:         binary.BigEndian.Uint32(saltBytes[0:4]),
 		Salt2:         binary.BigEndian.Uint32(saltBytes[4:8]),
 	}
@@ -388,6 +438,7 @@ func (w *File) initFreshLocked(ctx context.Context) error {
 	if err := w.file.Sync(ctx, vfs.SyncNormal); err != nil {
 		return err
 	}
+	w.needsHeaderInit = false
 	w.cksum = Checksum{S1: w.header.HeaderCksum1, S2: w.header.HeaderCksum2}
 	w.mxFrame = 0
 	w.committedSize = 0
@@ -423,6 +474,11 @@ func (w *File) AppendFrame(ctx context.Context, pageNo uint32, content []byte, c
 	if len(w.pendingFrames) == 0 {
 		if err := w.refreshLocked(ctx); err != nil {
 			return 0, err
+		}
+		if w.needsHeaderInit || w.header.Magic == 0 {
+			if err := w.initFreshWithSeqLocked(ctx, w.header.CheckpointSeq); err != nil {
+				return 0, err
+			}
 		}
 	}
 
@@ -474,6 +530,11 @@ func (w *File) CommitFramesExpected(ctx context.Context, frames []Frame, commitS
 	}
 	if expected != nil && w.stateStampLocked() != *expected {
 		return 0, vfs.ErrBusySnapshot
+	}
+	if w.needsHeaderInit || w.header.Magic == 0 {
+		if err := w.initFreshWithSeqLocked(ctx, w.header.CheckpointSeq); err != nil {
+			return 0, err
+		}
 	}
 	frameSize := FrameSize(w.pageSize)
 	baseIdx := w.uncommittedFrameCountLocked()
@@ -821,15 +882,39 @@ func (w *File) Close() error {
 // committed frames to the main db file (the cbs upload path) so that
 // subsequent reads bypass WAL entirely and go straight to the main file.
 func (w *File) Reset(ctx context.Context) error {
+	return w.ResetWithTruncate(ctx, false)
+}
+
+// ResetWithTruncate resets the WAL after all committed frames have been
+// checkpointed and synced to the main database file. When truncateToZero is
+// true, the WAL file is truncated to 0 bytes and header creation is deferred
+// until the next write frame (matching SQLite TRUNCATE checkpoint mode).
+func (w *File) ResetWithTruncate(ctx context.Context, truncateToZero bool) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.closed {
 		return ErrFileClosed
 	}
+	nextSeq := w.header.CheckpointSeq + 1
 	w.pendingFrames = w.pendingFrames[:0]
 	w.pendingChain = w.pendingChain[:0]
 	w.pageMap = make(map[uint32]uint32)
 	w.pageMapShared = false
 	w.mxFrame = 0
-	return w.initFreshLocked(ctx)
+	w.committedSize = 0
+	w.scannedFrames = 0
+	w.cksum = Checksum{}
+	w.scanCksum = Checksum{}
+	if truncateToZero {
+		if err := w.file.Truncate(ctx, 0); err != nil {
+			return err
+		}
+		if err := w.file.Sync(ctx, vfs.SyncFull); err != nil {
+			return err
+		}
+		w.header = Header{CheckpointSeq: nextSeq}
+		w.needsHeaderInit = true
+		return nil
+	}
+	return w.initFreshWithSeqLocked(ctx, nextSeq)
 }

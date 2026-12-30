@@ -169,6 +169,8 @@ func (c *Conn) finishWriteCommit(ctx context.Context, tx *pager.Tx, before int64
 		if err := c.drainWALToCBS(ctx); err != nil {
 			return err
 		}
+	} else {
+		c.maybeAutoCheckpointLocalWAL(ctx)
 	}
 	return nil
 }
