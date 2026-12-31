@@ -40,6 +40,9 @@ func newCommand() *cli.Command {
 					&cli.StringFlag{Name: "cache-dir", Aliases: []string{"d"}, Value: daemonapp.DefaultCacheDirectory(), Usage: "shared cache directory"},
 					&cli.StringFlag{Name: "block-size", Aliases: []string{"b"}, Value: "", Usage: "cache block size, for example 4M or 64K (empty auto-adopts from first container, default 4M)"},
 					&cli.StringFlag{Name: "fs-root", Value: "", Usage: "allowed root directory for storage=fs containers (empty disables storage=fs)"},
+					&cli.IntFlag{Name: "httptimeout", Value: 60, Usage: "HTTP request timeout in seconds"},
+					&cli.IntFlag{Name: "httplogtimeout", Value: 3600, Usage: "HTTP log retention timeout in seconds (0 disables expiration)"},
+					&cli.IntFlag{Name: "httplognentry", Value: 1000, Usage: "maximum HTTP log entries retained (0 disables HTTP logging)"},
 				},
 				Action: runDaemonCommand,
 			},
@@ -70,6 +73,9 @@ func runDaemonCommand(ctx context.Context, cmd *cli.Command) error {
 		"-port", strconv.Itoa(port),
 		"-cachesize", cmd.String("cachesize"),
 		"-cache-dir", cmd.String("cache-dir"),
+		"-httptimeout", strconv.Itoa(cmd.Int("httptimeout")),
+		"-httplogtimeout", strconv.Itoa(cmd.Int("httplogtimeout")),
+		"-httplognentry", strconv.Itoa(cmd.Int("httplognentry")),
 		"-log-level", cmd.String("log-level"),
 	}
 	if bs := cmd.String("block-size"); bs != "" {

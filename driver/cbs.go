@@ -9,6 +9,10 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/eslizn/cbs/cloud/backend"
 	azurebk "github.com/eslizn/cbs/cloud/backend/azure"
@@ -32,26 +36,66 @@ import (
 
 const (
 	// CBS directory layout under the backend / cache root.
-	cbsStateDir = ".cbs-state" // per-db commit-state.json directory
-	cbsWALDir   = ".cbs-wal"   // per-db WAL directory
-	cbsCacheDir = "cbs-cache"  // default cache root under os.TempDir()
+	cbsStateDir       = ".cbs-state" // per-db commit-state.json directory
+	cbsWALDir         = ".cbs-wal"   // per-db WAL directory
+	cbsCacheDir       = "cbs-cache"  // default cache root under os.TempDir()
+	defaultCacheSlots = 64
 )
+
+type sharedBlockCache struct {
+	mu       sync.Mutex
+	cache    *cache.Cache
+	httpLog  *httpLogBuffer
+	maxSlots int
+}
+
+func (sc *sharedBlockCache) getHTTPLog() *httpLogBuffer {
+	sc.mu.Lock()
+	defer sc.mu.Unlock()
+	if sc.httpLog == nil {
+		sc.httpLog = newHTTPLogBuffer(defaultHTTPLogMaxEntries, defaultHTTPLogTimeout)
+	}
+	return sc.httpLog
+}
+
+func (sc *sharedBlockCache) getOrCreate(bk backend.Backend, maxSlots int) *cache.Cache {
+	sc.mu.Lock()
+	defer sc.mu.Unlock()
+	if sc.httpLog == nil {
+		sc.httpLog = newHTTPLogBuffer(defaultHTTPLogMaxEntries, defaultHTTPLogTimeout)
+	}
+	if sc.cache != nil && sc.maxSlots == maxSlots {
+		return sc.cache
+	}
+	sc.cache = cache.New(bk, cache.Config{MaxSlots: maxSlots, SoftLimit: true})
+	sc.maxSlots = maxSlots
+	return sc.cache
+}
 
 // cbsState bundles the CBS-specific runtime owned by a Conn opened with
 // backend=fs or backend=s3 (any CBS container backend). nil for
 // local-sqlite Conns.
 type cbsState struct {
-	backend     backend.Backend
-	cache       *cache.Cache
-	provider    cache.Provider
-	kvStore     *kv.Store
-	uploader    *upload.Uploader
-	cbsFile     *cbsvfs.File
-	dbName      string
-	daemonClose func() error
-	storage     string
-	account     string
-	container   string
+	backend          backend.Backend
+	httpLog          *httpLogBuffer
+	cache            *cache.Cache
+	provider         cache.Provider
+	kvStore          *kv.Store
+	uploader         *upload.Uploader
+	cbsFile          *cbsvfs.File
+	wal              *wal.File
+	dbName           string
+	daemonClose      func() error
+	storage          string
+	account          string
+	container        string
+	autoUpload       bool
+	pollInterval     time.Duration
+	lastPollAt       time.Time
+	nrequest         int
+	activePrefetches atomic.Int32
+	activeTx         atomic.Int32
+	memHighwater     atomic.Int64
 
 	// tracker persists commit-state.json at the granularity of one per
 	// (container path, dbName). nil in mode=ro.
@@ -59,10 +103,26 @@ type cbsState struct {
 	stateDir string
 }
 
+func (s *cbsState) updateMemoryHighwater(used int64) int64 {
+	for {
+		cur := s.memHighwater.Load()
+		if used <= cur {
+			return cur
+		}
+		if s.memHighwater.CompareAndSwap(cur, used) {
+			return used
+		}
+	}
+}
+
 // openCBSFs builds the CBS open path on top of an fs backend rooted at
 // dsn.Path. dsn.DB selects the database within the manifest; if absent the
 // connector creates an empty manifest with a single named db.
 func openCBSFs(ctx context.Context, dsn *DSN) (*Conn, error) {
+	return openCBSFsWithConnector(ctx, dsn, nil)
+}
+
+func openCBSFsWithConnector(ctx context.Context, dsn *DSN, connector *Connector) (*Conn, error) {
 	if dsn.Path == "" {
 		return nil, fmt.Errorf("%w: fs backend requires path=<dir>", ErrInvalidDSN)
 	}
@@ -82,10 +142,14 @@ func openCBSFs(ctx context.Context, dsn *DSN) (*Conn, error) {
 	}
 	stateDir := filepath.Join(dsn.Path, cbsStateDir)
 	walDir := filepath.Join(dsn.Path, cbsWALDir)
-	return openCBSContainer(ctx, dsn, bk, stateDir, walDir)
+	return openCBSContainerWithConnector(ctx, dsn, bk, stateDir, walDir, connector)
 }
 
 func openCBSCloudBase(ctx context.Context, dsn *DSN) (*Conn, error) {
+	return openCBSCloudBaseWithConnector(ctx, dsn, nil)
+}
+
+func openCBSCloudBaseWithConnector(ctx context.Context, dsn *DSN, connector *Connector) (*Conn, error) {
 	if dsn.CloudBaseBucketID == "" || dsn.DB == "" {
 		return nil, fmt.Errorf("%w: cloudbase backend requires bucket and db", ErrInvalidDSN)
 	}
@@ -111,10 +175,14 @@ func openCBSCloudBase(ctx context.Context, dsn *DSN) (*Conn, error) {
 	}
 	stateDir := filepath.Join(cacheRoot, sanitiseDirComponent(containerKey), cbsStateDir)
 	walDir := filepath.Join(cacheRoot, sanitiseDirComponent(containerKey), cbsWALDir)
-	return openCBSContainer(ctx, dsn, bk, stateDir, walDir)
+	return openCBSContainerWithConnector(ctx, dsn, bk, stateDir, walDir, connector)
 }
 
 func openCBSGCS(ctx context.Context, dsn *DSN) (*Conn, error) {
+	return openCBSGCSWithConnector(ctx, dsn, nil)
+}
+
+func openCBSGCSWithConnector(ctx context.Context, dsn *DSN, connector *Connector) (*Conn, error) {
 	if dsn.DaemonDir != "" {
 		auth := dsn.GCSAccessToken
 		if auth == "" {
@@ -126,10 +194,14 @@ func openCBSGCS(ctx context.Context, dsn *DSN) (*Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	return openCBSRemoteContainer(ctx, dsn, bk, "gcs_"+dsn.GCSBucket)
+	return openCBSRemoteContainerWithConnector(ctx, dsn, bk, "gcs_"+dsn.GCSBucket, connector)
 }
 
 func openCBSAzure(ctx context.Context, dsn *DSN) (*Conn, error) {
+	return openCBSAzureWithConnector(ctx, dsn, nil)
+}
+
+func openCBSAzureWithConnector(ctx context.Context, dsn *DSN, connector *Connector) (*Conn, error) {
 	if dsn.DaemonDir != "" {
 		auth := dsn.AzureAccountKey
 		if auth == "" {
@@ -141,10 +213,14 @@ func openCBSAzure(ctx context.Context, dsn *DSN) (*Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	return openCBSRemoteContainer(ctx, dsn, bk, "azure_"+dsn.AzureAccountName+"_"+dsn.AzureContainer)
+	return openCBSRemoteContainerWithConnector(ctx, dsn, bk, "azure_"+dsn.AzureAccountName+"_"+dsn.AzureContainer, connector)
 }
 
 func openCBSRemoteContainer(ctx context.Context, dsn *DSN, bk backend.Backend, name string) (*Conn, error) {
+	return openCBSRemoteContainerWithConnector(ctx, dsn, bk, name, nil)
+}
+
+func openCBSRemoteContainerWithConnector(ctx context.Context, dsn *DSN, bk backend.Backend, name string, connector *Connector) (*Conn, error) {
 	cacheRoot := dsn.CacheDir
 	if cacheRoot == "" {
 		cacheRoot = filepath.Join(os.TempDir(), cbsCacheDir)
@@ -153,7 +229,7 @@ func openCBSRemoteContainer(ctx context.Context, dsn *DSN, bk backend.Backend, n
 		name += "_" + sanitiseDirComponent(dsn.KeyPrefix)
 	}
 	root := filepath.Join(cacheRoot, sanitiseDirComponent(name))
-	return openCBSContainer(ctx, dsn, bk, filepath.Join(root, cbsStateDir), filepath.Join(root, cbsWALDir))
+	return openCBSContainerWithConnector(ctx, dsn, bk, filepath.Join(root, cbsStateDir), filepath.Join(root, cbsWALDir), connector)
 }
 
 // openCBSS3 builds the CBS open path on top of the s3 backend.
@@ -162,6 +238,10 @@ func openCBSRemoteContainer(ctx context.Context, dsn *DSN, bk backend.Backend, n
 // dsn.CacheDir/<bucket>[/<prefix>], or under a per-process tmp dir when
 // CacheDir is unset.
 func openCBSS3(ctx context.Context, dsn *DSN) (*Conn, error) {
+	return openCBSS3WithConnector(ctx, dsn, nil)
+}
+
+func openCBSS3WithConnector(ctx context.Context, dsn *DSN, connector *Connector) (*Conn, error) {
 	if dsn.Bucket == "" {
 		return nil, fmt.Errorf("%w: s3 backend requires bucket=<name>", ErrInvalidDSN)
 	}
@@ -188,13 +268,14 @@ func openCBSS3(ctx context.Context, dsn *DSN) (*Conn, error) {
 		AWSAccessKeyID:  dsn.AWSAccessKeyID,
 		AWSSecretKey:    dsn.AWSSecretKey,
 		AWSSessionToken: dsn.AWSSessionToken,
+		HTTPTimeout:     dsn.HTTPTimeout,
 	})
 	if err != nil {
 		return nil, err
 	}
 
 	stateDir, walDir := cbsS3CacheDirs(dsn)
-	return openCBSContainer(ctx, dsn, bk, stateDir, walDir)
+	return openCBSContainerWithConnector(ctx, dsn, bk, stateDir, walDir, connector)
 }
 
 func cbsS3CacheDirs(dsn *DSN) (stateDir, walDir string) {
@@ -236,7 +317,32 @@ func sanitiseDirComponent(s string) string {
 // constructs cache + uploader + cbs.File, sets up WAL (rw mode), and
 // returns a fully wired Conn.
 func openCBSContainer(ctx context.Context, dsn *DSN, bk backend.Backend, stateDir, walDir string) (*Conn, error) {
+	return openCBSContainerWithConnector(ctx, dsn, bk, stateDir, walDir, nil)
+}
+
+func resolveCacheSlots(dsn *DSN, blockSize uint32) int {
+	if dsn.CacheSize > 0 && blockSize > 0 {
+		slots := int(dsn.CacheSize / int64(blockSize))
+		if slots < 1 {
+			slots = 1
+		}
+		return slots
+	}
+	if dsn.CacheSlots > 0 {
+		return dsn.CacheSlots
+	}
+	return defaultCacheSlots
+}
+
+func openCBSContainerWithConnector(ctx context.Context, dsn *DSN, bk backend.Backend, stateDir, walDir string, connector *Connector) (*Conn, error) {
 	safeDB := sanitiseDirComponent(dsn.DB)
+	var httpLog *httpLogBuffer
+	if connector != nil {
+		httpLog = connector.sharedCache.getHTTPLog()
+	} else {
+		httpLog = newHTTPLogBuffer(defaultHTTPLogMaxEntries, defaultHTTPLogTimeout)
+	}
+	bk = wrapObservingBackend(bk, httpLog)
 	// Reconcile any commit-state.json left over from a prior crash BEFORE
 	// we open the manifest -- the reconcile may pick up an etag the
 	// open path would otherwise treat as stale.
@@ -257,17 +363,35 @@ func openCBSContainer(ctx context.Context, dsn *DSN, bk backend.Backend, stateDi
 		return nil, fmt.Errorf("%w: db %q not in container", ErrInvalidDSN, dsn.DB)
 	}
 
-	// 64 LRU slots is a conservative default that fits ~256 MiB of
-	// cached blocks (64 × 4 MiB) while keeping eviction latency low.
-	// Production deployments with more RAM can increase this.
-	c := cache.New(bk, cache.Config{MaxSlots: 64})
+	// Share a single SoftLimit LRU block cache across all connections minted by
+	// the same Connector so pooled readers/writers do not multiply cache RAM.
+	slots := resolveCacheSlots(dsn, man.BlockSize)
+	var c *cache.Cache
+	if connector != nil {
+		c = connector.sharedCache.getOrCreate(bk, slots)
+	} else {
+		c = cache.New(bk, cache.Config{MaxSlots: slots, SoftLimit: true})
+	}
+	autoUpload := true
+	if dsn.autoUploadSet {
+		autoUpload = dsn.AutoUpload
+	}
+	nreq := dsn.NRequest
+	if nreq <= 0 {
+		nreq = upload.DefaultConcurrency
+	}
 	st := &cbsState{
-		backend:  bk,
-		cache:    c,
-		provider: c,
-		uploader: &upload.Uploader{Backend: bk},
-		dbName:   dsn.DB,
-		stateDir: stateDir,
+		backend:      bk,
+		httpLog:      httpLog,
+		cache:        c,
+		provider:     c,
+		uploader:     &upload.Uploader{Backend: bk, Concurrency: nreq},
+		dbName:       dsn.DB,
+		stateDir:     stateDir,
+		autoUpload:   autoUpload,
+		pollInterval: dsn.PollInterval,
+		lastPollAt:   time.Now(),
+		nrequest:     nreq,
 	}
 	if dsn.CloudBaseBucketID != "" {
 		st.storage, st.container, st.account = "cloudbase", dsn.CloudBaseBucketID, dsn.CloudBaseEnvID
@@ -378,6 +502,7 @@ func openCBSContainer(ctx context.Context, dsn *DSN, bk backend.Backend, stateDi
 		conn.pager = wp
 		conn.wpager = wp
 		conn.wal = w
+		st.wal = w
 		conn.closer = func() {
 			_ = wp.Close(context.Background())
 			_ = w.Close()
@@ -580,6 +705,11 @@ func (c *Conn) applyCBSSnapshot(ctx context.Context, mCloud *manifest.Manifest) 
 	if newDB == nil {
 		return fmt.Errorf("cbs: db %q removed by another writer", c.cbs.dbName)
 	}
+	prevSnap := c.cbs.cbsFile.CurrentSnapshot()
+	dbChanged := prevSnap == nil || prevSnap.DB == nil ||
+		prevSnap.DB.DbID != newDB.DbID ||
+		prevSnap.DB.Version != newDB.Version ||
+		!slices.EqualFunc(prevSnap.DB.BlocksOrig, newDB.BlocksOrig, func(a, b manifest.BlockID) bool { return bytes.Equal(a, b) })
 
 	newSnap := &cbsvfs.Snapshot{
 		Manifest: mCloud,
@@ -588,6 +718,12 @@ func (c *Conn) applyCBSSnapshot(ctx context.Context, mCloud *manifest.Manifest) 
 	}
 	if err := c.cbs.cbsFile.SwapSnapshot(newSnap); err != nil {
 		return err
+	}
+	if inv, ok := c.pager.(pager.CacheInvalidator); ok {
+		inv.InvalidateCache()
+	}
+	if c.wpager != nil {
+		c.wpager.InvalidateCache()
 	}
 
 	if c.cbs.cache != nil {
@@ -599,15 +735,18 @@ func (c *Conn) applyCBSSnapshot(ctx context.Context, mCloud *manifest.Manifest) 
 		}
 		c.cbs.cache.Retain(keep)
 	}
-	if page, err := c.pager.ReadPage(ctx, 1); err == nil && len(page) >= format.HeaderSize {
-		if hdr, err := format.DecodeDBHeader(page[:format.HeaderSize]); err == nil {
-			c.hdr = hdr
-		}
-	}
 	if c.cbs.kvStore != nil {
 		_ = c.cbs.kvStore.Reload(ctx)
 	} else if store, kvErr := kv.Open(ctx, c.cbs.backend); kvErr == nil {
 		c.cbs.kvStore = store
+	}
+	if !dbChanged {
+		return nil
+	}
+	if page, err := c.pager.ReadPage(ctx, 1); err == nil && len(page) >= format.HeaderSize {
+		if hdr, err := format.DecodeDBHeader(page[:format.HeaderSize]); err == nil {
+			c.hdr = hdr
+		}
 	}
 	_ = c.reloadCatalog(ctx, c.pager, false)
 	return nil
@@ -623,7 +762,7 @@ func (c *Conn) drainWALToCBS(ctx context.Context) error {
 		return nil
 	}
 	pages := c.wal.CommittedPages()
-	if len(pages) == 0 {
+	if len(pages) == 0 && c.cbs.cbsFile.DirtyCount() == 0 {
 		return nil
 	}
 	abortDrain := func(err error) error {
@@ -696,6 +835,7 @@ func (c *Conn) drainWALToCBS(ctx context.Context) error {
 	if err := c.cbs.cbsFile.Sync(ctx, vfs.SyncFull); err != nil {
 		return abortDrain(err)
 	}
+	c.cbs.lastPollAt = time.Now()
 	if err := c.wal.Reset(ctx); err != nil {
 		return err
 	}
@@ -745,37 +885,51 @@ func reconcileOnOpen(ctx context.Context, b backend.Backend, stateDir, dbName st
 	return tr.Done(ctx)
 }
 
-// reloadIfStale GETs the current manifest from the backend and, if its
-// ETag differs from the Conn's cached snapshot, swaps in the new view +
-// invalidates blocks no longer referenced.
-//
-// Called at SQL boundaries on read-only Conns so a long-running reader
-// picks up writes other connections committed. The write path does NOT
-// reload here -- uploader.Commit's PutIfMatch + Rebase loop already
-// handles concurrent writers correctly, and a pre-write reload would
-// race with WAL state in subtle ways.
-//
+// reloadIfStale forces an immediate manifest check against the backend.
 // Caller must hold c.mu.
 func (c *Conn) reloadIfStale(ctx context.Context) error {
+	return c.reloadIfStaleOpts(ctx, true)
+}
+
+// reloadIfStaleOpts conditionally checks manifest.bcv using GetIfNoneMatch
+// (304 fast path) and swaps in the new view if changed. Implicit SQL-boundary
+// calls pass force=false to respect pollInterval; explicit PRAGMA bcv_poll /
+// Poll() calls pass force=true.
+//
+// Clean writable connections (no open tx, zero local WAL frames, zero dirty
+// cbsFile blocks) also refresh here so pooled writers start from the latest
+// cloud snapshot instead of forcing avoidable OCC rebases.
+//
+// Caller must hold c.mu.
+func (c *Conn) reloadIfStaleOpts(ctx context.Context, force bool) error {
 	if c.cbs == nil || c.cbs.backend == nil {
 		return nil
 	}
-	// Skip writers: their state machine is the uploader's responsibility,
-	// and a snapshot swap mid-write disrupts dirty-page accounting.
-	if c.wpager != nil || c.openTx != nil || c.stmtTx != nil {
+	if c.openTx != nil || c.stmtTx != nil {
+		return nil
+	}
+	if c.wpager != nil {
+		if (c.wal != nil && c.wal.MxFrame() > 0) || c.cbs.cbsFile.DirtyCount() > 0 {
+			return nil
+		}
+	}
+	if !force && c.cbs.pollInterval > 0 && !c.cbs.lastPollAt.IsZero() && time.Since(c.cbs.lastPollAt) < c.cbs.pollInterval {
 		return nil
 	}
 	cur := c.cbs.cbsFile.CurrentSnapshot()
 	if cur == nil {
 		return nil
 	}
-	mCloud, eCloud, err := upload.FetchManifest(ctx, c.cbs.backend)
+	mCloud, _, changed, err := upload.FetchManifestIfChanged(ctx, c.cbs.backend, cur.Manifest.ETag)
 	if err != nil {
-		return nil // stale-tolerant: next write surfaces the issue
+		if force {
+			return err
+		}
+		return nil // stale-tolerant on implicit SQL boundaries
 	}
-	if string(eCloud) == cur.Manifest.ETag {
+	c.cbs.lastPollAt = time.Now()
+	if !changed {
 		return nil
 	}
-
 	return c.applyCBSSnapshot(ctx, mCloud)
 }

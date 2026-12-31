@@ -672,6 +672,7 @@ func init() {
 	regJSON("JSON_SET", 1, -1)
 	regJSON("JSON_REPLACE", 1, -1)
 	regJSON("JSON_INSERT", 1, -1)
+	regJSON("JSON_ARRAY_INSERT", 1, -1)
 	regJSON("JSON_REMOVE", 1, -1)
 	regJSON("JSON_ARRAY_LENGTH", 1, 2)
 	regJSON("JSON_PATCH", 2, 2)
@@ -682,6 +683,7 @@ func init() {
 	regJSON("JSONB_SET", 1, -1)
 	regJSON("JSONB_REPLACE", 1, -1)
 	regJSON("JSONB_INSERT", 1, -1)
+	regJSON("JSONB_ARRAY_INSERT", 1, -1)
 	regJSON("JSONB_REMOVE", 1, -1)
 	regJSON("JSONB_OBJECT", 0, -1)
 	regJSON("JSONB_PATCH", 2, 2)
@@ -725,6 +727,8 @@ func jsonFunc(name string, args []format.Value) (format.Value, error) {
 			return jsonSetBlob(args, jsonbEditReplace, "json_replace")
 		case "JSON_INSERT":
 			return jsonSetBlob(args, jsonbEditInsert, "json_insert")
+		case "JSON_ARRAY_INSERT":
+			return jsonSetBlob(args, jsonbEditArrayInsert, "json_array_insert")
 		case "JSON_REMOVE":
 			return jsonRemoveBlob(args)
 		case "JSON_ARRAY_LENGTH":
@@ -758,6 +762,8 @@ func jsonFunc(name string, args []format.Value) (format.Value, error) {
 		return jsonSet(args, true, false, "json_replace")
 	case "JSON_INSERT":
 		return jsonSet(args, false, true, "json_insert")
+	case "JSON_ARRAY_INSERT":
+		return jsonSetBlob(args, jsonbEditArrayInsert, "json_array_insert")
 	case "JSON_REMOVE":
 		return jsonRemove(args)
 	case "JSON_ARRAY_LENGTH":
@@ -780,6 +786,8 @@ func jsonFunc(name string, args []format.Value) (format.Value, error) {
 		return jsonbSetFn(args, jsonbEditReplace, "jsonb_replace")
 	case "JSONB_INSERT":
 		return jsonbSetFn(args, jsonbEditInsert, "jsonb_insert")
+	case "JSONB_ARRAY_INSERT":
+		return jsonbSetFn(args, jsonbEditArrayInsert, "jsonb_array_insert")
 	case "JSONB_REMOVE":
 		return jsonbRemoveFn(args)
 	case "JSONB_PATCH":

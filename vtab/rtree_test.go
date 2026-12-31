@@ -2,6 +2,7 @@ package vtab
 
 import (
 	"math"
+	"strings"
 	"testing"
 )
 
@@ -142,5 +143,61 @@ func TestRTreeColumnValidation(t *testing.T) {
 	// Odd number of coordinate columns is rejected.
 	if _, err := m.Create([]string{"bad", "id", "x1", "x2", "y1"}); err == nil {
 		t.Error("odd coordinate count accepted")
+	}
+}
+
+func TestRTreeAuxColumnsValidationAndDDL(t *testing.T) {
+	m := new(RTreeModule)
+	tbl, err := m.Create([]string{"boxes", "id", "x1", "x2", "y1", "y2", "+label TEXT", "+payload BLOB"})
+	if err != nil {
+		t.Fatalf("unexpected error creating rtree with +aux: %v", err)
+	}
+	sc := tbl.Schema()
+	wantNames := []string{"id", "x1", "x2", "y1", "y2", "label", "payload"}
+	wantAff := []string{"INTEGER", "REAL", "REAL", "REAL", "REAL", "", ""}
+	if len(sc.Names) != len(wantNames) {
+		t.Fatalf("schema names = %#v, want %#v", sc.Names, wantNames)
+	}
+	for i := range wantNames {
+		if sc.Names[i] != wantNames[i] || sc.Affinity[i] != wantAff[i] {
+			t.Fatalf("schema[%d] = (%q, %q), want (%q, %q)", i, sc.Names[i], sc.Affinity[i], wantNames[i], wantAff[i])
+		}
+	}
+	ddl := tbl.(ShadowDDLer).ShadowDDL()
+	if len(ddl) == 0 || !strings.Contains(ddl[0], "(rowid INTEGER PRIMARY KEY,nodeno,a0,a1)") {
+		t.Fatalf("shadow _rowid DDL = %#v, want a0,a1", ddl)
+	}
+
+	if _, err := m.Create([]string{"bad", "+id", "x1", "x2", "y1", "y2"}); err == nil || !strings.Contains(err.Error(), "Too few columns") {
+		t.Fatalf("expected Too few columns for leading +col, got %v", err)
+	}
+	if _, err := m.Create([]string{"bad", "id", "x1", "x2", "+aux", "y1", "y2"}); err == nil || !strings.Contains(err.Error(), "Auxiliary rtree columns must be last") {
+		t.Fatalf("expected Auxiliary rtree columns must be last, got %v", err)
+	}
+
+	tooMany := []string{"bad", "id", "x1", "x2", "y1", "y2"}
+	for i := 0; i <= rtMaxAuxCols; i++ {
+		tooMany = append(tooMany, "+a")
+	}
+	if _, err := m.Create(tooMany); err == nil || !strings.Contains(err.Error(), "Too many columns") {
+		t.Fatalf("expected Too many columns for %d aux cols, got %v", rtMaxAuxCols+1, err)
+	}
+
+	if got := extractRTreeColName("  "); got != "" {
+		t.Fatalf("extractRTreeColName empty = %q", got)
+	}
+	if got := extractRTreeColName(`[aux col] TEXT`); got != "aux col" {
+		t.Fatalf("extractRTreeColName bracket = %q", got)
+	}
+	if got := extractRTreeColName(`"unclosed`); got != "unclosed" {
+		t.Fatalf("extractRTreeColName unclosed = %q", got)
+	}
+	if got := cloneAuxValues(nil, 0); got != nil {
+		t.Fatalf("cloneAuxValues(nil, 0) = %#v, want nil", got)
+	}
+	rt := tbl.(*RTreeTable)
+	short := rt.extractAux(nil)
+	if len(short) != 2 || short[0].Kind != 0 || short[1].Kind != 0 {
+		t.Fatalf("extractAux(nil) = %#v, want 2 NULLs", short)
 	}
 }

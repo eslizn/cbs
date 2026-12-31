@@ -400,3 +400,36 @@ func TestCBSFile_Write_NoDirty_NoUpload(t *testing.T) {
 	require.NoError(t, f.Sync(context.Background(), vfs.SyncFull))
 	require.Equal(t, 0, committed)
 }
+
+func TestCBSFile_ReplaceContent(t *testing.T) {
+	ctx := context.Background()
+	b, man, _ := buildContainer(t, "single-int.db", 4096, 24)
+	snap := &Snapshot{Manifest: man, DB: &man.DBs[0], Cache: cache.New(b, cache.Config{MaxSlots: 4})}
+
+	ro, err := OpenReadOnly(snap)
+	require.NoError(t, err)
+	require.ErrorIs(t, ro.ReplaceContent(ctx, []byte("x")), ErrReadOnly)
+	require.NoError(t, ro.Close())
+
+	u := &upload.Uploader{Backend: b}
+	rw, err := Open(snap, Options{Uploader: u})
+	require.NoError(t, err)
+
+	payload := append(bytes.Repeat([]byte{'A'}, 4096), []byte("tail")...)
+	require.NoError(t, rw.ReplaceContent(ctx, payload))
+	sz, err := rw.FileSize(ctx)
+	require.NoError(t, err)
+	require.Equal(t, int64(len(payload)), sz)
+	got := make([]byte, 4)
+	n, err := rw.ReadAt(ctx, got, 4096)
+	require.NoError(t, err)
+	require.Equal(t, 4, n)
+	require.Equal(t, "tail", string(got))
+
+	cctx, cancel := context.WithCancel(ctx)
+	cancel()
+	require.ErrorIs(t, rw.ReplaceContent(cctx, payload), context.Canceled)
+
+	require.NoError(t, rw.Close())
+	require.ErrorIs(t, rw.ReplaceContent(ctx, payload), vfs.ErrFileClosed)
+}

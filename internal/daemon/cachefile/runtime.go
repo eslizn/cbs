@@ -19,14 +19,21 @@ type Manager struct {
 	mu         sync.Mutex
 	maxBytes   int64
 	maxSlots   int64
+	softLimit  bool
 	nextPos    int64
 	byID       map[string]*runtimeEntry
 	byPos      map[int64]*runtimeEntry
 	lru        *list.List // front = MRU, back = LRU
 	generation uint64
+	inflight   map[string]*ensureFlight
 	// acquireReadHook is test-only synchronization for the disk-read race
 	// regression. It is nil in production.
 	acquireReadHook func()
+}
+
+type ensureFlight struct {
+	done chan struct{}
+	err  error
 }
 
 type runtimeEntry struct {
@@ -59,12 +66,19 @@ func (l *Lease) Release() {
 		return
 	}
 	l.one.Do(func() {
+		var toDelete []int64
 		l.manager.mu.Lock()
 		if l.entry.refs > 0 {
 			l.entry.refs--
 		}
 		l.manager.touchLocked(l.entry)
+		if l.manager.softLimit && int64(len(l.manager.byPos)) > l.manager.maxSlots {
+			toDelete = l.manager.shrinkLocked()
+		}
 		l.manager.mu.Unlock()
+		for _, pos := range toDelete {
+			_ = l.manager.file.DeletePosition(context.Background(), pos)
+		}
 	})
 }
 
@@ -86,6 +100,7 @@ func NewManager(file *CacheFile, maxBytes int64) (*Manager, error) {
 		byID:     make(map[string]*runtimeEntry),
 		byPos:    make(map[int64]*runtimeEntry),
 		lru:      list.New(),
+		inflight: make(map[string]*ensureFlight),
 	}
 	if m.maxSlots <= 0 {
 		m.maxSlots = 1
@@ -122,6 +137,12 @@ func (m *Manager) Empty() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return len(m.byPos) == 0
+}
+
+func (m *Manager) SetSoftLimit(on bool) {
+	m.mu.Lock()
+	m.softLimit = on
+	m.mu.Unlock()
 }
 
 func (m *Manager) ResizeBlockSize(blockSize int64) {
@@ -166,10 +187,14 @@ func (m *Manager) put(ctx context.Context, meta BlockMeta, data, key []byte) (*L
 		} else {
 			e, err := m.evictOneLocked()
 			if err != nil {
-				m.mu.Unlock()
-				return nil, err
+				if !m.softLimit {
+					m.mu.Unlock()
+					return nil, err
+				}
+				meta.Position = m.allocateLocked()
+			} else {
+				meta.Position = e.meta.Position
 			}
-			meta.Position = e.meta.Position
 		}
 	}
 	if old := m.byPos[meta.Position]; old != nil && len(old.meta.BlockID) > 0 {
@@ -281,32 +306,114 @@ func (m *Manager) AcquireWithKey(ctx context.Context, blockID, key []byte) (*Lea
 }
 
 // Ensure returns a lease for blockID, fetching it through fetch when it is
-// absent from the persistent cache. The returned Position is the official
+// absent from the persistent cache. Concurrent misses for the same blockID
+// collapse onto a single fetch call. The returned Position is the official
 // cachefile slot to place in READ_REPLY's 1-based block map.
 func (m *Manager) Ensure(ctx context.Context, meta BlockMeta, fetch func(context.Context) ([]byte, error)) (*Lease, error) {
-	if len(meta.BlockID) > 0 {
-		if lease, err := m.Acquire(ctx, meta.BlockID); err == nil {
-			return lease, nil
-		}
-	}
-	data, err := fetch(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return m.Put(ctx, meta, data)
+	return m.ensureWithKey(ctx, meta, nil, fetch)
 }
 
 func (m *Manager) EnsureSecure(ctx context.Context, meta BlockMeta, key []byte, fetch func(context.Context) ([]byte, error)) (*Lease, error) {
-	if len(meta.BlockID) > 0 {
+	return m.ensureWithKey(ctx, meta, key, fetch)
+}
+
+func (m *Manager) ensureWithKey(ctx context.Context, meta BlockMeta, key []byte, fetch func(context.Context) ([]byte, error)) (*Lease, error) {
+	if len(meta.BlockID) == 0 {
+		data, err := fetch(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return m.put(ctx, meta, data, key)
+	}
+	idKey := lookupKey(meta.BlockID, key)
+	for {
 		if lease, err := m.AcquireWithKey(ctx, meta.BlockID, key); err == nil {
 			return lease, nil
 		}
+		m.mu.Lock()
+		if m.inflight == nil {
+			m.inflight = make(map[string]*ensureFlight)
+		}
+		if fl, joined := m.inflight[idKey]; joined {
+			m.mu.Unlock()
+			select {
+			case <-fl.done:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			if fl.err != nil {
+				if ctx.Err() == nil && (errors.Is(fl.err, context.Canceled) || errors.Is(fl.err, context.DeadlineExceeded)) {
+					continue
+				}
+				return nil, fl.err
+			}
+			continue
+		}
+		fl := &ensureFlight{done: make(chan struct{})}
+		m.inflight[idKey] = fl
+		m.mu.Unlock()
+
+		var (
+			lease *Lease
+			err   error
+		)
+		completed := false
+		func() {
+			defer func() {
+				if !completed {
+					m.mu.Lock()
+					delete(m.inflight, idKey)
+					fl.err = errors.New("cachefile: fetch aborted")
+					m.mu.Unlock()
+					close(fl.done)
+				}
+			}()
+			var data []byte
+			data, err = fetch(ctx)
+			if err == nil {
+				lease, err = m.put(ctx, meta, data, key)
+			}
+			m.mu.Lock()
+			delete(m.inflight, idKey)
+			fl.err = err
+			completed = true
+			m.mu.Unlock()
+			close(fl.done)
+		}()
+		return lease, err
 	}
-	data, err := fetch(ctx)
-	if err != nil {
-		return nil, err
+}
+
+// shrinkLocked removes unpinned LRU overflow entries until slot count is at or
+// below maxSlots. Returns positions whose persistent rows should be deleted
+// outside m.mu. Caller holds m.mu.
+func (m *Manager) shrinkLocked() []int64 {
+	var toDelete []int64
+	for int64(len(m.byPos)) > m.maxSlots {
+		var victim *runtimeEntry
+		for el := m.lru.Back(); el != nil; el = el.Prev() {
+			e := el.Value.(*runtimeEntry)
+			if e.refs == 0 {
+				victim = e
+				break
+			}
+		}
+		if victim == nil {
+			break
+		}
+		if len(victim.meta.BlockID) > 0 {
+			idKey := lookupKey(victim.meta.BlockID, victim.key)
+			if m.byID[idKey] == victim {
+				delete(m.byID, idKey)
+			}
+		}
+		delete(m.byPos, victim.meta.Position)
+		if victim.elem != nil {
+			m.lru.Remove(victim.elem)
+		}
+		toDelete = append(toDelete, victim.meta.Position)
 	}
-	return m.PutSecure(ctx, meta, data, key)
+	return toDelete
 }
 
 // Position returns the current cachefile slot for a plaintext block without

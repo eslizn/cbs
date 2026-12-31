@@ -1,13 +1,17 @@
 package s3_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/xml"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -254,4 +258,103 @@ func TestS3_Batch2Regressions(t *testing.T) {
 		keys = append(keys, info.Key)
 	}
 	require.Equal(t, []string{"a.bcv"}, keys)
+}
+
+func TestS3_SeekerPutAndDeleteBatch(t *testing.T) {
+	ctx := context.Background()
+	var deleteCalls atomic.Int32
+	var deletedCounts []int
+	var mode string
+	var gotPutBody string
+	var gotPutIfMatch string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPut:
+			b, _ := io.ReadAll(r.Body)
+			gotPutBody = string(b)
+			gotPutIfMatch = r.Header.Get("If-Match")
+			w.Header().Set("ETag", `"etag-1"`)
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodPost && r.URL.Query().Has("delete"):
+			deleteCalls.Add(1)
+			raw, _ := io.ReadAll(r.Body)
+			var req struct {
+				Objects []struct {
+					Key string `xml:"Key"`
+				} `xml:"Object"`
+			}
+			_ = xml.Unmarshal(raw, &req)
+			deletedCounts = append(deletedCounts, len(req.Objects))
+			w.Header().Set("Content-Type", "application/xml")
+			switch mode {
+			case "nosuchkey":
+				_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?><DeleteResult><Error><Key>sub/k0</Key><Code>NoSuchKey</Code><Message>missing</Message></Error></DeleteResult>`)
+			case "itemerr":
+				_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?><DeleteResult><Error><Key>sub/k1</Key><Code>AccessDenied</Code><Message>denied</Message></Error></DeleteResult>`)
+			case "rpcerr":
+				w.WriteHeader(http.StatusInternalServerError)
+			default:
+				_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?><DeleteResult></DeleteResult>`)
+			}
+		}
+	}))
+	defer server.Close()
+
+	bk, err := s3.New(ctx, s3.Config{
+		Region:         "us-east-1",
+		Bucket:         "fixture",
+		KeyPrefix:      "sub",
+		Endpoint:       server.URL,
+		UsePathStyle:   true,
+		AWSAccessKeyID: "test",
+		AWSSecretKey:   "test",
+	})
+	require.NoError(t, err)
+	require.True(t, bk.Capabilities().BatchDelete)
+
+	// Seeker fast path (*bytes.Reader) on Put and PutIfMatch.
+	_, err = bk.Put(ctx, "seek.bcv", bytes.NewReader([]byte("hello-seeker")), backend.PutOptions{ContentType: "application/octet-stream"})
+	require.NoError(t, err)
+	require.Equal(t, "hello-seeker", gotPutBody)
+
+	_, err = bk.PutIfMatch(ctx, "seek.bcv", bytes.NewReader([]byte("cond-seeker")), backend.PutOptions{}, "e0")
+	require.NoError(t, err)
+	require.Equal(t, "cond-seeker", gotPutBody)
+	require.Equal(t, `"e0"`, gotPutIfMatch)
+
+	// Non-seeker io.Reader fallback.
+	_, err = bk.Put(ctx, "noseek.bcv", io.NopCloser(bytes.NewReader([]byte("fallback"))), backend.PutOptions{})
+	require.NoError(t, err)
+	require.Equal(t, "fallback", gotPutBody)
+
+	// Empty DeleteBatch is a no-op.
+	require.NoError(t, bk.DeleteBatch(ctx, nil))
+	require.Equal(t, int32(0), deleteCalls.Load())
+
+	// Invalid key fails before any RPC.
+	require.ErrorIs(t, bk.DeleteBatch(ctx, []string{"good.bcv", "../bad"}), backend.ErrInvalidKey)
+	require.Equal(t, int32(0), deleteCalls.Load())
+
+	// >1000 keys splits into two DeleteObjects RPCs (1000 + 5).
+	many := make([]string, 1005)
+	for i := range many {
+		many[i] = fmt.Sprintf("k%d", i)
+	}
+	require.NoError(t, bk.DeleteBatch(ctx, many))
+	require.Equal(t, int32(2), deleteCalls.Load())
+	require.Equal(t, []int{1000, 5}, deletedCounts)
+
+	// NoSuchKey item errors are treated as idempotent success.
+	mode = "nosuchkey"
+	require.NoError(t, bk.DeleteBatch(ctx, []string{"k0"}))
+
+	// Non-NoSuchKey item error surfaces with prefix stripped.
+	mode = "itemerr"
+	err = bk.DeleteBatch(ctx, []string{"k1"})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "s3 delete k1: AccessDenied: denied")
+
+	// RPC error propagates.
+	mode = "rpcerr"
+	require.Error(t, bk.DeleteBatch(ctx, []string{"k2"}))
 }

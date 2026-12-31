@@ -129,6 +129,19 @@ func (t *Tracker) AppendBlock(_ context.Context, b BlockUpload) error {
 	return t.persist()
 }
 
+// AppendBlocks records multiple block uploads in a single atomic rewrite of
+// the state file.
+func (t *Tracker) AppendBlocks(_ context.Context, blocks []BlockUpload) error {
+	if t.state == nil {
+		return errors.New("state: AppendBlocks before Begin")
+	}
+	if len(blocks) == 0 {
+		return nil
+	}
+	t.state.BlocksUploaded = append(t.state.BlocksUploaded, blocks...)
+	return t.persist()
+}
+
 // MarkManifestPutStarted flips the manifestPutStarted flag (step 6).
 func (t *Tracker) MarkManifestPutStarted(_ context.Context) error {
 	if t.state == nil {

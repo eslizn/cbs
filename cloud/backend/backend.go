@@ -89,6 +89,12 @@ type Backend interface {
 	Capabilities() Capabilities
 }
 
+// BatchDeleter is an optional extension implemented by backends (such as S3)
+// that support multi-object deletion in a single RPC.
+type BatchDeleter interface {
+	DeleteBatch(ctx context.Context, keys []string) error
+}
+
 // Sentinel errors. Callers use errors.Is.
 var (
 	ErrNotFound           = errors.New("backend: not found")

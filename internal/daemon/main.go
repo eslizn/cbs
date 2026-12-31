@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	_ "github.com/eslizn/cbs"
 	"github.com/eslizn/cbs/cloud/backend"
@@ -55,6 +56,9 @@ func RunContext(ctx context.Context, args []string, stderr io.Writer) error {
 	cacheDir := flags.String("cache-dir", DefaultCacheDirectory(), "shared cache directory")
 	blockSizeFlag := flags.String("block-size", "", "cache block size (for example 4M or 64K; empty auto-adopts from first attached container, default 4M)")
 	fsRoot := flags.String("fs-root", "", "allowed root directory for storage=fs containers (empty disables storage=fs)")
+	httpTimeout := flags.Int("httptimeout", 60, "HTTP request timeout in seconds")
+	httpLogTimeout := flags.Int("httplogtimeout", 3600, "HTTP log entry retention timeout in seconds (0 disables expiration)")
+	httpLogNEntry := flags.Int("httplognentry", 1000, "maximum HTTP log entries retained (0 disables HTTP logging)")
 	logLevel := flags.String("log-level", "info", "log level: debug, info, warn, or error")
 	if err := flags.Parse(args); err != nil {
 		if err == flag.ErrHelp {
@@ -64,6 +68,9 @@ func RunContext(ctx context.Context, args []string, stderr io.Writer) error {
 	}
 	if flags.NArg() != 0 {
 		return fmt.Errorf("usage: cbs daemon [options]")
+	}
+	if *httpTimeout < 0 || *httpLogTimeout < 0 || *httpLogNEntry < 0 {
+		return fmt.Errorf("http timeout and log limits must not be negative")
 	}
 	logger, err := newDaemonLogger(stderr, *logLevel)
 	if err != nil {
@@ -86,7 +93,7 @@ func RunContext(ctx context.Context, args []string, stderr io.Writer) error {
 		return err
 	}
 	defer listener.Close()
-	factory := newBackendFactory(*fsRoot)
+	factory := newBackendFactoryWithTimeout(*fsRoot, time.Duration(*httpTimeout)*time.Second)
 	openDB := func(ctx context.Context, path string) (*sql.DB, error) {
 		dsn := path
 		if !strings.Contains(dsn, "?") {
@@ -103,7 +110,15 @@ func RunContext(ctx context.Context, args []string, stderr io.Writer) error {
 		}
 		return db, nil
 	}
-	svc, err := service.New(ctx, dir, blockSize, size, openDB, factory)
+	svcOpts := service.Options{
+		HTTPLogTimeout:  time.Duration(*httpLogTimeout) * time.Second,
+		HTTPLogMax:      *httpLogNEntry,
+		HTTPLogDisabled: *httpLogNEntry == 0,
+	}
+	if *httpLogTimeout == 0 {
+		svcOpts.HTTPLogTimeout = -1
+	}
+	svc, err := service.NewWithOptions(ctx, dir, blockSize, size, openDB, factory, svcOpts)
 	if err != nil {
 		return err
 	}
@@ -194,6 +209,10 @@ func parseBlockSize(value string) (int64, error) {
 }
 
 func newBackendFactory(fsRoot string) service.BackendFactory {
+	return newBackendFactoryWithTimeout(fsRoot, 0)
+}
+
+func newBackendFactoryWithTimeout(fsRoot string, httpTimeout time.Duration) service.BackendFactory {
 	return func(ctx context.Context, storage, account, containerName, auth string) (backend.Backend, error) {
 		switch strings.ToLower(storage) {
 		case "s3":
@@ -217,7 +236,8 @@ func newBackendFactory(fsRoot string) service.BackendFactory {
 			return s3.New(ctx, s3.Config{Region: accountConfig.Region, Bucket: containerName,
 				Endpoint: accountConfig.Endpoint, KeyPrefix: accountConfig.KeyPrefix,
 				UsePathStyle: accountConfig.UsePathStyle, AWSAccessKeyID: accountConfig.AccessKeyID,
-				AWSSecretKey: authConfig.SecretKey, AWSSessionToken: authConfig.SessionToken})
+				AWSSecretKey: authConfig.SecretKey, AWSSessionToken: authConfig.SessionToken,
+				HTTPTimeout: httpTimeout})
 		case "azure":
 			return azure.New(azure.Config{AccountName: account, AccountKey: auth, Container: containerName})
 		case "google":

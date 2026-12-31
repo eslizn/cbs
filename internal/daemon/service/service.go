@@ -32,7 +32,22 @@ type Service struct {
 	sessions         map[uint64]*sessionState
 	httpLog          []httpLogEntry
 	nextLogID        int64
+	httpLogMax       int
+	httpLogTimeout   time.Duration
+	httpLogDisabled  bool
 }
+
+// Options configures optional daemon runtime parameters.
+type Options struct {
+	HTTPLogTimeout  time.Duration // default 3600s; < 0 disables expiration
+	HTTPLogMax      int           // default 1000
+	HTTPLogDisabled bool          // true disables HTTP logging
+}
+
+const (
+	defaultHTTPLogTimeout = 3600 * time.Second
+	defaultHTTPLogMax     = 1000
+)
 
 func (s *Service) BlockSize() int64 {
 	s.mu.Lock()
@@ -72,6 +87,10 @@ type sessionState struct {
 }
 
 func New(ctx context.Context, dir string, blockSize, maxCacheBytes int64, openDB cachefile.DBOpener, factory BackendFactory) (*Service, error) {
+	return NewWithOptions(ctx, dir, blockSize, maxCacheBytes, openDB, factory, Options{})
+}
+
+func NewWithOptions(ctx context.Context, dir string, blockSize, maxCacheBytes int64, openDB cachefile.DBOpener, factory BackendFactory, opts Options) (*Service, error) {
 	if blockSize < 0 {
 		return nil, errors.New("cloudsqlite daemon: block size must not be negative")
 	}
@@ -104,7 +123,26 @@ func New(ctx context.Context, dir string, blockSize, maxCacheBytes int64, openDB
 		cf.Close()
 		return nil, err
 	}
-	s := &Service{blockSize: openBlockSize, backends: factory, cache: cf, manager: m, containers: make(map[string]*containerState), sessions: make(map[uint64]*sessionState)}
+	m.SetSoftLimit(true)
+	logTimeout := opts.HTTPLogTimeout
+	if logTimeout == 0 {
+		logTimeout = defaultHTTPLogTimeout
+	}
+	logMax := opts.HTTPLogMax
+	if logMax <= 0 && !opts.HTTPLogDisabled {
+		logMax = defaultHTTPLogMax
+	}
+	s := &Service{
+		blockSize:       openBlockSize,
+		backends:        factory,
+		cache:           cf,
+		manager:         m,
+		containers:      make(map[string]*containerState),
+		sessions:        make(map[uint64]*sessionState),
+		httpLogMax:      logMax,
+		httpLogTimeout:  logTimeout,
+		httpLogDisabled: opts.HTTPLogDisabled,
+	}
 	metas, err := cf.ListContainers(ctx)
 	if err != nil {
 		cf.Close()
@@ -587,6 +625,7 @@ func (s *Service) vtabData(req protocol.VTabBody) ([]byte, error) {
 			}
 		}
 	case "bcv_http_log":
+		s.pruneHTTPLogLocked(time.Now())
 		for _, entry := range s.httpLog {
 			b.u64(uint64(entry.id))
 			b.u64(uint64(sqliteTimestamp(entry.start)))
@@ -621,6 +660,30 @@ func (s *Service) vtabData(req protocol.VTabBody) ([]byte, error) {
 	return b.data, nil
 }
 
+func (s *Service) pruneHTTPLogLocked(now time.Time) {
+	if s.httpLogDisabled {
+		s.httpLog = nil
+		return
+	}
+	if s.httpLogTimeout > 0 && len(s.httpLog) > 0 {
+		cutoff := now.Add(-s.httpLogTimeout)
+		drop := 0
+		for drop < len(s.httpLog) && s.httpLog[drop].end.Before(cutoff) {
+			drop++
+		}
+		if drop > 0 {
+			s.httpLog = s.httpLog[drop:]
+		}
+	}
+	maxEntries := s.httpLogMax
+	if maxEntries <= 0 {
+		maxEntries = defaultHTTPLogMax
+	}
+	if len(s.httpLog) > maxEntries {
+		s.httpLog = s.httpLog[len(s.httpLog)-maxEntries:]
+	}
+}
+
 func sqliteTimestamp(t time.Time) int64 {
 	const julianUnixEpochMs = int64(24405875) * 86400000 / 10
 	return julianUnixEpochMs + t.UnixMilli()
@@ -642,18 +705,18 @@ func (s *Service) backendReadAll(ctx context.Context, b backend.Backend, key, cl
 	}
 	end := time.Now()
 	s.mu.Lock()
-	s.nextLogID++
-	entry := httpLogEntry{id: s.nextLogID, start: start, end: end, method: "GET", client: clientName, uri: key}
-	if err == nil {
-		entry.httpcode = 200
-	} else if errors.Is(err, backend.ErrNotFound) {
-		entry.httpcode = 404
-	} else {
-		entry.httpcode = 500
-	}
-	s.httpLog = append(s.httpLog, entry)
-	if len(s.httpLog) > 4096 {
-		s.httpLog = s.httpLog[len(s.httpLog)-4096:]
+	if !s.httpLogDisabled {
+		s.nextLogID++
+		entry := httpLogEntry{id: s.nextLogID, start: start, end: end, method: "GET", client: clientName, uri: key}
+		if err == nil {
+			entry.httpcode = 200
+		} else if errors.Is(err, backend.ErrNotFound) {
+			entry.httpcode = 404
+		} else {
+			entry.httpcode = 500
+		}
+		s.httpLog = append(s.httpLog, entry)
+		s.pruneHTTPLogLocked(end)
 	}
 	return data, etag, err
 }

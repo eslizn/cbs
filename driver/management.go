@@ -97,25 +97,114 @@ func (s *localManagementSource) ManagementRows(ctx context.Context, name string)
 	}
 	switch name {
 	case "bcv_container":
-		add(textValue("main"), textValue(s.state.storage), textValue(s.state.account), textValue(s.state.container), intValue(0))
+		add(textValue("main"), textValue(s.state.storage), textValue(s.state.account), textValue(s.state.container), intValue(int64(len(snap.Manifest.DelBlocks))))
 	case "bcv_database":
-		slots, _ := s.state.cache.Stats()
-		db := snap.DB
-		add(textValue("main"), textValue(db.Name), intValue(int64(len(db.BlocksOrig))), intValue(int64(slots)), intValue(0), intValue(0), textValue(""), intValue(1), intValue(0), intValue(0))
+		bs := int64(snap.Manifest.BlockSize)
+		for i := range snap.Manifest.DBs {
+			db := &snap.Manifest.DBs[i]
+			isOpenDB := !db.Deleted && db.Name == s.state.dbName
+			nblock := len(db.BlocksOrig)
+			if db.Deleted {
+				nblock = 0
+			} else if isOpenDB && bs > 0 {
+				if sz, err := s.state.cbsFile.FileSize(ctx); err == nil {
+					if logical := int((sz + bs - 1) / bs); logical > nblock {
+						nblock = logical
+					}
+				}
+			}
+			var ncache int64
+			for blk := 0; blk < nblock; blk++ {
+				dirty := isOpenDB && s.state.cbsFile.IsBlockDirty(int64(blk))
+				cached := dirty
+				if !cached && blk < len(db.BlocksOrig) && s.state.cache != nil {
+					cached = s.state.cache.Has(db.BlocksOrig[blk].String())
+				}
+				if cached {
+					ncache++
+				}
+			}
+			var ndirty, walfile, nclient, nprefetch, ntrans int64
+			if isOpenDB {
+				ndirty = int64(s.state.cbsFile.DirtyCount())
+				if s.state.wal != nil && s.state.wal.MxFrame() > 0 {
+					walfile = 1
+				}
+				nclient = 1
+				nprefetch = int64(s.state.activePrefetches.Load())
+				ntrans = int64(s.state.activeTx.Load())
+			}
+			state := ""
+			if db.Deleted {
+				state = "deleted"
+			}
+			add(textValue("main"), textValue(db.Name), intValue(int64(nblock)), intValue(ncache), intValue(ndirty), intValue(walfile), textValue(state), intValue(nclient), intValue(nprefetch), intValue(ntrans))
+		}
 	case "bcv_block":
-		for i, id := range snap.DB.BlocksOrig {
-			add(textValue("main"), textValue(snap.DB.Name), intValue(int64(i)), blobValue(id), intValue(0), intValue(0))
+		bs := int64(snap.Manifest.BlockSize)
+		for i := range snap.Manifest.DBs {
+			db := &snap.Manifest.DBs[i]
+			if db.Deleted {
+				continue
+			}
+			isOpenDB := db.Name == s.state.dbName
+			nblock := len(db.BlocksOrig)
+			if isOpenDB && bs > 0 {
+				if sz, err := s.state.cbsFile.FileSize(ctx); err == nil {
+					if logical := int((sz + bs - 1) / bs); logical > nblock {
+						nblock = logical
+					}
+				}
+			}
+			for blk := 0; blk < nblock; blk++ {
+				dirty := isOpenDB && s.state.cbsFile.IsBlockDirty(int64(blk))
+				var dirtyInt, cachedInt int64
+				if dirty {
+					dirtyInt = 1
+					cachedInt = 1
+				}
+				if blk < len(db.BlocksOrig) {
+					id := db.BlocksOrig[blk]
+					if cachedInt == 0 && s.state.cache != nil && s.state.cache.Has(id.String()) {
+						cachedInt = 1
+					}
+					add(textValue("main"), textValue(db.Name), intValue(int64(blk)), blobValue(id), intValue(cachedInt), intValue(dirtyInt))
+				} else {
+					add(textValue("main"), textValue(db.Name), intValue(int64(blk)), format.Value{Kind: format.ValueNull}, intValue(cachedInt), intValue(dirtyInt))
+				}
+			}
 		}
 	case "bcv_stat":
-		slots, pinned := s.state.cache.Stats()
-		add(textValue("ncache"), intValue(int64(slots)))
+		var slots, pinned, maxSlots int
+		if s.state.cache != nil {
+			slots, pinned = s.state.cache.Stats()
+			maxSlots = s.state.cache.MaxSlots()
+		}
+		var manBytes int64
+		if enc, err := snap.Manifest.Encode(); err == nil {
+			manBytes = int64(len(enc))
+		}
+		memUsed := int64(slots)*int64(snap.Manifest.BlockSize) + manBytes
+		highwater := s.state.updateMemoryHighwater(memUsed)
 		add(textValue("nlock"), intValue(int64(pinned)))
-		add(textValue("cachesize"), intValue(int64(slots)))
-		add(textValue("memory_used"), intValue(0))
-		add(textValue("memory_highwater"), intValue(0))
-		add(textValue("memory_manifest"), intValue(1))
+		add(textValue("ncache"), intValue(int64(slots)))
+		add(textValue("cachesize"), intValue(int64(maxSlots)))
+		add(textValue("memory_used"), intValue(memUsed))
+		add(textValue("memory_highwater"), intValue(highwater))
+		add(textValue("memory_manifest"), intValue(manBytes))
 	case "bcv_http_log":
-		// No HTTP log entries are retained by the daemonless backend yet.
+		for _, entry := range s.state.httpLog.snapshot(time.Now()) {
+			add(
+				intValue(entry.id),
+				textValue(entry.start.UTC().Format("2006-01-02 15:04:05.000")),
+				textValue(entry.end.UTC().Format("2006-01-02 15:04:05.000")),
+				textValue(entry.method),
+				textValue(entry.client),
+				textValue(entry.logmsg),
+				textValue(entry.uri),
+				intValue(int64(entry.httpcode)),
+			)
+		}
 	}
 	return schema, rows, ctx.Err()
 }

@@ -5,6 +5,7 @@ import (
 	"database/sql/driver"
 	"fmt"
 	"math"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -244,38 +245,90 @@ func valueKeyOf(v format.Value) string {
 // execReindex rebuilds the selected index b-trees by deleting and
 // re-inserting every key from the underlying table.
 func (s *Stmt) execReindex(ctx context.Context, st *ast.ReindexStmt) (driver.Result, error) {
+	cat := s.catalog
+	attachedReadOnly := false
+	if st.Schema != "" && !strings.EqualFold(st.Schema, "main") {
+		if strings.EqualFold(st.Schema, "temp") {
+			cat = s.catalog
+		} else if adb, ok := s.conn.attached[strings.ToLower(st.Schema)]; ok && adb != nil {
+			cat = adb.catalog
+			attachedReadOnly = true
+		} else {
+			return nil, fmt.Errorf("unknown database %s", st.Schema)
+		}
+	}
 	var targets []*analyzer.Index
-	if st.Name == "" {
-		for _, tbl := range s.catalog.Tables() {
-			if tbl.WithoutRowID && tbl.RootPage > 1 {
-				targets = append(targets, &analyzer.Index{Table: tbl.Name, RootPage: tbl.RootPage, PrimaryKey: true, Unique: true})
-			}
+	seen := make(map[*analyzer.Index]bool)
+	addTarget := func(idx *analyzer.Index) {
+		if idx == nil || seen[idx] {
+			return
+		}
+		seen[idx] = true
+		targets = append(targets, idx)
+	}
+	switch {
+	case st.Expressions:
+		for _, tbl := range cat.Tables() {
 			for _, idx := range tbl.Indexes {
-				if !idx.PrimaryKey || tbl.WithoutRowID {
-					targets = append(targets, idx)
+				if (!idx.PrimaryKey || tbl.WithoutRowID) && indexIsExprOrPartial(idx) {
+					addTarget(idx)
 				}
 			}
 		}
-	} else if tbl := s.catalog.Lookup(st.Name); tbl != nil {
-		if tbl.WithoutRowID && tbl.RootPage > 1 {
-			targets = append(targets, &analyzer.Index{Table: tbl.Name, RootPage: tbl.RootPage, PrimaryKey: true, Unique: true})
-		}
-		for _, idx := range tbl.Indexes {
-			if !idx.PrimaryKey || tbl.WithoutRowID {
-				targets = append(targets, idx)
+	case st.Name == "":
+		for _, tbl := range cat.Tables() {
+			if tbl.WithoutRowID && tbl.RootPage > 1 {
+				addTarget(&analyzer.Index{Table: tbl.Name, RootPage: tbl.RootPage, PrimaryKey: true, Unique: true})
+			}
+			for _, idx := range tbl.Indexes {
+				if !idx.PrimaryKey || tbl.WithoutRowID {
+					addTarget(idx)
+				}
 			}
 		}
-	} else if idx := catalogFindIndex(s.catalog, st.Name); idx != nil {
-		targets = append(targets, idx)
-	} else {
-		return nil, fmt.Errorf("unable to identify the object to be reindexed")
+	default:
+		matched := false
+		if tbl := cat.Lookup(st.Name); tbl != nil {
+			matched = true
+			if tbl.WithoutRowID && tbl.RootPage > 1 {
+				addTarget(&analyzer.Index{Table: tbl.Name, RootPage: tbl.RootPage, PrimaryKey: true, Unique: true})
+			}
+			for _, idx := range tbl.Indexes {
+				if !idx.PrimaryKey || tbl.WithoutRowID {
+					addTarget(idx)
+				}
+			}
+		}
+		if idx := catalogFindIndex(cat, st.Name); idx != nil {
+			matched = true
+			addTarget(idx)
+		}
+		// Match built-in collation names (SQLite unions collation + table/index).
+		switch strings.ToUpper(st.Name) {
+		case "BINARY", "NOCASE", "RTRIM":
+			matched = true
+			coll := strings.ToUpper(st.Name)
+			for _, tbl := range cat.Tables() {
+				for _, idx := range tbl.Indexes {
+					if indexUsesCollation(tbl, idx, coll) {
+						addTarget(idx)
+					}
+				}
+			}
+		}
+		if !matched {
+			return nil, fmt.Errorf("unable to identify the object to be reindexed")
+		}
 	}
 	if len(targets) == 0 {
 		return &ExecResult{}, nil
 	}
+	if attachedReadOnly {
+		return nil, errs.New(errs.ReadOnly, "attempt to write a readonly database")
+	}
 	_, err := s.withTx(ctx, func(tx *pager.Tx) (*ExecResult, bool, error) {
 		for _, idx := range targets {
-			if err := rebuildIndex(ctx, tx, s.catalog.Lookup(idx.Table), idx, s.conn.hdr.PageSize, uint32(s.conn.hdr.ReservedPerPage)); err != nil {
+			if err := rebuildIndex(ctx, tx, cat.Lookup(idx.Table), idx, s.conn.hdr.PageSize, uint32(s.conn.hdr.ReservedPerPage)); err != nil {
 				return nil, false, err
 			}
 		}
@@ -285,6 +338,52 @@ func (s *Stmt) execReindex(ctx context.Context, st *ast.ReindexStmt) (driver.Res
 		return nil, err
 	}
 	return &ExecResult{}, nil
+}
+
+func indexIsExprOrPartial(idx *analyzer.Index) bool {
+	if idx.Where != nil {
+		return true
+	}
+	for _, cid := range idx.Columns {
+		if cid == -2 {
+			return true
+		}
+	}
+	for _, k := range idx.Keys {
+		if k.Expr != nil {
+			return true
+		}
+	}
+	return false
+}
+
+func indexUsesCollation(tbl *analyzer.Table, idx *analyzer.Index, coll string) bool {
+	for i, k := range idx.Keys {
+		effective := k.Collate
+		if effective == "" && i < len(idx.Columns) && idx.Columns[i] >= 0 && idx.Columns[i] < len(tbl.Columns) {
+			effective = tbl.Columns[idx.Columns[i]].Collation
+		}
+		if effective == "" {
+			effective = "BINARY"
+		}
+		if strings.EqualFold(effective, coll) {
+			return true
+		}
+	}
+	if len(idx.Keys) == 0 {
+		for _, cid := range idx.Columns {
+			if cid >= 0 && cid < len(tbl.Columns) {
+				effective := tbl.Columns[cid].Collation
+				if effective == "" {
+					effective = "BINARY"
+				}
+				if strings.EqualFold(effective, coll) {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // rebuildIndex wipes an index b-tree (freeing all non-root pages and
@@ -392,6 +491,52 @@ func rebuildIndex(ctx context.Context, tx *pager.Tx, tbl *analyzer.Table, idx *a
 	return nil
 }
 
+func parseVacuumTarget(target string, defaultReserve uint8) (path string, reserve uint8, err error) {
+	reserve = defaultReserve
+	if !strings.HasPrefix(target, "file:") {
+		return target, reserve, nil
+	}
+	u, err := url.Parse(target)
+	if err != nil {
+		return "", 0, fmt.Errorf("invalid VACUUM INTO URI %q: %w", target, err)
+	}
+	if u.Host != "" && !strings.EqualFold(u.Host, "localhost") {
+		return "", 0, fmt.Errorf("invalid VACUUM INTO URI host %q", u.Host)
+	}
+	if raw := u.Query().Get("reserve"); raw != "" {
+		v, pErr := strconv.Atoi(raw)
+		if pErr != nil || v < 0 || v > 255 {
+			return "", 0, fmt.Errorf("invalid reserve value in VACUUM INTO URI: %q", raw)
+		}
+		reserve = uint8(v)
+	}
+	if u.Opaque != "" {
+		decoded, uErr := url.PathUnescape(u.Opaque)
+		if uErr != nil {
+			return "", 0, fmt.Errorf("invalid VACUUM INTO URI path %q: %w", target, uErr)
+		}
+		path = decoded
+	} else {
+		path = u.Path
+	}
+	if path == "" {
+		return "", 0, fmt.Errorf("empty file path in VACUUM INTO URI %q", target)
+	}
+	return path, reserve, nil
+}
+
+func liveDBReserve(ctx context.Context, c *Conn) uint8 {
+	reserve := c.hdr.ReservedPerPage
+	if c.pager != nil {
+		if page, err := c.pager.ReadPage(ctx, 1); err == nil && len(page) >= format.HeaderSize {
+			if h, err := format.DecodeDBHeader(page[:format.HeaderSize]); err == nil {
+				reserve = h.ReservedPerPage
+			}
+		}
+	}
+	return reserve
+}
+
 // execVacuum implements VACUUM and VACUUM INTO: the database is rebuilt
 // into a fresh file (schema replayed, rows copied) and, for the
 // in-place form, atomically swapped over the original.
@@ -399,11 +544,16 @@ func (s *Stmt) execVacuum(ctx context.Context, st *ast.VacuumStmt) (driver.Resul
 	if s.conn.openTx != nil {
 		return nil, fmt.Errorf("cannot VACUUM from within a transaction")
 	}
+	liveReserve := liveDBReserve(ctx, s.conn)
 	if st.Target != "" {
-		if _, err := os.Stat(st.Target); err == nil {
-			return nil, fmt.Errorf("cannot VACUUM into an existing file: %s", st.Target)
+		targetPath, reserve, err := parseVacuumTarget(st.Target, liveReserve)
+		if err != nil {
+			return nil, err
 		}
-		if err := vacuumCopy(ctx, s.conn, st.Target); err != nil {
+		if _, err := os.Stat(targetPath); err == nil {
+			return nil, fmt.Errorf("cannot VACUUM into an existing file: %s", targetPath)
+		}
+		if err := vacuumCopyWithReserve(ctx, s.conn, targetPath, reserve); err != nil {
 			return nil, err
 		}
 		return &ExecResult{}, nil
@@ -413,18 +563,6 @@ func (s *Stmt) execVacuum(ctx context.Context, st *ast.VacuumStmt) (driver.Resul
 	}
 	if queryOnly, _ := s.conn.runtime.Pragma("query_only"); queryOnly.Int != 0 {
 		return nil, errs.New(errs.ReadOnly, "attempt to write a readonly database")
-	}
-	if s.conn.databasePath == "" {
-		return nil, fmt.Errorf("%w: in-place VACUUM requires a local file database", ErrUnsupported)
-	}
-	// In-place VACUUM: rebuild into a temporary file next to the
-	// database, then swap it over atomically.
-	dir := filepath.Dir(s.conn.databasePath)
-	tmp := filepath.Join(dir, fmt.Sprintf(".cbs-vacuum-%d", os.Getpid()))
-	_ = os.Remove(tmp)
-	if err := vacuumCopy(ctx, s.conn, tmp); err != nil {
-		_ = os.Remove(tmp)
-		return nil, err
 	}
 	c := s.conn
 	// TEMP tables and views are connection-scoped: they never appear in
@@ -474,6 +612,88 @@ func (s *Stmt) execVacuum(ctx context.Context, st *ast.VacuumStmt) (driver.Resul
 	for _, v := range c.catalog.TempViews {
 		tempViews = append(tempViews, v)
 	}
+
+	var (
+		reopened *Conn
+		dir, tmp string
+		err      error
+	)
+	if c.cbs == nil && c.databasePath == "" {
+		dst, err := openMemoryWithReserve(ctx, liveReserve)
+		if err != nil {
+			return nil, err
+		}
+		if err := vacuumCopyToConn(ctx, c, dst); err != nil {
+			_ = dst.Close()
+			return nil, err
+		}
+		if c.closer != nil {
+			c.closer()
+		}
+		c.pager = dst.pager
+		c.wpager = dst.wpager
+		c.wal = dst.wal
+		c.hdr = dst.hdr
+		c.catalog = dst.catalog
+		c.closer = dst.closer
+		c.pristine = false
+		c.schemaVersion++
+		reopened = dst
+		goto recreateTemp
+	}
+	if c.cbs != nil {
+		dst, err := openMemoryWithReserve(ctx, liveReserve)
+		if err != nil {
+			return nil, err
+		}
+		if err := vacuumCopyToConn(ctx, c, dst); err != nil {
+			_ = dst.Close()
+			return nil, err
+		}
+		sz, _ := dst.memFile.FileSize(ctx)
+		data := make([]byte, sz)
+		_, _ = dst.memFile.ReadAt(ctx, data, 0)
+		_ = dst.Close()
+		if err := c.cbs.cbsFile.ReplaceContent(ctx, data); err != nil {
+			return nil, fmt.Errorf("VACUUM: replace CBS content: %w", err)
+		}
+		if c.wal != nil {
+			if err := c.wal.Reset(ctx); err != nil {
+				return nil, fmt.Errorf("VACUUM: reset WAL: %w", err)
+			}
+		}
+		if inv, ok := c.pager.(pager.CacheInvalidator); ok {
+			inv.InvalidateCache()
+		}
+		if c.wpager != nil {
+			c.wpager.InvalidateCache()
+		}
+		c.hdr = dst.hdr
+		c.catalog = dst.catalog
+		c.mu.Lock()
+		if c.cbs.autoUpload {
+			if err := c.drainWALToCBS(ctx); err != nil {
+				c.mu.Unlock()
+				return nil, err
+			}
+		}
+		c.mu.Unlock()
+		c.pristine = false
+		c.schemaVersion++
+		reopened = c
+		goto recreateTemp
+	}
+	// In-place VACUUM: rebuild into a temporary file next to the
+	// database, then swap it over atomically.
+	dir = filepath.Dir(c.databasePath)
+	tmp = filepath.Join(dir, fmt.Sprintf(".cbs-vacuum-%d", os.Getpid()))
+	_ = os.Remove(tmp)
+	_ = os.Remove(tmp + "-wal")
+	if err := vacuumCopyWithReserve(ctx, c, tmp, liveReserve); err != nil {
+		_ = os.Remove(tmp)
+		_ = os.Remove(tmp + "-wal")
+		return nil, err
+	}
 	// Close every handle the current connection holds (pager, WAL and
 	// the raw WAL file), then drop the stale -wal file and rename the
 	// rebuilt database over the original. Closing the raw WAL file is
@@ -493,13 +713,14 @@ func (s *Stmt) execVacuum(ctx context.Context, st *ast.VacuumStmt) (driver.Resul
 		_ = os.Rename(tmp+"-wal", c.databasePath+"-wal")
 	}
 
-	reopened, err := OpenLocalFile(ctx, c.databasePath, "rw")
+	reopened, err = OpenLocalFile(ctx, c.databasePath, "rw")
 	if err != nil {
 		return nil, fmt.Errorf("VACUUM: reopen failed: %w", err)
 	}
 	c.pager = reopened.pager
 	c.wpager = reopened.wpager
 	c.wal = reopened.wal
+	c.localFile = reopened.localFile
 	c.hdr = reopened.hdr
 	c.catalog = reopened.catalog
 	// The reopened connection owns fresh file handles; transfer its
@@ -508,6 +729,9 @@ func (s *Stmt) execVacuum(ctx context.Context, st *ast.VacuumStmt) (driver.Resul
 	c.closer = reopened.closer
 	c.pristine = false
 	c.schemaVersion++
+
+recreateTemp:
+
 	// Recreate connection-scoped TEMP objects in the rebuilt database.
 	for _, tc := range tempTables {
 		if tc.sql == "" {
@@ -588,21 +812,38 @@ func (s *Stmt) execVacuum(ctx context.Context, st *ast.VacuumStmt) (driver.Resul
 		}
 	}
 	installManagementTables(c.catalog, c.management)
+	if c.cbs != nil {
+		installKVTable(c.catalog, c.cbs.kvStore)
+	}
 	c.schemaVersion = reopened.schemaVersion
 
 	return &ExecResult{}, nil
 }
 
-// vacuumCopy rebuilds the source database into a fresh file at target:
-// the schema DDL is replayed and every table's rows are copied through
-// a second connection, then the header version fields are preserved.
+// vacuumCopy rebuilds the source database into a fresh file at target using
+// the source database's ReservedPerPage value.
 func vacuumCopy(ctx context.Context, src *Conn, target string) error {
-	dst, err := OpenLocalFile(ctx, target, "rwc")
+	return vacuumCopyWithReserve(ctx, src, target, liveDBReserve(ctx, src))
+}
+
+func vacuumCopyWithReserve(ctx context.Context, src *Conn, target string, reserve uint8) error {
+	dst, err := openLocalFileWithReserve(ctx, target, "rwc", reserve)
 	if err != nil {
 		return errs.Wrap(errs.CantOpen, "unable to open database file", err)
 	}
-	defer dst.Close()
+	if err := vacuumCopyToConn(ctx, src, dst); err != nil {
+		_ = dst.Close()
+		return err
+	}
+	dst.runtime.SetPragma("wal_autocheckpoint", format.Value{Kind: format.ValueInt, Int: 1})
+	_ = dst.Close()
+	_ = os.Remove(target + "-wal")
+	return nil
+}
 
+// vacuumCopyToConn replays the source database schema, header metadata, and
+// row data onto an already-open fresh destination connection.
+func vacuumCopyToConn(ctx context.Context, src, dst *Conn) error {
 	execDDL := func(sqlText string) error {
 		stmt, err := dst.PrepareContext(ctx, sqlText)
 		if err != nil {

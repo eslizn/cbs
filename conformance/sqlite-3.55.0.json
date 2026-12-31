@@ -457,6 +457,29 @@
       ]
     },
     {
+      "id": "json.json_array_insert",
+      "category": "json",
+      "title": "JSON ARRAY INSERT",
+      "reference": "https://www.sqlite.org/json1.html",
+      "status": "supported",
+      "packages": [
+        "sql/analyzer",
+        "exec",
+        "driver"
+      ],
+      "positive_cases": [
+        "json_array_insert inserts values at front, middle, [#], and [#-1] array indices (exec TestJSONArrayInsert)",
+        "json_array_insert with 1 argument normalizes JSON input"
+      ],
+      "boundary_cases": [
+        "auto-vivifies nested array paths like $.a[0], skips NULL paths, and leaves out-of-range targets unchanged",
+        "accepts both JSON text and JSONB blob inputs"
+      ],
+      "error_cases": [
+        "rejects even argument counts, root '$', existing object keys, and missing non-array keys with 'not an array element'"
+      ]
+    },
+    {
       "id": "json.json_array_length",
       "category": "json",
       "title": "JSON ARRAY LENGTH",
@@ -902,6 +925,27 @@
       ],
       "error_cases": [
         "blob values error (JSON cannot hold BLOB values)"
+      ]
+    },
+    {
+      "id": "json.jsonb_array_insert",
+      "category": "json",
+      "title": "JSONB ARRAY INSERT",
+      "reference": "https://www.sqlite.org/json1.html",
+      "status": "supported",
+      "packages": [
+        "sql/analyzer",
+        "exec",
+        "driver"
+      ],
+      "positive_cases": [
+        "jsonb_array_insert inserts values into JSONB arrays at front, middle, [#], and [#-1] indices (exec TestJSONArrayInsert)"
+      ],
+      "boundary_cases": [
+        "returns JSONB blob output and supports 1-argument JSONB normalization"
+      ],
+      "error_cases": [
+        "rejects even argument counts, root '$', existing object keys, and missing non-array keys"
       ]
     },
     {
@@ -2487,6 +2531,7 @@
       ],
       "positive_cases": [
         "checkpoint returns (busy, log, checkpointed)",
+        "PRAGMA wal_checkpoint(NOOP) reports log frames with zero checkpointed frames without modifying WAL or uploading CBS manifest (driver TestSQLite355_WALCheckpointNoop)",
         "internal/conformance TestReferenceTracer_PragmaStorage"
       ],
       "boundary_cases": [
@@ -5033,7 +5078,8 @@
         "internal/conformance TestReferenceTracer_AlterTable"
       ],
       "boundary_cases": [
-        "RENAME TO / RENAME COLUMN / ADD COLUMN / DROP COLUMN and ADD/DROP CONSTRAINT differential cases pass against the pinned reference"
+        "RENAME TO / RENAME COLUMN / ADD COLUMN / DROP COLUMN and ADD/DROP CONSTRAINT differential cases pass against the pinned reference",
+        "ALTER [COLUMN] SET/DROP NOT NULL [ON CONFLICT], anonymous ADD CHECK (...) [ON CONFLICT], and reserved keyword column quoting pass (driver TestSQLite355_AlterNotNullAndCheck)"
       ],
       "error_cases": [
         "error categories match the reference for all rejection cases"
@@ -5528,7 +5574,8 @@
       ],
       "positive_cases": [
         "REINDEX on an expression index (anr.reindex_expr_index)",
-        "REINDEX <table> rebuilds expression indexes along with column indexes (anr.reindex_table)"
+        "REINDEX <table> rebuilds expression indexes along with column indexes (anr.reindex_table)",
+        "REINDEX [schema.] EXPRESSIONS, quoted table \"expressions\", and built-in collation names (driver TestSQLite355_ReindexExpressionsAndCollation)"
       ],
       "boundary_cases": [
         "ANALYZE emits stat rows for expression indexes (anr.stat1_expr)"
@@ -5694,7 +5741,8 @@
         "internal/conformance TestReferenceTracer_Vacuum"
       ],
       "boundary_cases": [
-        "the rebuild is written through the connection WAL and swapped atomically"
+        "the rebuild is written through the connection WAL and swapped atomically",
+        "supports in-place VACUUM on :memory: and CBS containers (autoupload=0/1) preserving TEMP objects (driver TestSQLite355_VacuumReserveMemoryAndCBS)"
       ],
       "error_cases": [
         "VACUUM inside a transaction errors"
@@ -5716,7 +5764,8 @@
         "internal/conformance TestReferenceTracer_Vacuum"
       ],
       "boundary_cases": [
-        "user_version and application_id are preserved in the output"
+        "user_version and application_id are preserved in the output",
+        "supports file: URIs with ?reserve=N (0..255) initializing destination Page 1 ReservedPerPage (driver TestSQLite355_VacuumReserveMemoryAndCBS)"
       ],
       "error_cases": [
         "VACUUM INTO an existing file errors",
@@ -6412,7 +6461,8 @@
         "OR IGNORE skips and OR REPLACE replaces duplicate ids",
         "UPDATE of coordinates re-indexes and id changes move the row",
         "SAVEPOINT/ROLLBACK recovery and reopen persistence agree with the reference",
-        "RENAME and DROP maintain the shadow tables"
+        "RENAME and DROP maintain the shadow tables",
+        "trailing +aux auxiliary columns (up to 100, untyped affinity, _rowid a0..aN shadow DDL) survive splits and reopen (vtab TestRTreeAuxColumnsValidationAndDDL, driver TestSQLite355_RTreeAuxColumnsEndToEnd)"
       ],
       "error_cases": [
         "rtree constraint failed: (x1<=x2) and UNIQUE constraint failed match the reference"

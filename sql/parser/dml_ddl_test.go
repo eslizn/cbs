@@ -368,3 +368,26 @@ func TestParseCompoundInsertAndCTAS(t *testing.T) {
 		require.Error(t, err, bad)
 	}
 }
+
+func TestParse_AlterTableSQLite355AndVTabEdges(t *testing.T) {
+	stmts, err := Parse("CREATE VIRTUAL TABLE vt USING rtree(id, x1, x2, y1, y2, + 1)")
+	require.NoError(t, err)
+	vt := stmts[0].(*ast.CreateVirtualTableStmt)
+	require.Contains(t, vt.Args, "+ 1")
+
+	for _, bad := range []string{
+		"ALTER TABLE t ADD CONSTRAINT c CHECK (a > 0) ON CONFLICT BOGUS",
+		"ALTER TABLE t ADD CHECK (a >",
+		"ALTER TABLE t ADD CHECK (a > 0",
+		"ALTER TABLE t ADD CHECK (a > 0) ON CONFLICT BOGUS",
+		"ALTER TABLE t ALTER 123 SET NOT NULL",
+		"ALTER TABLE t ALTER a SET NULL",
+		"ALTER TABLE t ALTER a SET NOT NULL ON CONFLICT BOGUS",
+		"ALTER TABLE t ALTER a DROP NULL",
+		"ALTER TABLE t ALTER a RENAME",
+		"ALTER TABLE t VACUUM",
+	} {
+		_, err := Parse(bad)
+		require.Error(t, err, bad)
+	}
+}

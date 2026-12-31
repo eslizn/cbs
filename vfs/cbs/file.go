@@ -582,6 +582,21 @@ func (f *File) DirtyRange(blockIdx int64) (start int64, end int64, ok bool) {
 	return f.dirtyRange(blockIdx)
 }
 
+// DirtyCount reports the number of uncommitted dirty blocks held in memory.
+func (f *File) DirtyCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.dirty)
+}
+
+// IsBlockDirty reports whether blockIdx has an uncommitted dirty buffer.
+func (f *File) IsBlockDirty(blockIdx int64) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	_, ok := f.dirty[blockIdx]
+	return ok
+}
+
 // dirtyRangeForBlock computes the byte range [start, end) within a dirty
 // block buffer that actually differs from the original block. It references
 // the snapshot's BlocksOrig to find the original BlockID.
@@ -703,4 +718,32 @@ func (f *File) Close() error {
 		f.lockLevel = vfs.NoLock
 	}
 	return endErr
+}
+
+// ReplaceContent replaces the entire logical file content in memory by slicing
+// data into BlockSize-byte zero-padded dirty buffers, avoiding redundant reads
+// of superseded cloud blocks during in-place compaction (e.g. VACUUM).
+func (f *File) ReplaceContent(ctx context.Context, data []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if f.opts.ReadOnly {
+		return ErrReadOnly
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.closed {
+		return vfs.ErrFileClosed
+	}
+	bs := int(f.snap.Manifest.BlockSize)
+	next := make(map[int64][]byte)
+	for off, bidx := 0, int64(0); off < len(data); off, bidx = off+bs, bidx+1 {
+		buf := make([]byte, bs)
+		copy(buf, data[off:])
+		next[bidx] = buf
+	}
+	f.dirty = next
+	f.logicalSize = int64(len(data))
+	f.sizeKnown = true
+	return nil
 }

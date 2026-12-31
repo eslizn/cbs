@@ -45,6 +45,9 @@ func (s *Stmt) execSavepoint(ctx context.Context, statement *ast.SavepointStmt) 
 			}
 			return nil, err
 		}
+		if startedTx && s.conn.cbs != nil {
+			s.conn.cbs.activeTx.Store(1)
+		}
 		s.conn.savepoints = append(s.conn.savepoints, name)
 		s.conn.runtime.PushTransaction("savepoint:" + name)
 		s.notifyVtabSavepoint("savepoint", name)
@@ -136,13 +139,24 @@ func (c *Conn) clearTransactionRuntime() {
 	c.runtime.SetPragma("defer_foreign_keys", format.Value{Kind: format.ValueInt})
 }
 
+func (c *Conn) setOpenTx(tx *pager.Tx) {
+	c.openTx = tx
+	if c.cbs != nil {
+		if tx != nil {
+			c.cbs.activeTx.Store(1)
+		} else {
+			c.cbs.activeTx.Store(0)
+		}
+	}
+}
+
 // finishWriteCommit commits an active write transaction, clears transaction
 // state even on commit error, applies any auto-vacuum root-page moves,
 // notifies virtual tables, and drains WAL frames for CBS backends.
 // Caller must hold c.mu.
 func (c *Conn) finishWriteCommit(ctx context.Context, tx *pager.Tx, before int64, errPrefix string) error {
 	if err := tx.Commit(ctx); err != nil {
-		c.openTx = nil
+		c.setOpenTx(nil)
 		c.clearTransactionRuntime()
 		_ = c.notifyVtabTransaction("rollback")
 		_ = c.reloadCatalog(ctx, c.pager, true)
@@ -151,7 +165,7 @@ func (c *Conn) finishWriteCommit(ctx context.Context, tx *pager.Tx, before int64
 	c.recordOwnCommit(ctx, before)
 	c.pristine = false
 	moved := tx.MovedRoots()
-	c.openTx = nil
+	c.setOpenTx(nil)
 	c.clearTransactionRuntime()
 	// Auto-vacuum may have relocated root pages; rewrite the affected
 	// sqlite_schema.rootpage values and reload the catalog so the
@@ -165,11 +179,11 @@ func (c *Conn) finishWriteCommit(ctx context.Context, tx *pager.Tx, before int64
 	if err := c.notifyVtabTransaction("commit"); err != nil {
 		return err
 	}
-	if c.cbs != nil {
+	if c.cbs != nil && c.cbs.autoUpload {
 		if err := c.drainWALToCBS(ctx); err != nil {
 			return err
 		}
-	} else {
+	} else if c.cbs == nil {
 		c.maybeAutoCheckpointLocalWAL(ctx)
 	}
 	return nil
@@ -186,7 +200,7 @@ func (c *Conn) rollbackOpenTx(ctx context.Context) error {
 	if c.wpager != nil {
 		_ = c.openTx.Rollback()
 	}
-	c.openTx = nil
+	c.setOpenTx(nil)
 	c.clearTransactionRuntime()
 	vtabErr := c.notifyVtabTransaction("rollback")
 	if wasWrite {
@@ -214,11 +228,11 @@ func (s *Stmt) execBegin(ctx context.Context) (driver.Result, error) {
 	if err != nil {
 		return nil, err
 	}
-	s.conn.openTx = tx
+	s.conn.setOpenTx(tx)
 	s.conn.runtime.PushTransaction("transaction")
 	if err := s.conn.notifyVtabTransaction("begin"); err != nil {
 		_ = tx.Rollback()
-		s.conn.openTx = nil
+		s.conn.setOpenTx(nil)
 		s.conn.clearTransactionRuntime()
 		return nil, err
 	}
@@ -233,7 +247,7 @@ func (c *Conn) commitReadOnlyTx(ctx context.Context, tx *pager.Tx) error {
 	} else {
 		c.releaseDaemonReadLockLocked()
 	}
-	c.openTx = nil
+	c.setOpenTx(nil)
 	c.clearTransactionRuntime()
 	if commitErr != nil {
 		return fmt.Errorf("cbs: COMMIT read-only: %w", commitErr)

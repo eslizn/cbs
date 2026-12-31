@@ -106,7 +106,7 @@ func countBlockFiles(t *testing.T, dir string) int {
 		if filepath.Ext(name) != ".bcv" {
 			continue
 		}
-		if name == "manifest.bcv" || name == "bcv_kv.bcv" || name == "cleanup-lock.bcv" {
+		if name == "manifest.bcv" || name == "bcv_kv.bcv" || name == "cleanup.lock" {
 			continue
 		}
 		n++

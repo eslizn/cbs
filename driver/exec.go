@@ -55,6 +55,9 @@ func (s *Stmt) ExecContext(ctx context.Context, args []driver.NamedValue) (resul
 	if s.conn.isClosed() {
 		return nil, ErrConnClosed
 	}
+	if s.conn.cbs != nil && s.conn.clientName != "" && bcvClientFromContext(ctx) == "" {
+		ctx = withBCVClient(ctx, s.conn.clientName)
+	}
 	if err := s.conn.maybeReloadIfStale(ctx); err != nil {
 		return nil, err
 	}
@@ -305,11 +308,11 @@ func (s *Stmt) withTx(ctx context.Context, fn func(tx *pager.Tx) (*ExecResult, b
 			}
 			s.conn.recordOwnCommit(ctx, before)
 			s.conn.pristine = false
-			if s.conn.cbs != nil {
+			if s.conn.cbs != nil && s.conn.cbs.autoUpload {
 				if drainErr := s.conn.drainWALToCBS(ctx); drainErr != nil {
 					return res, drainErr
 				}
-			} else {
+			} else if s.conn.cbs == nil {
 				s.conn.maybeAutoCheckpointLocalWAL(ctx)
 			}
 			return res, err
@@ -356,13 +359,13 @@ func (s *Stmt) withTx(ctx context.Context, fn func(tx *pager.Tx) (*ExecResult, b
 		schemaChanged = true
 	}
 	// CBS container connections drain the just-committed WAL frames to the
-	// CBS file so they are visible to the pager's next upload. Plain
-	// local-file connections skip this step entirely.
-	if s.conn.cbs != nil {
+	// CBS file when autoupload is enabled (default). When autoupload=0, frames
+	// stay in local WAL until PRAGMA bcv_upload / Upload().
+	if s.conn.cbs != nil && s.conn.cbs.autoUpload {
 		if err := s.conn.drainWALToCBS(ctx); err != nil {
 			return nil, err
 		}
-	} else {
+	} else if s.conn.cbs == nil {
 		s.conn.maybeAutoCheckpointLocalWAL(ctx)
 	}
 	if schemaChanged {

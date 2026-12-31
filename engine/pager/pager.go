@@ -34,6 +34,12 @@ var (
 	ErrPageOutOfRange = errors.New("pager: page out of range")
 )
 
+// CacheInvalidator is implemented by pagers that buffer clean pages and need
+// external invalidation after a backing-file snapshot swap (e.g. CBS reload).
+type CacheInvalidator interface {
+	InvalidateCache()
+}
+
 // New returns a read-only Pager backed by file. Page size and reserved-per-
 // page bytes are taken from the supplied DBHeader (already decoded by the
 // caller from the first 100 bytes of the file).
@@ -48,6 +54,7 @@ func New(file vfs.File, hdr *format.DBHeader) (Pager, error) {
 		file:            file,
 		pageSize:        int(hdr.PageSize),
 		reservedPerPage: int(hdr.ReservedPerPage),
+		cache:           newPageCache(CacheConfig{}),
 	}, nil
 }
 
@@ -55,10 +62,18 @@ type filePager struct {
 	file            vfs.File
 	pageSize        int
 	reservedPerPage int
+	cache           pageCache
 }
 
-func (p *filePager) PageSize() int   { return p.pageSize }
-func (p *filePager) UsableSize() int { return p.pageSize - p.reservedPerPage }
+var (
+	_ Pager            = (*filePager)(nil)
+	_ BTreePageCacher  = (*filePager)(nil)
+	_ CacheInvalidator = (*filePager)(nil)
+)
+
+func (p *filePager) PageSize() int    { return p.pageSize }
+func (p *filePager) UsableSize() int  { return p.pageSize - p.reservedPerPage }
+func (p *filePager) InvalidateCache() { p.cache.clear() }
 
 func (p *filePager) PageCount(ctx context.Context) (PageNo, error) {
 	size, err := p.file.FileSize(ctx)
@@ -72,16 +87,22 @@ func (p *filePager) ReadPage(ctx context.Context, pgno PageNo) ([]byte, error) {
 	if pgno == 0 {
 		return nil, ErrInvalidPageNo
 	}
-	off := int64(pgno-1) * int64(p.pageSize)
-	buf := make([]byte, p.pageSize)
-	n, err := p.file.ReadAt(ctx, buf, off)
-	if err != nil {
-		return nil, err
-	}
-	if n != p.pageSize {
+	buf, err := readPageCached(ctx, p.file, pgno, p.pageSize, &p.cache)
+	if errors.Is(err, ErrInvalidPageNo) {
 		return nil, ErrPageOutOfRange
 	}
-	return buf, nil
+	return buf, err
+}
+
+func (p *filePager) ReadBTreePage(ctx context.Context, pgno PageNo) (*format.BTreePage, error) {
+	if pgno == 0 {
+		return nil, ErrInvalidPageNo
+	}
+	bp, err := readBTreePageCached(ctx, p.file, pgno, p.pageSize, &p.cache)
+	if errors.Is(err, ErrInvalidPageNo) {
+		return nil, ErrPageOutOfRange
+	}
+	return bp, err
 }
 
 func (p *filePager) DataVersion(ctx context.Context) (int64, error) {
@@ -98,5 +119,6 @@ func (p *filePager) DataVersion(ctx context.Context) (int64, error) {
 
 func (p *filePager) Close(ctx context.Context) error {
 	_ = ctx
+	p.cache.clear()
 	return p.file.Close()
 }

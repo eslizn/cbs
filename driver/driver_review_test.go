@@ -540,13 +540,16 @@ func TestDriverReview_AttachVacuumAnalyzeReturningUpsertAndVtab(t *testing.T) {
 	execReviewSQL(t, c, "DETACH mem2")
 	execReviewSQL(t, c, "DETACH mem1")
 
-	// VACUUM errors: query_only=1, :memory:, and read-only connection.
+	// VACUUM errors: query_only=1 and read-only connection; :memory: VACUUM is now supported.
 	execReviewSQL(t, c, "PRAGMA query_only = 1")
 	require.Error(t, execReviewErr(t, c, "VACUUM"))
 	execReviewSQL(t, c, "PRAGMA query_only = 0")
 
 	cMem := openReviewMemConn(t)
-	require.ErrorIs(t, execReviewErr(t, cMem, "VACUUM"), ErrUnsupported)
+	execReviewSQL(t, cMem, "CREATE TABLE mt(id INTEGER PRIMARY KEY, v TEXT)")
+	execReviewSQL(t, cMem, "INSERT INTO mt VALUES (1, 'ok')")
+	execReviewSQL(t, cMem, "VACUUM")
+	require.Equal(t, [][]driver.Value{{int64(1), "ok"}}, queryReviewRows(t, cMem, "SELECT id, v FROM mt"))
 
 	// Read-only connection VACUUM fails.
 	roConn, err := OpenLocalFile(ctx, dbPath, "ro")

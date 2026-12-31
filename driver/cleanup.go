@@ -2,7 +2,6 @@ package driver
 
 import (
 	"context"
-	"fmt"
 
 	"github.com/eslizn/cbs/cloud/backend"
 	azurebk "github.com/eslizn/cbs/cloud/backend/azure"
@@ -30,12 +29,9 @@ var ErrCleanupRunning = cleanup.ErrCleanupRunning
 //
 // Returns ErrCleanupRunning if another cleanup is active.
 func Cleanup(ctx context.Context, dsn string, opts CleanupOptions) (*CleanupStats, error) {
-	d, err := ParseDSN(dsn)
+	d, err := parseContainerDSN(dsn)
 	if err != nil {
 		return nil, err
-	}
-	if !d.IsCBS {
-		return nil, fmt.Errorf("%w: cleanup requires a CBS DSN", ErrInvalidDSN)
 	}
 	bk, err := backendForDSN(ctx, d)
 	if err != nil {
@@ -72,6 +68,7 @@ func backendForDSN(ctx context.Context, d *DSN) (backend.Backend, error) {
 			AWSAccessKeyID:  d.AWSAccessKeyID,
 			AWSSecretKey:    d.AWSSecretKey,
 			AWSSessionToken: d.AWSSessionToken,
+			HTTPTimeout:     d.HTTPTimeout,
 		})
 	}
 	return fsbk.New(d.Path)

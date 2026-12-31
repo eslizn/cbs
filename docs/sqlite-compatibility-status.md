@@ -6,7 +6,7 @@ Generated from `conformance/sqlite-3.55.0.json`; do not edit manually.
 |---|---:|---:|---:|---:|---:|
 | aggregate | 8 | 8 | 0 | 0 | 0 |
 | date_time | 7 | 7 | 0 | 0 | 0 |
-| json | 37 | 37 | 0 | 0 | 0 |
+| json | 39 | 39 | 0 | 0 | 0 |
 | pragma | 67 | 51 | 0 | 0 | 16 |
 | query | 31 | 31 | 0 | 0 | 0 |
 | scalar | 45 | 45 | 0 | 0 | 0 |

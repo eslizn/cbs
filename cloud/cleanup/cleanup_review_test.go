@@ -148,7 +148,7 @@ func TestCleanup_ConflictPauseDeleteErrAndLockEdges(t *testing.T) {
 		putIfMatchFn: func(context.Context, string, io.Reader, backend.PutOptions, backend.ETag) (backend.ETag, error) {
 			return "", boom
 		},
-	}, "o1", now)
+	}, "o1", now, 0)
 	require.ErrorIs(t, err, boom)
 
 	// Get returns ErrNotFound 5 times -> hits retry continue + final ErrCleanupRunning.
@@ -159,7 +159,7 @@ func TestCleanup_ConflictPauseDeleteErrAndLockEdges(t *testing.T) {
 		getFn: func(context.Context, string) (*backend.Object, error) {
 			return nil, backend.ErrNotFound
 		},
-	}, "o1", now)
+	}, "o1", now, 0)
 	require.ErrorIs(t, err, ErrCleanupRunning)
 
 	// Get returns non-NotFound error.
@@ -170,7 +170,7 @@ func TestCleanup_ConflictPauseDeleteErrAndLockEdges(t *testing.T) {
 		getFn: func(context.Context, string) (*backend.Object, error) {
 			return nil, boom
 		},
-	}, "o1", now)
+	}, "o1", now, 0)
 	require.ErrorIs(t, err, boom)
 
 	expiredObj := func() *backend.Object {
@@ -189,7 +189,7 @@ func TestCleanup_ConflictPauseDeleteErrAndLockEdges(t *testing.T) {
 		deleteIfMatchFn: func(context.Context, string, backend.ETag) error {
 			return backend.ErrPreconditionFailed
 		},
-	}, "o1", now)
+	}, "o1", now, 0)
 	require.ErrorIs(t, err, ErrCleanupRunning)
 
 	// Expired lock: DeleteIfMatch other error.
@@ -199,7 +199,7 @@ func TestCleanup_ConflictPauseDeleteErrAndLockEdges(t *testing.T) {
 		},
 		getFn:           func(context.Context, string) (*backend.Object, error) { return expiredObj(), nil },
 		deleteIfMatchFn: func(context.Context, string, backend.ETag) error { return boom },
-	}, "o1", now)
+	}, "o1", now, 0)
 	require.ErrorIs(t, err, boom)
 
 	// Expired lock: second PutIfMatch PreconditionFailed -> ErrCleanupRunning.
@@ -209,7 +209,7 @@ func TestCleanup_ConflictPauseDeleteErrAndLockEdges(t *testing.T) {
 		},
 		getFn:           func(context.Context, string) (*backend.Object, error) { return expiredObj(), nil },
 		deleteIfMatchFn: func(context.Context, string, backend.ETag) error { return nil },
-	}, "o1", now)
+	}, "o1", now, 0)
 	require.ErrorIs(t, err, ErrCleanupRunning)
 
 	// Expired lock: second PutIfMatch other error.
@@ -224,7 +224,7 @@ func TestCleanup_ConflictPauseDeleteErrAndLockEdges(t *testing.T) {
 		},
 		getFn:           func(context.Context, string) (*backend.Object, error) { return expiredObj(), nil },
 		deleteIfMatchFn: func(context.Context, string, backend.ETag) error { return nil },
-	}, "o1", now)
+	}, "o1", now, 0)
 	require.ErrorIs(t, err, boom)
 }
 

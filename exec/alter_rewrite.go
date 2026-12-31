@@ -506,7 +506,9 @@ func stripColumnDefinition(sql, colName string) string {
 // token index start: CHECK '(' expr ')' with an optional ON CONFLICT clause.
 func constraintClauseEnd(tokens []alterToken, start int) int {
 	i := start
-	if i < len(tokens) && isKeywordToken(tokens[i], "CHECK") {
+	if i+1 < len(tokens) && isKeywordToken(tokens[i], "NOT") && isKeywordToken(tokens[i+1], "NULL") {
+		i += 2
+	} else if i < len(tokens) && isKeywordToken(tokens[i], "CHECK") {
 		i++
 	}
 	if i < len(tokens) && tokens[i].kind == lexer.TokLParen {
@@ -525,9 +527,9 @@ func constraintClauseEnd(tokens []alterToken, start int) int {
 			}
 		}
 	}
-	for i+1 < len(tokens) && isKeywordToken(tokens[i], "ON") && isKeywordToken(tokens[i+1], "CONFLICT") {
+	if i+1 < len(tokens) && isKeywordToken(tokens[i], "ON") && isKeywordToken(tokens[i+1], "CONFLICT") {
 		i += 2
-		for i < len(tokens) && isNameToken(tokens[i]) {
+		if i < len(tokens) && isNameToken(tokens[i]) {
 			i++
 		}
 	}
@@ -574,6 +576,75 @@ func stripColumnConstraintFromSQL(sql, colName, name string) string {
 		return applyRewrites(sql, []rewrite{{start: tokens[i].start, end: end, text: ""}})
 	}
 	return sql
+}
+
+// stripColumnNotNullFromSQL removes any explicit [CONSTRAINT name] NOT NULL
+// [ON CONFLICT action] clause from colName's definition in a CREATE TABLE SQL.
+// Returns (sql, false) when the column has no NOT NULL clause (SQLite 3.55
+// treats DROP NOT NULL on a nullable column as a no-op).
+func stripColumnNotNullFromSQL(sql, colName string) (string, bool) {
+	tokens := lexAlterSQL(sql)
+	spanStart, spanEnd, _, found := columnDefSpan(sql, colName)
+	if !found {
+		return sql, false
+	}
+	var rewrites []rewrite
+	depth := 0
+	for i := spanStart; i < spanEnd; i++ {
+		if tokens[i].kind == lexer.TokLParen {
+			depth++
+			continue
+		}
+		if tokens[i].kind == lexer.TokRParen {
+			if depth > 0 {
+				depth--
+			}
+			continue
+		}
+		if depth > 0 {
+			continue
+		}
+		if isKeywordToken(tokens[i], "CONSTRAINT") && i+3 < spanEnd && isKeywordToken(tokens[i+2], "NOT") && isKeywordToken(tokens[i+3], "NULL") {
+			end := constraintClauseEnd(tokens, i+2)
+			start := tokens[i].start
+			for start > 0 && (sql[start-1] == ' ' || sql[start-1] == '\t') {
+				start--
+			}
+			rewrites = append(rewrites, rewrite{start: start, end: end, text: ""})
+			i += 3
+			continue
+		}
+		if isKeywordToken(tokens[i], "NOT") && i+1 < spanEnd && isKeywordToken(tokens[i+1], "NULL") {
+			end := constraintClauseEnd(tokens, i)
+			start := tokens[i].start
+			for start > 0 && (sql[start-1] == ' ' || sql[start-1] == '\t') {
+				start--
+			}
+			rewrites = append(rewrites, rewrite{start: start, end: end, text: ""})
+			i++
+		}
+	}
+	if len(rewrites) == 0 {
+		return sql, false
+	}
+	return applyRewrites(sql, rewrites), true
+}
+
+// setColumnNotNullInSQL replaces any existing NOT NULL clause on colName with
+// "NOT NULL [ON CONFLICT action]" appended at the end of the column definition.
+func setColumnNotNullInSQL(sql, colName, conflict string) string {
+	cleaned, _ := stripColumnNotNullFromSQL(sql, colName)
+	tokens := lexAlterSQL(cleaned)
+	spanStart, spanEnd, _, found := columnDefSpan(cleaned, colName)
+	if !found || spanEnd <= spanStart {
+		return cleaned
+	}
+	clause := " NOT NULL"
+	if conflict != "" {
+		clause += " ON CONFLICT " + strings.ToUpper(conflict)
+	}
+	insertAt := tokens[spanEnd-1].end
+	return cleaned[:insertAt] + clause + cleaned[insertAt:]
 }
 
 // rewriteCreateTableName replaces the table-name token of a CREATE TABLE

@@ -124,6 +124,10 @@ func (ae *AlterTableExec) Run(ctx context.Context) (ExecResult, error) {
 		return ae.alterAddConstraint(ctx, tbl, oldRow, rowID, isTemp)
 	case ast.AlterDropConstraint:
 		return ae.alterDropConstraint(ctx, tbl, oldRow, rowID, isTemp)
+	case ast.AlterSetNotNull:
+		return ae.alterSetNotNull(ctx, tbl, oldRow, rowID, isTemp)
+	case ast.AlterDropNotNull:
+		return ae.alterDropNotNull(ctx, tbl, oldRow, rowID, isTemp)
 	}
 	return ExecResult{}, fmt.Errorf("exec: unknown ALTER TABLE action %d", ae.Stmt.Action)
 }
@@ -1135,6 +1139,14 @@ func (ae *AlterTableExec) alterAddColumn(ctx context.Context, tbl *analyzer.Tabl
 					defText += " " + newCol.Type
 				}
 			}
+			if defText != "" && defText[0] != '"' && defText[0] != '`' && defText[0] != '[' {
+				switch strings.ToUpper(newCol.Name) {
+				case "CHECK", "UNIQUE", "PRIMARY", "FOREIGN", "CONSTRAINT":
+					if len(defText) >= len(newCol.Name) && strings.EqualFold(defText[:len(newCol.Name)], newCol.Name) {
+						defText = quoteName(newCol.Name) + defText[len(newCol.Name):]
+					}
+				}
+			}
 			oldSQL := strings.TrimSpace(string(oldRow[4].Bytes))
 			// The column list closes at the last ')' (tables may carry trailing
 			// keywords like WITHOUT ROWID / STRICT after it).
@@ -1180,9 +1192,11 @@ func (ae *AlterTableExec) alterAddColumn(ctx context.Context, tbl *analyzer.Tabl
 
 func (ae *AlterTableExec) alterAddConstraint(ctx context.Context, tbl *analyzer.Table, oldRow []format.Value, rowID int64, isTemp bool) (ExecResult, error) {
 	name := ae.Stmt.ConstraintName
-	for _, constraint := range tbl.Constraints {
-		if strings.EqualFold(constraint.Name, name) {
-			return ExecResult{}, fmt.Errorf("exec: constraint %s already exists", name)
+	if name != "" {
+		for _, constraint := range tbl.Constraints {
+			if strings.EqualFold(constraint.Name, name) {
+				return ExecResult{}, fmt.Errorf("exec: constraint %s already exists", name)
+			}
 		}
 	}
 	// The CHECK expression must reference only existing columns.
@@ -1219,7 +1233,15 @@ func (ae *AlterTableExec) alterAddConstraint(ctx context.Context, tbl *analyzer.
 		if oldRow[4].Kind == format.ValueText {
 			oldSQL := strings.TrimSpace(string(oldRow[4].Bytes))
 			if closeIdx := strings.LastIndex(oldSQL, ")"); closeIdx >= 0 {
-				clause := fmt.Sprintf("CONSTRAINT %s CHECK (%s)", name, ae.Stmt.CheckRaw)
+				var clause string
+				if name != "" {
+					clause = fmt.Sprintf("CONSTRAINT %s CHECK (%s)", name, ae.Stmt.CheckRaw)
+				} else {
+					clause = fmt.Sprintf("CHECK (%s)", ae.Stmt.CheckRaw)
+				}
+				if ae.Stmt.Conflict != "" {
+					clause += " ON CONFLICT " + strings.ToUpper(ae.Stmt.Conflict)
+				}
 				oldSQL = strings.TrimRight(oldSQL[:closeIdx], " \t\n\r") + ", " + clause + oldSQL[closeIdx:]
 				newValues[4] = format.Value{Kind: format.ValueText, Bytes: []byte(oldSQL)}
 			}
@@ -1230,8 +1252,81 @@ func (ae *AlterTableExec) alterAddConstraint(ctx context.Context, tbl *analyzer.
 		tbl.SQL = string(newValues[4].Bytes)
 	}
 	tbl.Constraints = append(tbl.Constraints, &analyzer.TableConstraint{
-		Name: name, Kind: analyzer.ConstraintCheck, Expr: ae.Stmt.CheckExpr,
+		Name: name, Kind: analyzer.ConstraintCheck, Expr: ae.Stmt.CheckExpr, Conflict: ae.Stmt.Conflict,
 	})
+	return ExecResult{SchemaChanged: true}, nil
+}
+
+func (ae *AlterTableExec) alterSetNotNull(ctx context.Context, tbl *analyzer.Table, oldRow []format.Value, rowID int64, isTemp bool) (ExecResult, error) {
+	colIdx := -1
+	for i, c := range tbl.Columns {
+		if strings.EqualFold(c.Name, ae.Stmt.AlterCol) {
+			colIdx = i
+			break
+		}
+	}
+	if colIdx < 0 {
+		return ExecResult{}, fmt.Errorf("no such column: %s", ae.Stmt.AlterCol)
+	}
+	col := &tbl.Columns[colIdx]
+	validate := func(_ int64, values []format.Value) error {
+		if colIdx >= len(values) || values[colIdx].Kind == format.ValueNull {
+			return errs.New(errs.Constraint, "constraint failed")
+		}
+		return nil
+	}
+	var err error
+	if tbl.WithoutRowID {
+		err = ae.visitRowsWithoutRowID(ctx, tbl, func(v []format.Value) error { return validate(0, v) })
+	} else {
+		err = ae.visitRowsRowid(ctx, tbl, validate)
+	}
+	if err != nil {
+		return ExecResult{}, err
+	}
+
+	if !isTemp {
+		newValues := make([]format.Value, len(oldRow))
+		copy(newValues, oldRow)
+		if oldRow[4].Kind == format.ValueText {
+			newSQL := setColumnNotNullInSQL(string(oldRow[4].Bytes), col.Name, ae.Stmt.Conflict)
+			newValues[4] = format.Value{Kind: format.ValueText, Bytes: []byte(newSQL)}
+		}
+		if err := ae.replaceSchemaRow(ctx, rowID, newValues); err != nil {
+			return ExecResult{}, err
+		}
+		tbl.SQL = string(newValues[4].Bytes)
+	}
+	col.NotNull = true
+	col.NotNullConflict = strings.ToUpper(ae.Stmt.Conflict)
+	return ExecResult{SchemaChanged: true}, nil
+}
+
+func (ae *AlterTableExec) alterDropNotNull(ctx context.Context, tbl *analyzer.Table, oldRow []format.Value, rowID int64, isTemp bool) (ExecResult, error) {
+	colIdx := -1
+	for i, c := range tbl.Columns {
+		if strings.EqualFold(c.Name, ae.Stmt.AlterCol) {
+			colIdx = i
+			break
+		}
+	}
+	if colIdx < 0 {
+		return ExecResult{}, fmt.Errorf("no such column: %s", ae.Stmt.AlterCol)
+	}
+	col := &tbl.Columns[colIdx]
+	if !isTemp && oldRow[4].Kind == format.ValueText {
+		if newSQL, changed := stripColumnNotNullFromSQL(string(oldRow[4].Bytes), col.Name); changed {
+			newValues := make([]format.Value, len(oldRow))
+			copy(newValues, oldRow)
+			newValues[4] = format.Value{Kind: format.ValueText, Bytes: []byte(newSQL)}
+			if err := ae.replaceSchemaRow(ctx, rowID, newValues); err != nil {
+				return ExecResult{}, err
+			}
+			tbl.SQL = newSQL
+		}
+	}
+	col.NotNull = tbl.WithoutRowID && col.PrimaryKey
+	col.NotNullConflict = ""
 	return ExecResult{SchemaChanged: true}, nil
 }
 

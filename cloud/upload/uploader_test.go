@@ -13,6 +13,7 @@ import (
 	"github.com/eslizn/cbs/cloud/backend"
 	fsbk "github.com/eslizn/cbs/cloud/backend/fs"
 	"github.com/eslizn/cbs/cloud/manifest"
+	"github.com/eslizn/cbs/cloud/upload/state"
 )
 
 // emptyManifest returns a freshly-encoded manifest with one empty db.
@@ -220,4 +221,134 @@ func TestUploader_ContextCancel(t *testing.T) {
 		LogicalBlockCount: 1,
 	})
 	require.True(t, errors.Is(err, context.Canceled), "want ctx canceled, got %v", err)
+}
+
+func TestUploader_FetchManifestIfChangedAndParallelUpload(t *testing.T) {
+	ctx := context.Background()
+	b, err := fsbk.New(t.TempDir())
+	require.NoError(t, err)
+	m, _ := emptyManifest(t)
+	putManifest(t, b, m)
+
+	// Unconditional fetch when knownETag == "".
+	gotM, etag, changed, err := FetchManifestIfChanged(ctx, b, "")
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.NotNil(t, gotM)
+	require.NotEmpty(t, etag)
+
+	// 304 fast path when knownETag matches.
+	gotM2, etag2, changed2, err := FetchManifestIfChanged(ctx, b, string(etag))
+	require.NoError(t, err)
+	require.False(t, changed2)
+	require.Nil(t, gotM2)
+	require.Equal(t, etag, etag2)
+
+	// Parallel upload of multiple blocks with Concurrency > 1.
+	dirty := make(map[int64][]byte, 8)
+	for i := int64(0); i < 8; i++ {
+		blk := make([]byte, 4096)
+		blk[0] = byte(i + 10)
+		dirty[i] = blk
+	}
+	u := &Uploader{Backend: b, Concurrency: 4}
+	out, err := u.Commit(ctx, &CommitInput{
+		Manifest:          gotM,
+		DBID:              1,
+		Dirty:             dirty,
+		LogicalBlockCount: 8,
+	})
+	require.NoError(t, err)
+	require.Len(t, out.Manifest.DBs[0].BlocksOrig, 8)
+
+	// ETag changed -> FetchManifestIfChanged returns changed=true with new manifest.
+	gotM3, etag3, changed3, err := FetchManifestIfChanged(ctx, b, string(etag))
+	require.NoError(t, err)
+	require.True(t, changed3)
+	require.NotEqual(t, etag, etag3)
+	require.Equal(t, uint32(2), gotM3.DBs[0].Version)
+
+	// Parallel upload failure propagates error cleanly.
+	failErr := errors.New("boom put")
+	uFail := &Uploader{Backend: &failBlockPutBackend{Backend: b, err: failErr}, Concurrency: 64}
+	dirty2 := map[int64][]byte{0: bytes.Repeat([]byte{1}, 4096), 1: bytes.Repeat([]byte{2}, 4096)}
+	_, err = uFail.Commit(ctx, &CommitInput{
+		Manifest: gotM3, DBID: 1, Dirty: dirty2, LogicalBlockCount: 8,
+	})
+	require.ErrorIs(t, err, failErr)
+
+	// Tracker.AppendBlocks error before parallel PUTs.
+	tr, trErr := state.NewTracker(t.TempDir(), "app.db")
+	require.NoError(t, trErr)
+	defer tr.Close()
+	origAppendBlocks := appendBlocksFn
+	appendBlocksFn = func(*state.Tracker, context.Context, []state.BlockUpload) error {
+		return errors.New("append blocks failed")
+	}
+	defer func() { appendBlocksFn = origAppendBlocks }()
+	_, err = u.Commit(ctx, &CommitInput{
+		Manifest: gotM3, DBID: 1, Dirty: map[int64][]byte{0: bytes.Repeat([]byte{9}, 4096)},
+		LogicalBlockCount: 8, Tracker: tr,
+	})
+	appendBlocksFn = origAppendBlocks
+	require.ErrorContains(t, err, "tracker.AppendBlocks")
+
+	// FetchManifestIfChanged error when knownETag == "" and manifest missing.
+	emptyBk, err := fsbk.New(t.TempDir())
+	require.NoError(t, err)
+	_, _, _, err = FetchManifestIfChanged(ctx, emptyBk, "")
+	require.ErrorIs(t, err, backend.ErrNotFound)
+
+	// ErrUnsupportedCapab fallback: unchanged, changed, and fetch error.
+	unsup := &unsupportedCondGetBackend{Backend: b}
+	_, _, changed, err = FetchManifestIfChanged(ctx, unsup, string(etag3))
+	require.NoError(t, err)
+	require.False(t, changed)
+	gotU, _, changed, err := FetchManifestIfChanged(ctx, unsup, "stale-etag")
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.NotNil(t, gotU)
+	_, _, _, err = FetchManifestIfChanged(ctx, &unsupportedCondGetBackend{Backend: emptyBk}, "any")
+	require.ErrorIs(t, err, backend.ErrNotFound)
+
+	// Read error and decode error from GetIfNoneMatch.
+	_, _, _, err = FetchManifestIfChanged(ctx, &badManifestGetBackend{Backend: b, readErr: failErr}, "old")
+	require.ErrorIs(t, err, failErr)
+	_, _, _, err = FetchManifestIfChanged(ctx, &badManifestGetBackend{Backend: b, data: []byte("bad")}, "old")
+	require.Error(t, err)
+}
+
+type failBlockPutBackend struct {
+	backend.Backend
+	err error
+}
+
+func (f *failBlockPutBackend) Put(ctx context.Context, key string, body io.Reader, opts backend.PutOptions) (backend.ETag, error) {
+	return "", f.err
+}
+
+type unsupportedCondGetBackend struct {
+	backend.Backend
+}
+
+func (u *unsupportedCondGetBackend) GetIfNoneMatch(context.Context, string, backend.ETag) (*backend.Object, error) {
+	return nil, backend.ErrUnsupportedCapab
+}
+
+type badManifestGetBackend struct {
+	backend.Backend
+	data    []byte
+	readErr error
+}
+
+type errReadCloser struct{ err error }
+
+func (e errReadCloser) Read([]byte) (int, error) { return 0, e.err }
+func (e errReadCloser) Close() error             { return nil }
+
+func (b *badManifestGetBackend) GetIfNoneMatch(context.Context, string, backend.ETag) (*backend.Object, error) {
+	if b.readErr != nil {
+		return &backend.Object{Body: errReadCloser{err: b.readErr}}, nil
+	}
+	return &backend.Object{Body: io.NopCloser(bytes.NewReader(b.data))}, nil
 }

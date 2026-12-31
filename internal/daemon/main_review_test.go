@@ -137,12 +137,15 @@ func TestDaemon_ParseBlockSizeAndFlag(t *testing.T) {
 	err = RunContext(context.Background(), []string{"-cache-dir", t.TempDir(), "-block-size", "bad", "-port", "0"}, &stderr)
 	require.ErrorContains(t, err, "invalid block size")
 
+	err = RunContext(context.Background(), []string{"-cache-dir", t.TempDir(), "-httptimeout", "-1", "-port", "0"}, &stderr)
+	require.ErrorContains(t, err, "must not be negative")
+
 	dir := t.TempDir()
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {
 		var out bytes.Buffer
-		done <- RunContext(ctx, []string{"-cache-dir", dir, "-cachesize", "1M", "-block-size", "64K", "-port", "0"}, &out)
+		done <- RunContext(ctx, []string{"-cache-dir", dir, "-cachesize", "1M", "-block-size", "64K", "-httplogtimeout", "0", "-port", "0"}, &out)
 	}()
 	portPath := filepath.Join(dir, "portnumber.bcv")
 	require.Eventually(t, func() bool {

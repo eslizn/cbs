@@ -278,3 +278,53 @@ RFC 1123 值。官方 secure fixture 已扩展为四个 block、两个 cache slo
 2026-08-25 的基线提交已在远程 GitHub Actions 完成 Linux test、reference
 conformance、performance/release gate、staticcheck 和 govulncheck。当前未推送
 改动中的四 block/两 slot 官方 daemon fixture 仍需由下一次 CI 完成远程确认。
+
+## 2026-12-31 合规优化与上游对齐补齐状态
+
+严格遵循 Cloud Backed SQLite 官方标准（单一 `manifest.bcv` v4、固定大小
+`<UPPER_HEX>.bcv` 不可变块、`bcv_kv.bcv`、本地 WAL、官方 TCP `blockcachevfsd` 协议，
+不拆分 manifest、不上传 WAL/patch），已一次性落地以下合规改进与上游缺口同步：
+
+### S3 合规吞吐与扩展性优化
+- **S3 零拷贝上传与批量 GC**：`cloud/backend/s3` 在 `Put`/`PutIfMatch` 中对
+  `io.ReadSeeker` 走零拷贝快速路径；新增可选 `backend.BatchDeleter`（`DeleteObjects`
+  单 RPC 最多 1000 key，`Quiet: true`，缺失 key 幂等成功）。
+- **并发上传与条件轮询**：`cloud/upload` 支持 `DefaultConcurrency = 10` /
+  `MaxConcurrency = 32` 并发块上传，配合 `Tracker.AppendBlocks` 单次原子写状态；
+  新增 `FetchManifestIfChanged`（`If-None-Match` 304 快速路径）。
+- **GC 与锁续期**：`cloud/cleanup` 对齐官方 `cleanup.lock` 命名，支持 `Options.FindOrphans`
+  开关、单遍 `b.List` 孤儿扫描、`backend.BatchDeleter` 批量删除及后台心跳续期释放最新 ETag。
+- **缓存与连接池**：`cloud/cache` 与 `internal/daemon/cachefile` 支持 `SoftLimit` 溢出槽位
+  及释放后收缩；`driver.Connector` 共享单个 `SoftLimit: true` 块缓存；只读 `filePager`
+  配备有界 `pageCache` 并在快照切换时失效；支持 `cache_slots`、`cache_size`、`nrequest`、
+  `poll_interval`、`autoupload`、`http_timeout` DSN 参数。
+- **Daemon 单飞与日志限流**：`cachefile.Manager` 按 blockID 对并发 `Ensure`/`EnsureSecure`
+  做 singleflight 去重；`service.NewWithOptions` 与 CLI 新增 `--httptimeout`、
+  `--httplogtimeout`、`--httplognentry`。
+
+### Go-native 容器管理 API 与 `bcv_*` 诊断表
+- **容器与连接管理接口**（`driver/container.go` 并在根包 `cbs` 重新导出）：
+  - `CreateContainer`（强制新建容器 `NameBytes` 在 `16..32` 范围，拒绝旧 12 字节；
+    `BlockSize` 为 `4 KiB..64 MiB` 的 2 的幂）、`DestroyContainer`、`ListDatabases`；
+  - `UploadDatabase`（叠加未 checkpoint 的本地 WAL、MD5 前缀去重、并发 PUT、OCC 提交）、
+    `DownloadDatabase`（并发 GET、页头字节 18/19 归一化为 `1, 1` 回滚模式并按 `DBSizePages` 截断）；
+  - `CopyDatabase`（manifest 级零块复制克隆）、`DeleteDatabase`（全活跃库引用计数保护，
+    仅将无引用块加入 `DelBlocks` 并解除子库 `ParentID`）；
+  - `*driver.Conn` 方法与 `*sql.Conn` 包装：`Poll`、`Upload`、`Prefetch`、`Revert`。
+- **daemonless `bcv_*` 精度对齐**：`bcv_container.ncleanup` 返回真实 `len(DelBlocks)`；
+  `bcv_database`/`bcv_block` 遍历所有 manifest 库并输出真实 `ncache`/`ndirty`/`walfile`/
+  `nclient`/`nprefetch`/`ntrans` 与追加脏块的 `NULL blockid`；`bcv_stat` 返回真实
+  `nlock`/`ncache`/`cachesize`/`memory_used`/`memory_highwater`/`memory_manifest`；
+  通过 `observingBackend` 补齐 daemonless `bcv_http_log` 并透传 `PRAGMA bcv_client`（及
+  `'prefetch'`），同时仅在底层后端实现 `BatchDeleter` 时暴露批删接口。
+
+### SQLite 3.55.0 同步项
+- `json_array_insert()` / `jsonb_array_insert()`（含 `[#]` / `[#-1]` / 自动创建数组与错误语义）。
+- `ALTER TABLE ... ALTER [COLUMN] col SET/DROP NOT NULL [ON CONFLICT ...]`、匿名
+  `ADD CHECK (...) [ON CONFLICT ...]` 及 `ADD` 保留关键字列名引用保护。
+- `REINDEX [schema.] [EXPRESSIONS | name]` 与内建 collation（`BINARY`/`NOCASE`/`RTRIM`）。
+- `PRAGMA wal_checkpoint(NOOP)`（本地及 CBS `autoupload=0` 均不触发 checkpoint/上传）。
+- `VACUUM INTO 'file:...?reserve=N'`、`:memory:` 原地 `VACUUM`、CBS 容器原地 `VACUUM`。
+- R-Tree 尾部 `+aux` 辅助列（上限 100、`_rowid` shadow DDL `,a0,a1,...`、无亲和性、
+  节点分裂与重开持久化）。
+

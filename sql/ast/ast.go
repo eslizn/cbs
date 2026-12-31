@@ -385,8 +385,10 @@ const (
 	AlterAddColumn                              // ADD [COLUMN] col type
 	AlterDropColumn                             // DROP [COLUMN] col_name
 	AlterRenameColumn                           // RENAME [COLUMN] old TO new
-	AlterAddConstraint                          // ADD CONSTRAINT name CHECK(expr)
+	AlterAddConstraint                          // ADD [CONSTRAINT name] CHECK(expr) [ON CONFLICT action]
 	AlterDropConstraint                         // DROP CONSTRAINT name
+	AlterSetNotNull                             // ALTER [COLUMN] col SET NOT NULL [ON CONFLICT action]
+	AlterDropNotNull                            // ALTER [COLUMN] col DROP NOT NULL
 )
 
 // AlterTableStmt represents ALTER TABLE. Supported actions:
@@ -394,8 +396,10 @@ const (
 //   - ADD [COLUMN] col_name [col_type]
 //   - RENAME [COLUMN] old_col TO new_col
 //   - DROP [COLUMN] col_name
-//   - ADD CONSTRAINT name CHECK(expr)          (SQLite 3.53)
-//   - DROP CONSTRAINT name                      (SQLite 3.53)
+//   - ADD [CONSTRAINT name] CHECK(expr) [ON CONFLICT action] (SQLite 3.53/3.55)
+//   - DROP CONSTRAINT name                                   (SQLite 3.53)
+//   - ALTER [COLUMN] col SET NOT NULL [ON CONFLICT action]   (SQLite 3.55)
+//   - ALTER [COLUMN] col DROP NOT NULL                       (SQLite 3.55)
 type AlterTableStmt struct {
 	Name   string // existing table name
 	Action AlterTableAction
@@ -411,9 +415,13 @@ type AlterTableStmt struct {
 	RenameNewCol string // new column name
 
 	// For ADD CONSTRAINT / DROP CONSTRAINT:
-	ConstraintName string // constraint name
+	ConstraintName string // constraint name (empty for anonymous ADD CHECK)
 	CheckExpr      Expr   // CHECK expression for ADD CONSTRAINT
 	CheckRaw       string // raw CHECK expression text for sqlite_schema
+
+	// For ALTER [COLUMN] SET/DROP NOT NULL and ADD [CONSTRAINT] CHECK:
+	AlterCol string // target column name
+	Conflict string // optional ON CONFLICT action
 }
 
 func (*AlterTableStmt) stmtNode() {}
@@ -973,9 +981,11 @@ type AnalyzeStmt struct {
 
 func (*AnalyzeStmt) stmtNode() {}
 
-// ReindexStmt represents a REINDEX [schema|table|index] statement.
+// ReindexStmt represents a REINDEX [EXPRESSIONS | [schema.]table|index|collation] statement.
 type ReindexStmt struct {
-	Name string // optional table or index name
+	Schema      string // optional schema qualifier (e.g. main, temp, aux)
+	Name        string // optional table, index, or collation name
+	Expressions bool   // REINDEX EXPRESSIONS (SQLite 3.55)
 }
 
 func (*ReindexStmt) stmtNode() {}

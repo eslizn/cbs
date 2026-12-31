@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"strings"
 	"testing"
+	"time"
 
 	_ "github.com/eslizn/cbs"
 	"github.com/eslizn/cbs/cloud/backend"
@@ -133,5 +134,73 @@ func TestServiceAttachHelloReadAndEnd(t *testing.T) {
 	}
 	if _, err := restarted.Handle(ctx, session2, protocol.Message{Type: protocol.Read, Body: protocol.ReadBody{Block: 0}}); err != nil {
 		t.Fatal("restart read: ", err)
+	}
+}
+
+func TestServiceHTTPLogOptions(t *testing.T) {
+	ctx := context.Background()
+	b, err := fsbk.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Disabled HTTP log emits zero entries.
+	disabledDir := t.TempDir()
+	svcOff, err := NewWithOptions(ctx, disabledDir, 4096, 4096, openServiceDB,
+		func(context.Context, string, string, string, string) (backend.Backend, error) { return b, nil },
+		Options{HTTPLogDisabled: true},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s1 := &server.Session{ID: 1}
+	if _, err := svcOff.Handle(ctx, s1, protocol.Message{Type: protocol.Attach, Body: protocol.AttachBody{Storage: "fs", Container: "container", Alias: "c"}}); err != nil {
+		t.Fatal(err)
+	}
+	replyOff, err := svcOff.Handle(ctx, s1, protocol.Message{Type: protocol.VTab, Body: protocol.VTabBody{Name: "bcv_http_log"}})
+	if err != nil || len(replyOff.Body.(protocol.VTabReplyBody).Data) != 0 {
+		t.Fatalf("expected empty bcv_http_log when disabled, got %#v err=%v", replyOff, err)
+	}
+	_ = svcOff.Shutdown()
+
+	// 2. HTTPLogMax and HTTPLogTimeout prune expired and oldest entries.
+	svcLim, err := NewWithOptions(ctx, t.TempDir(), 4096, 4096, openServiceDB,
+		func(context.Context, string, string, string, string) (backend.Backend, error) { return b, nil },
+		Options{HTTPLogMax: 2, HTTPLogTimeout: 100 * time.Millisecond},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svcLim.Shutdown()
+	now := time.Now()
+	svcLim.mu.Lock()
+	svcLim.httpLog = []httpLogEntry{
+		{id: 1, start: now.Add(-time.Second), end: now.Add(-time.Second), method: "GET", uri: "old"},
+		{id: 2, start: now, end: now, method: "GET", uri: "a"},
+		{id: 3, start: now, end: now, method: "GET", uri: "b"},
+		{id: 4, start: now, end: now, method: "GET", uri: "c"},
+	}
+	svcLim.pruneHTTPLogLocked(now)
+	gotLen := len(svcLim.httpLog)
+	firstID := svcLim.httpLog[0].id
+	svcLim.mu.Unlock()
+	if gotLen != 2 || firstID != 3 {
+		t.Fatalf("after pruneHTTPLogLocked: len=%d firstID=%d, want len=2 firstID=3", gotLen, firstID)
+	}
+
+	// 3. Zero httpLogMax falls back to defaultHTTPLogMax, and backendReadAll logs 404 on ErrNotFound.
+	svcLim.mu.Lock()
+	svcLim.httpLogMax = 0
+	svcLim.pruneHTTPLogLocked(now)
+	_, _, readErr := svcLim.backendReadAll(ctx, b, "does-not-exist.bcv", "tester")
+	var saw404 bool
+	for _, e := range svcLim.httpLog {
+		if e.uri == "does-not-exist.bcv" && e.httpcode == 404 {
+			saw404 = true
+		}
+	}
+	svcLim.mu.Unlock()
+	if readErr == nil || !saw404 {
+		t.Fatalf("expected ErrNotFound and 404 http log entry, got err=%v saw404=%v", readErr, saw404)
 	}
 }

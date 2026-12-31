@@ -1263,7 +1263,7 @@ func (p *Parser) parseAlterTable() (*ast.AlterTableStmt, error) {
 	}
 
 	if p.matchKeyword("ADD") {
-		// ADD CONSTRAINT name CHECK (expr) — SQLite 3.53.
+		// ADD CONSTRAINT name CHECK (expr) [ON CONFLICT action] — SQLite 3.53/3.55.
 		if p.matchKeyword("CONSTRAINT") {
 			tk := p.consume()
 			if tk.Kind != lexer.TokIdent && tk.Kind != lexer.TokKeyword {
@@ -1284,10 +1284,41 @@ func (p *Parser) parseAlterTable() (*ast.AlterTableStmt, error) {
 			if !p.match(lexer.TokRParen) {
 				return nil, p.errorf("expected ')' after CHECK expression")
 			}
+			conflict, err := p.parseConflictClause()
+			if err != nil {
+				return nil, err
+			}
 			stmt.Action = ast.AlterAddConstraint
 			stmt.ConstraintName = tk.Value
 			stmt.CheckExpr = expr
+			stmt.Conflict = conflict
 			return stmt, nil
+		}
+		// Anonymous ADD CHECK (expr) [ON CONFLICT action] — SQLite 3.55.
+		// Disambiguate from a column named "check" by requiring unquoted CHECK followed by '('.
+		if tok := p.peek(); (tok.Kind == lexer.TokKeyword || tok.Kind == lexer.TokIdent) && tok.UpperValue() == "CHECK" {
+			isQuoted := tok.Pos >= 0 && tok.Pos < len(p.src) && (p.src[tok.Pos] == '"' || p.src[tok.Pos] == '`' || p.src[tok.Pos] == '[' || p.src[tok.Pos] == '\'')
+			first := p.consume()
+			if !isQuoted && p.match(lexer.TokLParen) {
+				exprStart := p.peek()
+				expr, err := p.parseExpr(0)
+				if err != nil {
+					return nil, err
+				}
+				stmt.CheckRaw = strings.TrimSpace(p.sourceSlice(exprStart.Pos, p.peek().Pos))
+				if !p.match(lexer.TokRParen) {
+					return nil, p.errorf("expected ')' after CHECK expression")
+				}
+				conflict, err := p.parseConflictClause()
+				if err != nil {
+					return nil, err
+				}
+				stmt.Action = ast.AlterAddConstraint
+				stmt.CheckExpr = expr
+				stmt.Conflict = conflict
+				return stmt, nil
+			}
+			p.pushBack(first)
 		}
 		p.matchKeyword("COLUMN") // optional keyword
 		startTok := p.peek()
@@ -1303,7 +1334,37 @@ func (p *Parser) parseAlterTable() (*ast.AlterTableStmt, error) {
 		return stmt, nil
 	}
 
-	return nil, p.errorf("expected RENAME, ADD or DROP after ALTER TABLE name")
+	// ALTER [COLUMN] col SET NOT NULL [ON CONFLICT action] | DROP NOT NULL — SQLite 3.55.
+	if p.matchKeyword("ALTER") {
+		p.matchKeyword("COLUMN")
+		tk := p.consume()
+		if tk.Kind != lexer.TokIdent && tk.Kind != lexer.TokKeyword {
+			return nil, p.errorf("expected column name after ALTER")
+		}
+		stmt.AlterCol = tk.Value
+		if p.matchKeyword("SET") {
+			if !p.matchKeyword("NOT") || !p.matchKeyword("NULL") {
+				return nil, p.errorf("expected NOT NULL after SET")
+			}
+			conflict, err := p.parseConflictClause()
+			if err != nil {
+				return nil, err
+			}
+			stmt.Action = ast.AlterSetNotNull
+			stmt.Conflict = conflict
+			return stmt, nil
+		}
+		if p.matchKeyword("DROP") {
+			if !p.matchKeyword("NOT") || !p.matchKeyword("NULL") {
+				return nil, p.errorf("expected NOT NULL after DROP")
+			}
+			stmt.Action = ast.AlterDropNotNull
+			return stmt, nil
+		}
+		return nil, p.errorf("expected SET NOT NULL or DROP NOT NULL after column name")
+	}
+
+	return nil, p.errorf("expected RENAME, ADD, DROP or ALTER after ALTER TABLE name")
 }
 
 // parseCreateView handles: CREATE VIEW name AS SELECT ...
@@ -1541,6 +1602,14 @@ func (p *Parser) parseCreateVirtualTable() (ast.Stmt, error) {
 					break
 				}
 				switch cur.Kind {
+				case lexer.TokPlus:
+					p.consume()
+					nt := p.peek()
+					if nt.Kind == lexer.TokIdent || nt.Kind == lexer.TokKeyword {
+						parts = append(parts, "+"+p.consume().Value)
+					} else {
+						parts = append(parts, "+")
+					}
 				case lexer.TokString:
 					parts = append(parts, "'"+strings.ReplaceAll(p.consume().Value, "'", "''")+"'")
 				case lexer.TokIdent, lexer.TokKeyword, lexer.TokInteger, lexer.TokFloat:

@@ -104,14 +104,36 @@ func TestPager_InvalidPageNo(t *testing.T) {
 
 	_, err := p.ReadPage(context.Background(), 0)
 	require.ErrorIs(t, err, ErrInvalidPageNo)
+	_, err = p.(BTreePageCacher).ReadBTreePage(context.Background(), 0)
+	require.ErrorIs(t, err, ErrInvalidPageNo)
+}
+
+type shortReadFile struct {
+	vfs.File
+}
+
+func (f shortReadFile) ReadAt(_ context.Context, p []byte, _ int64) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	return len(p) / 2, nil
 }
 
 func TestPager_OutOfRange(t *testing.T) {
-	p, _, _ := openTestDB(t, "single-int.db")
+	p, hdr, _ := openTestDB(t, "single-int.db")
 	defer p.Close(context.Background())
 
 	_, err := p.ReadPage(context.Background(), 999)
 	require.Error(t, err)
+	_, err = p.(BTreePageCacher).ReadBTreePage(context.Background(), 999)
+	require.Error(t, err)
+
+	sp, err := New(shortReadFile{}, hdr)
+	require.NoError(t, err)
+	_, err = sp.ReadPage(context.Background(), 2)
+	require.ErrorIs(t, err, ErrPageOutOfRange)
+	_, err = sp.(BTreePageCacher).ReadBTreePage(context.Background(), 2)
+	require.ErrorIs(t, err, ErrPageOutOfRange)
 }
 
 func TestPager_New_NilHeader(t *testing.T) {

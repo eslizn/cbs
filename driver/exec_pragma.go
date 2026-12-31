@@ -10,6 +10,7 @@ import (
 
 	"github.com/eslizn/cbs/engine/format"
 	"github.com/eslizn/cbs/engine/pager"
+	"github.com/eslizn/cbs/errs"
 	"github.com/eslizn/cbs/exec"
 	"github.com/eslizn/cbs/sql/ast"
 )
@@ -156,10 +157,21 @@ func (s *Stmt) execBCVPragma(ctx context.Context, name string) error {
 	s.conn.mu.Lock()
 	defer s.conn.mu.Unlock()
 	if name == "bcv_poll" {
-		return s.conn.reloadIfStale(ctx)
+		if s.conn.openTx != nil || s.conn.stmtTx != nil {
+			return errs.New(errs.Busy, "cannot poll from within a transaction")
+		}
+		if s.conn.wal != nil && s.conn.wal.MxFrame() > 0 {
+			return errs.New(errs.Busy, "local WAL contains unuploaded transactions")
+		}
+		return s.conn.reloadIfStaleOpts(ctx, true)
 	}
-	if name == "bcv_upload" && s.conn.cbs != nil && s.conn.wal != nil {
-		return s.conn.drainWALToCBS(ctx)
+	if name == "bcv_upload" {
+		if s.conn.openTx != nil || s.conn.stmtTx != nil {
+			return errs.New(errs.Busy, "cannot upload from within a transaction")
+		}
+		if s.conn.cbs != nil && s.conn.wal != nil {
+			return s.conn.drainWALToCBS(ctx)
+		}
 	}
 	return nil
 }

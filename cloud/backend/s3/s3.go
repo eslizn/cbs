@@ -121,8 +121,11 @@ func New(ctx context.Context, cfg Config) (*Backend, error) {
 	}, nil
 }
 
-// Compile-time: Backend satisfies backend.Backend.
-var _ backend.Backend = (*Backend)(nil)
+// Compile-time: Backend satisfies backend.Backend and backend.BatchDeleter.
+var (
+	_ backend.Backend      = (*Backend)(nil)
+	_ backend.BatchDeleter = (*Backend)(nil)
+)
 
 // keyOf prepends the configured prefix.
 func (b *Backend) keyOf(key string) string {
@@ -155,7 +158,7 @@ func (b *Backend) Capabilities() backend.Capabilities {
 	return backend.Capabilities{
 		ConditionalPut:    true,
 		ConditionalDelete: true,
-		BatchDelete:       false,
+		BatchDelete:       true,
 	}
 }
 
@@ -244,25 +247,32 @@ func (b *Backend) GetIfNoneMatch(ctx context.Context, key string, ifNoneMatch ba
 	}, nil
 }
 
-func readS3Body(body io.Reader) ([]byte, error) {
+func toReadSeeker(body io.Reader) (io.ReadSeeker, error) {
 	if body == nil {
-		return nil, nil
+		return bytes.NewReader(nil), nil
 	}
-	return io.ReadAll(body)
+	if rs, ok := body.(io.ReadSeeker); ok {
+		return rs, nil
+	}
+	data, err := io.ReadAll(body)
+	if err != nil {
+		return nil, err
+	}
+	return bytes.NewReader(data), nil
 }
 
 func (b *Backend) Put(ctx context.Context, key string, body io.Reader, opts backend.PutOptions) (backend.ETag, error) {
 	if err := validateKey(key); err != nil {
 		return "", err
 	}
-	data, err := readS3Body(body)
+	rs, err := toReadSeeker(body)
 	if err != nil {
 		return "", err
 	}
 	out, err := b.client.PutObject(ctx, &awsS3.PutObjectInput{
 		Bucket:      aws.String(b.cfg.Bucket),
 		Key:         aws.String(b.keyOf(key)),
-		Body:        bytes.NewReader(data),
+		Body:        rs,
 		ContentType: ptrIfNotEmpty(opts.ContentType),
 	})
 	if err != nil {
@@ -275,14 +285,14 @@ func (b *Backend) PutIfMatch(ctx context.Context, key string, body io.Reader, op
 	if err := validateKey(key); err != nil {
 		return "", err
 	}
-	data, err := readS3Body(body)
+	rs, err := toReadSeeker(body)
 	if err != nil {
 		return "", err
 	}
 	in := &awsS3.PutObjectInput{
 		Bucket:      aws.String(b.cfg.Bucket),
 		Key:         aws.String(b.keyOf(key)),
-		Body:        bytes.NewReader(data),
+		Body:        rs,
 		ContentType: ptrIfNotEmpty(opts.ContentType),
 	}
 	if ifMatch == backend.ETagAny {
@@ -312,6 +322,52 @@ func (b *Backend) Delete(ctx context.Context, key string) error {
 		return mapErr(err)
 	}
 	return nil
+}
+
+const maxDeleteBatchSize = 1000
+
+// DeleteBatch removes multiple objects using S3 DeleteObjects in chunks of at
+// most 1000 keys. Missing objects (NoSuchKey) are treated as success.
+func (b *Backend) DeleteBatch(ctx context.Context, keys []string) error {
+	if len(keys) == 0 {
+		return nil
+	}
+	objs := make([]types.ObjectIdentifier, len(keys))
+	for i, k := range keys {
+		if err := validateKey(k); err != nil {
+			return err
+		}
+		objs[i] = types.ObjectIdentifier{Key: aws.String(b.keyOf(k))}
+	}
+	var errs []error
+	for start := 0; start < len(objs); start += maxDeleteBatchSize {
+		end := start + maxDeleteBatchSize
+		if end > len(objs) {
+			end = len(objs)
+		}
+		out, err := b.client.DeleteObjects(ctx, &awsS3.DeleteObjectsInput{
+			Bucket: aws.String(b.cfg.Bucket),
+			Delete: &types.Delete{
+				Objects: objs[start:end],
+				Quiet:   aws.Bool(true),
+			},
+		})
+		if err != nil {
+			return mapErr(err)
+		}
+		for _, itemErr := range out.Errors {
+			code := deref(itemErr.Code)
+			if code == "NoSuchKey" {
+				continue
+			}
+			key := deref(itemErr.Key)
+			if b.prefix != "" {
+				key = strings.TrimPrefix(key, b.prefix)
+			}
+			errs = append(errs, fmt.Errorf("s3 delete %s: %s: %s", key, code, deref(itemErr.Message)))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func (b *Backend) DeleteIfMatch(ctx context.Context, key string, ifMatch backend.ETag) error {

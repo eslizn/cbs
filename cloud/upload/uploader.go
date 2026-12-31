@@ -21,11 +21,19 @@ import (
 	"io"
 	"math/rand"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/eslizn/cbs/cloud/backend"
 	"github.com/eslizn/cbs/cloud/manifest"
 	"github.com/eslizn/cbs/cloud/upload/state"
+)
+
+// Concurrency defaults mirror upstream CloudSQLite's BCV_DEFAULT_NREQUEST and
+// BCV_MAX_NREQUEST limits for parallel object storage requests.
+const (
+	DefaultConcurrency = 10
+	MaxConcurrency     = 32
 )
 
 // Sentinel errors. Caller maps to driver-level codes.
@@ -66,8 +74,21 @@ func (c RetryConfig) maxBackoff() time.Duration {
 
 // Uploader runs the commit protocol against a backend.
 type Uploader struct {
-	Backend backend.Backend
-	Retry   RetryConfig
+	Backend     backend.Backend
+	Retry       RetryConfig
+	Concurrency int // max parallel block PUTs (0 → DefaultConcurrency, clamped to MaxConcurrency)
+}
+
+var appendBlocksFn = (*state.Tracker).AppendBlocks
+
+func (u *Uploader) concurrency() int {
+	if u.Concurrency <= 0 {
+		return DefaultConcurrency
+	}
+	if u.Concurrency > MaxConcurrency {
+		return MaxConcurrency
+	}
+	return u.Concurrency
 }
 
 // DirtyBlockInfo carries a block's full content plus the byte range
@@ -210,31 +231,32 @@ func (u *Uploader) Commit(ctx context.Context, in *CommitInput) (*CommitOutput, 
 		}
 	}
 
-	uploadOrDedupe := func(bidx int64, content []byte) (manifest.BlockID, error) {
+	type pendingUpload struct {
+		bidx    int64
+		id      manifest.BlockID
+		content []byte
+	}
+	var toUpload []pendingUpload
+	var plannedUploads []state.BlockUpload
+	planUploadOrDedupe := func(bidx int64, content []byte) (manifest.BlockID, error) {
 		newID, err := chooseOrGenerateID(content, existing, int(src.NameBytes))
 		if err != nil {
 			return nil, err
 		}
 		if !existing.has(newID) {
-			if err := putBlock(ctx, u.Backend, newID, content); err != nil {
-				return nil, err
-			}
 			existing.add(newID, content)
-			if in.Tracker != nil {
-				if err := in.Tracker.AppendBlock(ctx, state.BlockUpload{
-					ID:       strings.ToUpper(hex.EncodeToString(newID)),
-					BlockIdx: uint32(bidx),
-					DBID:     in.DBID,
-				}); err != nil {
-					return nil, fmt.Errorf("upload: tracker.AppendBlock: %w", err)
-				}
-			}
+			toUpload = append(toUpload, pendingUpload{bidx: bidx, id: newID, content: content})
+			plannedUploads = append(plannedUploads, state.BlockUpload{
+				ID:       strings.ToUpper(hex.EncodeToString(newID)),
+				BlockIdx: uint32(bidx),
+				DBID:     in.DBID,
+			})
 		}
 		return newID, nil
 	}
 
-	// Upload each dirty block (or dedupe). After each successful PUT we
-	// append to blocksUploaded and fsync the state file.
+	// Plan each dirty block (or dedupe) sequentially so BlockID allocation and
+	// content-addressed deduplication remain deterministic.
 	for bidx, content := range in.Dirty {
 		if int(bidx) < 0 {
 			return nil, fmt.Errorf("upload: negative block index %d", bidx)
@@ -243,7 +265,7 @@ func (u *Uploader) Commit(ctx context.Context, in *CommitInput) (*CommitOutput, 
 		for int(bidx) >= len(cur) {
 			cur = append(cur, nil)
 		}
-		newID, err := uploadOrDedupe(bidx, content)
+		newID, err := planUploadOrDedupe(bidx, content)
 		if err != nil {
 			return nil, err
 		}
@@ -258,13 +280,68 @@ func (u *Uploader) Commit(ctx context.Context, in *CommitInput) (*CommitOutput, 
 			continue
 		}
 		if zeroID == nil {
-			id, err := uploadOrDedupe(int64(i), make([]byte, src.BlockSize))
+			id, err := planUploadOrDedupe(int64(i), make([]byte, src.BlockSize))
 			if err != nil {
 				return nil, err
 			}
 			zeroID = id
 		}
 		cur[i] = zeroID
+	}
+
+	// Record intended uploads in a single atomic rewrite BEFORE issuing parallel
+	// PUTs so crash recovery reconciles any partially uploaded blocks on hard kill.
+	if in.Tracker != nil && len(plannedUploads) > 0 {
+		if err := appendBlocksFn(in.Tracker, ctx, plannedUploads); err != nil {
+			return nil, fmt.Errorf("upload: tracker.AppendBlocks: %w", err)
+		}
+	}
+
+	if len(toUpload) > 0 {
+		workers := u.concurrency()
+		if workers > len(toUpload) {
+			workers = len(toUpload)
+		}
+		if workers == 1 {
+			for _, item := range toUpload {
+				if err := putBlock(ctx, u.Backend, item.id, item.content); err != nil {
+					return nil, err
+				}
+			}
+		} else {
+			pctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			work := make(chan pendingUpload, len(toUpload))
+			for _, item := range toUpload {
+				work <- item
+			}
+			close(work)
+			var wg sync.WaitGroup
+			var errOnce sync.Once
+			var firstErr error
+			for w := 0; w < workers; w++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for item := range work {
+						if pctx.Err() != nil {
+							return
+						}
+						if err := putBlock(pctx, u.Backend, item.id, item.content); err != nil {
+							errOnce.Do(func() {
+								firstErr = err
+								cancel()
+							})
+							return
+						}
+					}
+				}()
+			}
+			wg.Wait()
+			if firstErr != nil {
+				return nil, firstErr
+			}
+		}
 	}
 
 	tdb.BlocksOrig = cur
@@ -429,6 +506,47 @@ func (u *Uploader) sleepBackoff(ctx context.Context, attempt int) error {
 // backend response.
 func FetchManifest(ctx context.Context, b backend.Backend) (*manifest.Manifest, backend.ETag, error) {
 	return fetchManifest(ctx, b)
+}
+
+// FetchManifestIfChanged conditionally fetches manifest.bcv using
+// GetIfNoneMatch. When the cloud ETag matches knownETag, returns
+// (nil, backend.ETag(knownETag), false, nil) without downloading or decoding.
+func FetchManifestIfChanged(ctx context.Context, b backend.Backend, knownETag string) (*manifest.Manifest, backend.ETag, bool, error) {
+	if knownETag == "" {
+		m, etag, err := fetchManifest(ctx, b)
+		if err != nil {
+			return nil, "", false, err
+		}
+		return m, etag, true, nil
+	}
+	obj, err := b.GetIfNoneMatch(ctx, manifest.ManifestFile, backend.ETag(knownETag))
+	if err != nil {
+		if errors.Is(err, backend.ErrNotModified) {
+			return nil, backend.ETag(knownETag), false, nil
+		}
+		if errors.Is(err, backend.ErrUnsupportedCapab) {
+			m, etag, fErr := fetchManifest(ctx, b)
+			if fErr != nil {
+				return nil, "", false, fErr
+			}
+			if string(etag) == knownETag {
+				return nil, etag, false, nil
+			}
+			return m, etag, true, nil
+		}
+		return nil, "", false, err
+	}
+	defer obj.Body.Close()
+	buf, err := io.ReadAll(obj.Body)
+	if err != nil {
+		return nil, "", false, err
+	}
+	m, err := manifest.Decode(buf)
+	if err != nil {
+		return nil, "", false, err
+	}
+	m.ETag = string(obj.ETag)
+	return m, obj.ETag, true, nil
 }
 
 // fetchManifest reads + decodes the manifest from b. Same shape as the

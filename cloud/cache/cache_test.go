@@ -167,3 +167,37 @@ func TestCache_BackendErrorPropagates(t *testing.T) {
 	_, err := c.Get(context.Background(), id, false)
 	require.ErrorIs(t, err, backend.ErrNotFound)
 }
+
+func TestCache_SoftLimitOverflowAndShrink(t *testing.T) {
+	b, ids := newFSBackendWithBlocks(t, 16, []byte("a"), []byte("b"), []byte("c"))
+	c := New(b, Config{MaxSlots: 1, SoftLimit: true})
+	require.Equal(t, 1, c.MaxSlots())
+
+	r1, err := c.Get(context.Background(), ids[0], true)
+	require.NoError(t, err)
+	require.True(t, c.Has(ids[0].String()))
+	require.Equal(t, 1, c.Len())
+
+	// All slots pinned, SoftLimit allows temporary growth above MaxSlots.
+	r2, err := c.Get(context.Background(), ids[1], true)
+	require.NoError(t, err)
+	require.Equal(t, 2, c.Len())
+	r3p, err := c.Get(context.Background(), ids[2], true)
+	require.NoError(t, err)
+	require.Equal(t, 3, c.Len())
+
+	// Releasing one pin shrinks to 2; the remaining 2 are pinned so shrinkLocked stops.
+	r1.Release()
+	require.Equal(t, 2, c.Len())
+	r2.Release()
+	require.Equal(t, 1, c.Len())
+	r3p.Release()
+	require.Equal(t, 1, c.Len())
+
+	// Inserting a third entry evicts the unpinned slot instead of growing.
+	r3, err := c.Get(context.Background(), ids[2], false)
+	require.NoError(t, err)
+	r3.Release()
+	require.Equal(t, 1, c.Len())
+	require.True(t, c.Has(ids[2].String()))
+}

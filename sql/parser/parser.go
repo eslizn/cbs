@@ -153,18 +153,26 @@ func (p *Parser) parseStmt() (ast.Stmt, error) {
 		return &ast.AnalyzeStmt{Name: name}, nil
 	case "REINDEX":
 		p.consume()
-		name := ""
-		if p.peek().Kind == lexer.TokIdent || p.peek().Kind == lexer.TokKeyword {
-			name = p.consume().Value
-			if p.match(lexer.TokDot) {
-				next := p.consume()
-				if next.Kind != lexer.TokIdent && next.Kind != lexer.TokKeyword {
-					return nil, p.wrap(next, "expected table or index name after '.'")
+		var schema, name string
+		expressions := false
+		if tok := p.peek(); tok.Kind == lexer.TokIdent || tok.Kind == lexer.TokKeyword {
+			isQuoted := tok.Pos >= 0 && tok.Pos < len(p.src) && (p.src[tok.Pos] == '"' || p.src[tok.Pos] == '`' || p.src[tok.Pos] == '[' || p.src[tok.Pos] == '\'')
+			first := p.consume()
+			if !isQuoted && strings.EqualFold(first.Value, "EXPRESSIONS") && p.peek().Kind != lexer.TokDot {
+				expressions = true
+			} else {
+				name = first.Value
+				if p.match(lexer.TokDot) {
+					next := p.consume()
+					if next.Kind != lexer.TokIdent && next.Kind != lexer.TokKeyword {
+						return nil, p.wrap(next, "expected table or index name after '.'")
+					}
+					schema = name
+					name = next.Value
 				}
-				name = next.Value
 			}
 		}
-		return &ast.ReindexStmt{Name: name}, nil
+		return &ast.ReindexStmt{Schema: schema, Name: name, Expressions: expressions}, nil
 	case "PRAGMA":
 		p.consume()
 		name := p.consume()

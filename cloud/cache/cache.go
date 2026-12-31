@@ -31,6 +31,9 @@ type Config struct {
 	// MaxSlots caps the number of distinct blocks held in memory. Default 256
 	// (~ 1 GiB at 4 MiB block).
 	MaxSlots int
+	// SoftLimit allows temporary growth beyond MaxSlots when all resident
+	// slots are pinned, shrinking back to MaxSlots as pins are released.
+	SoftLimit bool
 }
 
 // Cache holds CBS blocks in RAM keyed by BlockID hex string.
@@ -237,6 +240,24 @@ func (c *Cache) Get(ctx context.Context, id manifest.BlockID, pin bool) (*PageRe
 	return &PageRef{cache: c, entry: e, pinned: pin, Bytes: e.bytes}, nil
 }
 
+// MaxSlots returns the configured (or defaulted) slot limit.
+func (c *Cache) MaxSlots() int { return c.cfg.MaxSlots }
+
+// Len reports the number of cached block entries.
+func (c *Cache) Len() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.byKey)
+}
+
+// Has reports whether the block identified by hexKey is currently resident in cache.
+func (c *Cache) Has(hexKey string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	_, ok := c.byKey[hexKey]
+	return ok
+}
+
 // Stats reports current cache occupancy. For tests / observability.
 func (c *Cache) Stats() (slots, pinned int) {
 	c.mu.Lock()
@@ -288,11 +309,16 @@ func (c *Cache) fetch(ctx context.Context, id manifest.BlockID) ([]byte, error) 
 	return buf.Bytes(), nil
 }
 
-// insertLocked adds (id, data) to the cache, evicting the LRU non-pinned
-// entry if at capacity. Caller holds c.mu.
+// insertLocked adds (id, data) to the cache, evicting LRU non-pinned entries
+// while at or above capacity. When SoftLimit is enabled and every slot is
+// pinned, the entry is inserted temporarily above MaxSlots and shrunk back on
+// subsequent unpins/inserts. Caller holds c.mu.
 func (c *Cache) insertLocked(id manifest.BlockID, key string, data []byte) (*entry, error) {
-	if len(c.byKey) >= c.cfg.MaxSlots {
+	for len(c.byKey) >= c.cfg.MaxSlots {
 		if err := c.evictOneLocked(); err != nil {
+			if c.cfg.SoftLimit {
+				break
+			}
 			return nil, err
 		}
 	}
@@ -304,6 +330,15 @@ func (c *Cache) insertLocked(id manifest.BlockID, key string, data []byte) (*ent
 	e.lruElem = c.lru.PushFront(e)
 	c.byKey[key] = e
 	return e, nil
+}
+
+// shrinkLocked evicts unpinned LRU entries while above MaxSlots. Caller holds c.mu.
+func (c *Cache) shrinkLocked() {
+	for len(c.byKey) > c.cfg.MaxSlots {
+		if err := c.evictOneLocked(); err != nil {
+			return
+		}
+	}
 }
 
 // evictOneLocked removes the least-recently used entry whose pinCount is 0.
@@ -332,4 +367,7 @@ func (c *Cache) unpin(e *entry) {
 		return
 	}
 	e.pinCount--
+	if c.cfg.SoftLimit && len(c.byKey) > c.cfg.MaxSlots {
+		c.shrinkLocked()
+	}
 }

@@ -498,11 +498,16 @@ func jsonbBuildSubstructure(elems []jsonbPathElem, at int, value []byte) ([]byte
 
 // jsonbEditModes mirror JEDIT_*.
 const (
-	jsonbEditSet     = 0 // jsonb_set: insert or overwrite
-	jsonbEditReplace = 1 // jsonb_replace: overwrite only
-	jsonbEditInsert  = 2 // jsonb_insert: insert only
-	jsonbEditRemove  = 3 // jsonb_remove
+	jsonbEditSet         = 0 // jsonb_set: insert or overwrite
+	jsonbEditReplace     = 1 // jsonb_replace: overwrite only
+	jsonbEditInsert      = 2 // jsonb_insert: insert only
+	jsonbEditRemove      = 3 // jsonb_remove
+	jsonbEditArrayInsert = 4 // jsonb_array_insert: insert before array element
 )
+
+func notArrayElementErr(path string) error {
+	return fmt.Errorf("not an array element: '%s'", strings.ReplaceAll(path, "'", "''"))
+}
 
 // jsonbEdit applies one path/value edit (port of the edit paths of
 // jsonLookupStep + jsonInsertIntoBlob).
@@ -516,9 +521,12 @@ func jsonbEdit(blob []byte, path string, value []byte, mode int) ([]byte, error)
 		return nil, fmt.Errorf("bad JSON path: '%s'", path)
 	}
 	if len(elems) == 0 {
-		// "$": whole-document replace for set/replace; no-op otherwise.
+		// "$": whole-document replace for set/replace; error for array_insert; no-op otherwise.
 		if mode == jsonbEditSet || mode == jsonbEditReplace {
 			return append([]byte(nil), value...), nil
+		}
+		if mode == jsonbEditArrayInsert {
+			return nil, notArrayElementErr(path)
 		}
 		return blob, nil
 	}
@@ -532,6 +540,9 @@ func jsonbEdit(blob []byte, path string, value []byte, mode int) ([]byte, error)
 		}
 		if mode == jsonbEditRemove || mode == jsonbEditReplace {
 			return blob, nil
+		}
+		if mode == jsonbEditArrayInsert && elems[len(elems)-1].kind == jsonbPathKey {
+			return nil, notArrayElementErr(path)
 		}
 		// Append at the container end.
 		var ins []byte
@@ -572,6 +583,11 @@ func jsonbEdit(blob []byte, path string, value []byte, mode int) ([]byte, error)
 		return jsonbSplice(blob, r.idx, n+sz, value, r.stack), nil
 	case jsonbEditInsert:
 		return blob, nil // exists: no-op
+	case jsonbEditArrayInsert:
+		if r.labelIdx > 0 || elems[len(elems)-1].kind == jsonbPathKey {
+			return nil, notArrayElementErr(path)
+		}
+		return jsonbSplice(blob, r.idx, 0, value, r.stack), nil
 	case jsonbEditRemove:
 		start := r.idx
 		end := r.idx + nodeSpan(blob, r.idx)

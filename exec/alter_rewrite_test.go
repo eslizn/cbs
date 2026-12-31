@@ -67,3 +67,17 @@ func TestLexAlterSQL_LiteralExtents(t *testing.T) {
 		t.Fatalf("blob literal extent wrong: %+v", bTok)
 	}
 }
+
+func TestNotNullRewriteEdges(t *testing.T) {
+	if got, changed := stripColumnNotNullFromSQL("CREATE TABLE t(a INT)", "missing"); changed || got != "CREATE TABLE t(a INT)" {
+		t.Fatalf("missing col = (%q, %v)", got, changed)
+	}
+	src := "CREATE TABLE t(a INT DEFAULT (1+2) CONSTRAINT nn_a NOT NULL ON CONFLICT IGNORE, b INT)"
+	got, changed := stripColumnNotNullFromSQL(src, "a")
+	if !changed || got != "CREATE TABLE t(a INT DEFAULT (1+2), b INT)" {
+		t.Fatalf("strip named CONSTRAINT NOT NULL = (%q, %v)", got, changed)
+	}
+	if same := setColumnNotNullInSQL("CREATE TABLE t(a INT)", "missing", "ABORT"); same != "CREATE TABLE t(a INT)" {
+		t.Fatalf("setColumnNotNullInSQL missing = %q", same)
+	}
+}

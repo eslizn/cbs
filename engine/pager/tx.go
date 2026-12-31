@@ -131,8 +131,11 @@ type DirectWriter interface {
 	IsDirectWrite() bool
 }
 
-// Compile-time: DirectWriter satisfied.
-var _ DirectWriter = (*WriteablePager)(nil)
+// Compile-time: DirectWriter and CacheInvalidator satisfied.
+var (
+	_ DirectWriter     = (*WriteablePager)(nil)
+	_ CacheInvalidator = (*WriteablePager)(nil)
+)
 
 // SetSecureDelete toggles content zeroing for freed pages.
 func (p *WriteablePager) SetSecureDelete(on bool) {

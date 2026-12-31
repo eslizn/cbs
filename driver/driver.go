@@ -86,13 +86,17 @@ func (d *Driver) OpenConnector(name string) (connector driver.Connector, err err
 // Connector is a parsed DSN ready to mint Conns.
 type Connector struct {
 	dsn *DSN
+	mu  sync.Mutex
+	// sharedCache holds the block cache shared across all Conns opened from
+	// this Connector (keyed lazily once the container block size is known).
+	sharedCache sharedBlockCache
 }
 
 func (c *Connector) Driver() driver.Driver { return &Driver{} }
 
 func (c *Connector) Connect(ctx context.Context) (conn driver.Conn, err error) {
 	defer func() { err = resultError("connect", err) }()
-	return openConn(ctx, c.dsn)
+	return openConnWithConnector(ctx, c.dsn, c)
 }
 
 // DSN is a parsed connection string.
@@ -129,6 +133,15 @@ type DSN struct {
 	// CacheDir holds the local commit-state.json + WAL. Defaults to a
 	// derived path when empty.
 	CacheDir string
+
+	// CBS tuning parameters (optional; zero values keep defaults).
+	CacheSlots    int           // max cached block slots (default 64)
+	CacheSize     int64         // max cached bytes (overrides CacheSlots when > 0)
+	NRequest      int           // parallel block upload/transfer workers (default 10, max 32)
+	PollInterval  time.Duration // min interval between implicit manifest checks (default 0)
+	AutoUpload    bool          // upload local WAL to cloud on commit (default true)
+	autoUploadSet bool
+	HTTPTimeout   time.Duration // per-request HTTP client timeout (0 = backend default)
 
 	// DaemonDir enables the official read-only daemon path. It points at the
 	// daemon's shared cache directory containing portnumber.bcv and
@@ -271,6 +284,9 @@ func parseGCSDSN(s string) (*DSN, error) {
 	if err := parseDaemonOptions(d, q); err != nil {
 		return nil, err
 	}
+	if err := parseCBSOptions(d, q); err != nil {
+		return nil, err
+	}
 	d.KeyPrefix = strings.Trim(strings.TrimPrefix(u.Path, "/"), "/")
 	if d.GCSBucket == "" || d.DB == "" || (d.GCSAccessToken == "" && (d.DaemonDir == "" || d.DaemonAuth == "")) {
 		return nil, fmt.Errorf("%w: gcs DSN requires bucket, db and access_token", ErrInvalidDSN)
@@ -296,6 +312,9 @@ func parseAzureDSN(s string) (*DSN, error) {
 		return nil, err
 	}
 	if err := parseDaemonOptions(d, q); err != nil {
+		return nil, err
+	}
+	if err := parseCBSOptions(d, q); err != nil {
 		return nil, err
 	}
 	d.AzureContainer, d.KeyPrefix = splitPathFirstSegment(u.Path)
@@ -388,6 +407,9 @@ func parseCloudBaseDSN(s string) (*DSN, error) {
 		return nil, fmt.Errorf("%w: tcb DSN requires token or SecretID/SecretKey", ErrInvalidDSN)
 	}
 	d.CacheDir = q.Get("cache_dir")
+	if err := parseCBSOptions(d, q); err != nil {
+		return nil, err
+	}
 	return d, nil
 }
 
@@ -493,7 +515,76 @@ func parseNewDSN(d *DSN, u *url.URL, q url.Values) (*DSN, error) {
 	if err := parseDaemonOptions(d, q); err != nil {
 		return nil, err
 	}
+	if err := parseCBSOptions(d, q); err != nil {
+		return nil, err
+	}
 	return d, nil
+}
+
+func parseCBSOptions(d *DSN, q url.Values) error {
+	d.AutoUpload = true
+	if raw := strings.TrimSpace(q.Get("cache_slots")); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v <= 0 {
+			return fmt.Errorf("%w: invalid cache_slots %q", ErrInvalidDSN, raw)
+		}
+		d.CacheSlots = v
+	}
+	if raw := strings.TrimSpace(q.Get("cache_size")); raw != "" {
+		v, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || v <= 0 {
+			return fmt.Errorf("%w: invalid cache_size %q", ErrInvalidDSN, raw)
+		}
+		d.CacheSize = v
+	}
+	if raw := strings.TrimSpace(q.Get("nrequest")); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v <= 0 {
+			return fmt.Errorf("%w: invalid nrequest %q", ErrInvalidDSN, raw)
+		}
+		if v > 32 {
+			v = 32
+		}
+		d.NRequest = v
+	}
+	if raw := strings.TrimSpace(q.Get("poll_interval")); raw != "" {
+		dur, err := parseDurationOrUnit(raw, time.Millisecond)
+		if err != nil || dur < 0 {
+			return fmt.Errorf("%w: invalid poll_interval %q", ErrInvalidDSN, raw)
+		}
+		d.PollInterval = dur
+	}
+	if raw := strings.TrimSpace(q.Get("autoupload")); raw != "" {
+		switch strings.ToLower(raw) {
+		case "1", "true", "on", "yes":
+			d.AutoUpload = true
+			d.autoUploadSet = true
+		case "0", "false", "off", "no":
+			d.AutoUpload = false
+			d.autoUploadSet = true
+		default:
+			return fmt.Errorf("%w: invalid autoupload %q", ErrInvalidDSN, raw)
+		}
+	}
+	if raw := strings.TrimSpace(q.Get("http_timeout")); raw != "" {
+		dur, err := parseDurationOrUnit(raw, time.Second)
+		if err != nil || dur < 0 {
+			return fmt.Errorf("%w: invalid http_timeout %q", ErrInvalidDSN, raw)
+		}
+		d.HTTPTimeout = dur
+	}
+	return nil
+}
+
+func parseDurationOrUnit(raw string, unit time.Duration) (time.Duration, error) {
+	if d, err := time.ParseDuration(raw); err == nil {
+		return d, nil
+	}
+	n, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil {
+		return 0, err
+	}
+	return time.Duration(n) * unit, nil
 }
 
 func parseDaemonOptions(d *DSN, q url.Values) error {
@@ -547,6 +638,9 @@ func parseNewS3(d *DSN, u *url.URL, q url.Values) (*DSN, error) {
 	d.AWSSessionToken = q.Get("session_token")
 	d.CacheDir = q.Get("cache_dir")
 	if err := parseDaemonOptions(d, q); err != nil {
+		return nil, err
+	}
+	if err := parseCBSOptions(d, q); err != nil {
 		return nil, err
 	}
 	if d.DB == "" {
@@ -689,6 +783,7 @@ type Conn struct {
 	// CBS file so the next pager commit can upload them.
 	cbs             *cbsState
 	localFile       vfs.File
+	memFile         *membuf.File
 	openTx          *pager.Tx // explicit transaction; nil when not in a BEGIN block
 	stmtTx          *pager.Tx // current statement's write tx (set inside withTx)
 	savepoints      []string
@@ -716,9 +811,10 @@ type Conn struct {
 	defensive atomic.Bool
 	// activeMu guards activeWriters, tracking tables currently being written
 	// by DML statements on this connection so concurrent DDL is rejected.
-	activeMu        sync.Mutex
-	activeWriters   map[string]int
-	daemonReadLocks int
+	activeMu           sync.Mutex
+	activeWriters      map[string]int
+	daemonReadLocks    int
+	skipNextStmtReload bool
 }
 
 func (c *Conn) isDaemon() bool {
@@ -763,7 +859,11 @@ func (c *Conn) releaseDaemonReadLock() {
 func (c *Conn) maybeReloadIfStale(ctx context.Context) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.reloadIfStale(ctx)
+	if c.skipNextStmtReload {
+		c.skipNextStmtReload = false
+		return nil
+	}
+	return c.reloadIfStaleOpts(ctx, false)
 }
 
 // SetDefensive toggles SQLITE_DBCONFIG_DEFENSIVE mode on this connection.
@@ -875,6 +975,10 @@ var (
 )
 
 func openConn(ctx context.Context, d *DSN) (*Conn, error) {
+	return openConnWithConnector(ctx, d, nil)
+}
+
+func openConnWithConnector(ctx context.Context, d *DSN, connector *Connector) (*Conn, error) {
 	if !d.IsCBS {
 		if d.Memory {
 			return OpenMemory(ctx)
@@ -886,18 +990,18 @@ func openConn(ctx context.Context, d *DSN) (*Conn, error) {
 		return OpenLocalFile(ctx, d.Path, mode)
 	}
 	if d.CloudBaseBucketID != "" {
-		return openCBSCloudBase(ctx, d)
+		return openCBSCloudBaseWithConnector(ctx, d, connector)
 	}
 	if d.GCSBucket != "" {
-		return openCBSGCS(ctx, d)
+		return openCBSGCSWithConnector(ctx, d, connector)
 	}
 	if d.AzureContainer != "" {
-		return openCBSAzure(ctx, d)
+		return openCBSAzureWithConnector(ctx, d, connector)
 	}
 	if d.Bucket != "" {
-		return openCBSS3(ctx, d)
+		return openCBSS3WithConnector(ctx, d, connector)
 	}
-	return openCBSFs(ctx, d)
+	return openCBSFsWithConnector(ctx, d, connector)
 }
 
 // OpenLocalFile opens a local SQLite database file directly, without the
@@ -905,6 +1009,10 @@ func openConn(ctx context.Context, d *DSN) (*Conn, error) {
 // absolute filesystem path; mode should be "ro", "rw" (must exist), or "rwc"
 // (create if missing).
 func OpenLocalFile(ctx context.Context, path, mode string) (*Conn, error) {
+	return openLocalFileWithReserve(ctx, path, mode, 0)
+}
+
+func openLocalFileWithReserve(ctx context.Context, path, mode string, reserve uint8) (*Conn, error) {
 	var flags vfs.OpenFlags
 	switch mode {
 	case "ro":
@@ -931,7 +1039,7 @@ func OpenLocalFile(ctx context.Context, path, mode string) (*Conn, error) {
 	}
 	var hdr *format.DBHeader
 	if writable && (err != nil || n < format.HeaderSize) {
-		hdr, err = initEmptyDB(ctx, f)
+		hdr, err = initEmptyDBWithReserve(ctx, f, reserve)
 		if err != nil {
 			_ = f.Close()
 			return nil, err
@@ -1038,6 +1146,7 @@ const (
 	checkpointFull
 	checkpointRestart
 	checkpointTruncate
+	checkpointNoop
 )
 
 func parseCheckpointMode(raw string) walCheckpointMode {
@@ -1049,6 +1158,8 @@ func parseCheckpointMode(raw string) walCheckpointMode {
 		return checkpointRestart
 	case "TRUNCATE":
 		return checkpointTruncate
+	case "NOOP":
+		return checkpointNoop
 	default:
 		return checkpointPassive
 	}
@@ -1057,6 +1168,9 @@ func parseCheckpointMode(raw string) walCheckpointMode {
 func (c *Conn) checkpointLocalWAL(ctx context.Context, mode walCheckpointMode) (busy, logFrames, checkpointed int64, err error) {
 	if c.wal == nil {
 		return 0, -1, -1, nil
+	}
+	if mode == checkpointNoop {
+		return 0, int64(c.wal.MxFrame()), 0, nil
 	}
 	if c.cbs != nil {
 		if c.wal.MxFrame() > 0 {
@@ -1198,10 +1312,14 @@ func (c *Conn) maybeAutoCheckpointLocalWAL(ctx context.Context) {
 // on commit, bypassing WAL framing, checksums, and commit markers. Since
 // the database is ephemeral (process-scoped), crash recovery is irrelevant.
 func OpenMemory(ctx context.Context) (*Conn, error) {
+	return openMemoryWithReserve(ctx, 0)
+}
+
+func openMemoryWithReserve(ctx context.Context, reserve uint8) (*Conn, error) {
 	// Main database file in memory, pre-sized to one page.
 	mf := membuf.NewRW(format.DefaultPageSize)
 
-	hdr, err := initEmptyDB(ctx, mf)
+	hdr, err := initEmptyDBWithReserve(ctx, mf, reserve)
 	if err != nil {
 		_ = mf.Close()
 		return nil, err
@@ -1218,6 +1336,7 @@ func OpenMemory(ctx context.Context) (*Conn, error) {
 		hdr:     hdr,
 		pager:   wp,
 		wpager:  wp,
+		memFile: mf,
 		runtime: exec.NewRuntime(),
 		closer: func() {
 			_ = wp.Close(context.Background())
@@ -1238,12 +1357,16 @@ func OpenMemory(ctx context.Context) (*Conn, error) {
 // empty LeafTable root at page 1, suitable as sqlite_schema. Used when a
 // rw-mode connection opens a brand-new file.
 func initEmptyDB(ctx context.Context, f vfs.File) (*format.DBHeader, error) {
+	return initEmptyDBWithReserve(ctx, f, 0)
+}
+
+func initEmptyDBWithReserve(ctx context.Context, f vfs.File, reserve uint8) (*format.DBHeader, error) {
 	const pageSize = format.DefaultPageSize
 	hdr := &format.DBHeader{
 		PageSize:        pageSize,
 		WriteVersion:    format.FileFormatWAL,
 		ReadVersion:     format.FileFormatWAL,
-		ReservedPerPage: 0,
+		ReservedPerPage: reserve,
 		SchemaFormat:    4,
 		TextEncoding:    format.UTF8,
 	}
@@ -1257,8 +1380,8 @@ func initEmptyDB(ctx context.Context, f vfs.File) (*format.DBHeader, error) {
 		raw := page
 		// Mimic NewLeafPage with header offset 100.
 		raw[format.HeaderSize] = byte(format.LeafTable)
-		// CellContentStart = pageSize → encoded as 0x10 0x00 in BE u16.
-		ps := uint16(pageSize)
+		// CellContentStart = usable page size (pageSize - reserve).
+		ps := uint16(pageSize - int(reserve))
 		raw[format.HeaderSize+5] = byte(ps >> 8)
 		raw[format.HeaderSize+6] = byte(ps)
 	}
@@ -1718,7 +1841,7 @@ func (c *Conn) PrepareContext(ctx context.Context, query string) (stmt driver.St
 	}
 	c.inPrepare.Add(1)
 	defer c.inPrepare.Add(-1)
-	if err := c.reloadIfStale(ctx); err != nil {
+	if err := c.reloadIfStaleOpts(ctx, false); err != nil {
 		return nil, err
 	}
 	stmts, err := sqlparser.Parse(query)
@@ -1923,6 +2046,9 @@ func (c *Conn) BeginTx(ctx context.Context, opts driver.TxOptions) (txOut driver
 	if c.openTx != nil {
 		return nil, errors.New("cbs: transaction already open")
 	}
+	if c.cbs != nil && c.clientName != "" && bcvClientFromContext(ctx) == "" {
+		ctx = withBCVClient(ctx, c.clientName)
+	}
 	if opts.ReadOnly {
 		// Bind read-only transactions to a pager read snapshot when WAL is
 		// present.  Read-only connections have no WAL and retain the sentinel
@@ -1939,6 +2065,9 @@ func (c *Conn) BeginTx(ctx context.Context, opts driver.TxOptions) (txOut driver
 			}
 			c.openTx = &pager.Tx{}
 		}
+		if c.cbs != nil {
+			c.cbs.activeTx.Store(1)
+		}
 		c.runtime.PushTransaction("transaction")
 		return &Tx{conn: c}, nil
 	}
@@ -1953,6 +2082,9 @@ func (c *Conn) BeginTx(ctx context.Context, opts driver.TxOptions) (txOut driver
 		return nil, fmt.Errorf("cbs: BEGIN failed: %w", err)
 	}
 	c.openTx = tx
+	if c.cbs != nil {
+		c.cbs.activeTx.Store(1)
+	}
 	c.runtime.PushTransaction("transaction")
 	return &Tx{conn: c}, nil
 }
@@ -2010,7 +2142,13 @@ func (c *Conn) QueryContext(ctx context.Context, query string, args []driver.Nam
 	if err != nil {
 		return nil, err
 	}
+	c.mu.Lock()
+	c.skipNextStmtReload = true
+	c.mu.Unlock()
 	rows, err = st.(*Stmt).QueryContext(ctx, args)
+	c.mu.Lock()
+	c.skipNextStmtReload = false
+	c.mu.Unlock()
 	_ = st.Close()
 	return rows, err
 }
@@ -2056,6 +2194,9 @@ func (s *Stmt) QueryContext(ctx context.Context, args []driver.NamedValue) (rows
 	defer func() { err = resultError("step query", err) }()
 	if s.conn.isClosed() {
 		return nil, ErrConnClosed
+	}
+	if s.conn.cbs != nil && s.conn.clientName != "" && bcvClientFromContext(ctx) == "" {
+		ctx = withBCVClient(ctx, s.conn.clientName)
 	}
 	if err := s.conn.maybeReloadIfStale(ctx); err != nil {
 		return nil, err

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"iter"
 	"strings"
 	"testing"
 	"time"
@@ -43,7 +44,7 @@ func (b *conflictManifestCAS) PutIfMatch(ctx context.Context, key string, body i
 }
 
 func (b *conflictManifestCAS) Delete(ctx context.Context, key string) error {
-	if strings.HasSuffix(key, ".bcv") && key != manifest.ManifestFile && key != manifest.KVFile && key != "cleanup-lock.bcv" {
+	if strings.HasSuffix(key, ".bcv") && key != manifest.ManifestFile && key != manifest.KVFile && key != "cleanup.lock" {
 		b.deletes++
 	}
 	return b.Backend.Delete(ctx, key)
@@ -248,7 +249,7 @@ func TestCleanup_LockExclusion(t *testing.T) {
 	// Plant a non-expired lock.
 	now := time.Now()
 	body := []byte(`9999999999999` + "\nimpostor")
-	_, err := b.Put(context.Background(), "cleanup-lock.bcv",
+	_, err := b.Put(context.Background(), "cleanup.lock",
 		bytes.NewReader(body), backend.PutOptions{})
 	require.NoError(t, err)
 
@@ -269,7 +270,7 @@ func TestCleanup_StaleLockStolen(t *testing.T) {
 
 	// Plant an EXPIRED lock (Until = 1 second after epoch).
 	body := []byte(`1000` + "\ndead-process")
-	_, err := b.Put(context.Background(), "cleanup-lock.bcv",
+	_, err := b.Put(context.Background(), "cleanup.lock",
 		bytes.NewReader(body), backend.PutOptions{})
 	require.NoError(t, err)
 
@@ -351,7 +352,7 @@ func TestCleanup_LockReleasedAfterRun(t *testing.T) {
 	require.NoError(t, err)
 
 	// lock should be gone.
-	_, err = b.Get(context.Background(), "cleanup-lock.bcv")
+	_, err = b.Get(context.Background(), "cleanup.lock")
 	require.ErrorIs(t, err, backend.ErrNotFound)
 }
 
@@ -455,4 +456,105 @@ func (b notFoundDeleteBackend) Delete(ctx context.Context, key string) error {
 		return backend.ErrNotFound
 	}
 	return b.Backend.Delete(ctx, key)
+}
+
+type spyCleanupBackend struct {
+	backend.Backend
+	listCalls  int
+	batchCalls int
+	batchErr   error
+}
+
+func (s *spyCleanupBackend) List(ctx context.Context, prefix string) iter.Seq2[backend.ObjectInfo, error] {
+	s.listCalls++
+	return s.Backend.List(ctx, prefix)
+}
+
+func (s *spyCleanupBackend) Capabilities() backend.Capabilities {
+	c := s.Backend.Capabilities()
+	c.BatchDelete = true
+	return c
+}
+
+func (s *spyCleanupBackend) DeleteBatch(ctx context.Context, keys []string) error {
+	s.batchCalls++
+	if s.batchErr != nil {
+		return s.batchErr
+	}
+	for _, k := range keys {
+		if err := s.Backend.Delete(ctx, k); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func TestCleanup_SinglePassListFindOrphansAndBatchDelete(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Unix(1_700_000_000, 0)
+
+	// 1. Single-pass List across multiple batches (> BatchSize strays).
+	dir := t.TempDir()
+	base, err := fsbk.New(dir)
+	require.NoError(t, err)
+	for i := byte(1); i <= 70; i++ {
+		putBlock(t, base, idHex(i))
+	}
+	putManifest(t, base, &manifest.Manifest{
+		Version: manifest.Version, BlockSize: 4096, NameBytes: 24, MaxDbID: 1,
+		DBs: []manifest.DB{{DbID: 1, Version: 1, Name: "app"}},
+	})
+	spy := &spyCleanupBackend{Backend: base}
+	stats, err := cleanup.Run(ctx, spy, cleanup.Options{
+		BatchSize:   16,
+		BatchPause:  -1,
+		GracePeriod: 60 * time.Second,
+		Now:         func() time.Time { return t0 },
+	})
+	require.NoError(t, err)
+	require.Equal(t, 70, stats.StrayBlocksFound)
+	require.Equal(t, 1, spy.listCalls, "List must run at most once per cleanup.Run")
+
+	// 2. FindOrphans=false skips List completely and uses BatchDeleter in Phase 2.
+	noFind := false
+	stats2, err := cleanup.Run(ctx, spy, cleanup.Options{
+		BatchSize:   32,
+		BatchPause:  -1,
+		GracePeriod: 60 * time.Second,
+		FindOrphans: &noFind,
+		Now:         func() time.Time { return t0.Add(61 * time.Second) },
+	})
+	require.NoError(t, err)
+	require.Equal(t, 1, spy.listCalls, "FindOrphans=false must not call List")
+	require.Equal(t, 70, stats2.DelEntriesCleared)
+	require.Equal(t, 70, stats2.BlocksDeleted)
+	require.Equal(t, 3, spy.batchCalls)
+
+	// 3. BatchDeleter error falls back to per-key deletes safely.
+	dir2 := t.TempDir()
+	base2, err := fsbk.New(dir2)
+	require.NoError(t, err)
+	e1, e2 := idHex(0xA1), idHex(0xA2)
+	putBlock(t, base2, e1)
+	putBlock(t, base2, e2)
+	oldTs := uint64(t0.Add(-2 * time.Minute).UnixMilli())
+	putManifest(t, base2, &manifest.Manifest{
+		Version: manifest.Version, BlockSize: 4096, NameBytes: 24, MaxDbID: 1,
+		DBs: []manifest.DB{{DbID: 1, Version: 1, Name: "app"}},
+		DelBlocks: []manifest.GCEntry{
+			{BlockID: e1, Time: oldTs},
+			{BlockID: e2, Time: oldTs},
+		},
+	})
+	spyFallback := &spyCleanupBackend{Backend: base2, batchErr: backend.ErrUnsupportedCapab}
+	stats3, err := cleanup.Run(ctx, spyFallback, cleanup.Options{
+		BatchPause:  -1,
+		FindOrphans: &noFind,
+		Concurrency: 2,
+		GracePeriod: 60 * time.Second,
+		Now:         func() time.Time { return t0 },
+	})
+	require.NoError(t, err)
+	require.Equal(t, 1, spyFallback.batchCalls)
+	require.Equal(t, 2, stats3.BlocksDeleted)
 }

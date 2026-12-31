@@ -20,10 +20,13 @@ const (
 	// DBNameSize is the fixed-length UTF-8 display name (NUL-padded).
 	DBNameSize = 128
 
-	// Block ID size bounds.
-	MinNameBytes    = 12
-	MaxNameBytes    = 32
-	MinMD5NameBytes = 24
+	// Block ID size bounds. MinNameBytes allows reading/writing legacy 12-byte
+	// containers; StandardMinNameBytes matches official CloudSQLite for newly
+	// created containers.
+	MinNameBytes         = 12
+	StandardMinNameBytes = 16
+	MaxNameBytes         = 32
+	MinMD5NameBytes      = 24
 
 	// DefaultNameBytes is the per-project default. We choose 24
 	// rather than upstream's 16, to enable MD5-based content dedup and to

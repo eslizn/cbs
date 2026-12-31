@@ -23,28 +23,76 @@ type RTreeModule struct{}
 
 // rtree limits and rounding constants mirroring SQLite's rtree.c.
 const (
-	rtMaxDims  = 5
-	rtMaxCells = 51
+	rtMaxDims    = 5
+	rtMaxCells   = 51
+	rtMaxAuxCols = 100
 	// Rounding constants used by rtreeValueDown/rtreeValueUp for the
 	// directional float64->float32 conversion.
 	rtRoundTowards = 1.0 - 1.0/8388608.0
 	rtRoundAway    = 1.0 + 1.0/8388608.0
 )
 
+// extractRTreeColName strips an optional trailing type declaration from a
+// CREATE VIRTUAL TABLE rtree column argument (e.g. "label TEXT" -> "label")
+// and unquotes SQL identifiers.
+func extractRTreeColName(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	if q := s[0]; q == '"' || q == '\'' || q == '`' || q == '[' {
+		end := q
+		if q == '[' {
+			end = ']'
+		}
+		if idx := strings.IndexByte(s[1:], end); idx >= 0 {
+			return s[1 : 1+idx]
+		}
+		return strings.Trim(s, "'\"`[] ")
+	}
+	if idx := strings.IndexAny(s, " \t\r\n"); idx >= 0 {
+		s = s[:idx]
+	}
+	return strings.Trim(s, "'\"` ")
+}
+
 // Create validates the declared columns like SQLite's rtreeInit and
 // builds an empty (lazily loaded) RTreeTable. args[0] is the table name;
-// args[1:] are the declared columns (id, x1, x2, y1, y2, ...).
+// args[1:] are the declared columns (id, x1, x2, y1, y2, ..., +aux...).
 func (m *RTreeModule) Create(args []string) (Table, error) {
 	ncols := len(args) - 1
 	if ncols < 3 {
 		return nil, errs.New(errs.Generic, "Too few columns for an rtree table")
 	}
-	coords := ncols - 1
+	columns := make([]string, 0, ncols)
+	seenAux := false
+	nAux := 0
+	for i, a := range args[1:] {
+		raw := strings.TrimSpace(a)
+		isAux := strings.HasPrefix(raw, "+")
+		if isAux {
+			if i == 0 {
+				return nil, errs.New(errs.Generic, "Too few columns for an rtree table")
+			}
+			seenAux = true
+			nAux++
+			raw = strings.TrimSpace(raw[1:])
+			columns = append(columns, extractRTreeColName(raw))
+		} else {
+			if seenAux {
+				return nil, errs.New(errs.Generic, "Auxiliary rtree columns must be last")
+			}
+			columns = append(columns, strings.Trim(raw, "'\"` "))
+		}
+	}
+	coords := len(columns) - 1 - nAux
 	var errMsg string
 	switch {
 	case coords < 2:
 		errMsg = "Too few columns for an rtree table"
 	case coords > rtMaxDims*2:
+		errMsg = "Too many columns for an rtree table"
+	case nAux > rtMaxAuxCols:
 		errMsg = "Too many columns for an rtree table"
 	case coords%2 != 0:
 		errMsg = "Wrong number of columns for an rtree table"
@@ -52,15 +100,7 @@ func (m *RTreeModule) Create(args []string) (Table, error) {
 	if errMsg != "" {
 		return nil, errs.New(errs.Generic, errMsg)
 	}
-	columns := make([]string, 0, ncols)
-	for _, a := range args[1:] {
-		a = strings.Trim(a, "'\"` ")
-		if strings.HasPrefix(a, "+") {
-			return nil, errs.New(errs.Generic, "Auxiliary rtree columns must be last")
-		}
-		columns = append(columns, a)
-	}
-	t := newRTreeTable(args[0], columns, coords/2)
+	t := newRTreeTable(args[0], columns, coords/2, nAux)
 	t.nextNode = 1
 	return t, nil
 }
@@ -75,6 +115,7 @@ type RTreeTable struct {
 	name    string
 	columns []string
 	dims    int
+	nAux    int
 
 	nodeSize int
 	maxCells int
@@ -84,8 +125,9 @@ type RTreeTable struct {
 	loaded     bool
 	loadErr    error
 	nodes      map[int64]*rtNode
-	rowidLeaf  map[int64]int64 // rowid -> leaf node number
-	parent     map[int64]int64 // node -> parent node number
+	rowidLeaf  map[int64]int64          // rowid -> leaf node number
+	rowidAux   map[int64][]format.Value // rowid -> trailing +aux column values
+	parent     map[int64]int64          // node -> parent node number
 	nextNode   int64
 	treeHeight int
 	maxRowID   int64
@@ -106,13 +148,15 @@ type rtCell struct {
 	coord []float32
 }
 
-func newRTreeTable(name string, columns []string, dims int) *RTreeTable {
+func newRTreeTable(name string, columns []string, dims, nAux int) *RTreeTable {
 	t := &RTreeTable{
 		name:      name,
 		columns:   columns,
 		dims:      dims,
+		nAux:      nAux,
 		nodes:     make(map[int64]*rtNode),
 		rowidLeaf: make(map[int64]int64),
+		rowidAux:  make(map[int64][]format.Value),
 		parent:    make(map[int64]int64),
 		nextNode:  1,
 	}
@@ -134,14 +178,19 @@ func (t *RTreeTable) setNodeSize(pageSize int) {
 }
 
 // Schema mirrors SQLite's declared schema: the id column has INTEGER
-// affinity (declared "INT"), the coordinates REAL.
+// affinity (declared "INT"), the coordinates REAL, and +aux columns no
+// affinity ("").
 func (t *RTreeTable) Schema() *Schema {
 	aff := make([]string, len(t.columns))
+	coordEnd := 1 + t.dims*2
 	for i := range aff {
-		aff[i] = "REAL"
-	}
-	if len(aff) > 0 {
-		aff[0] = "INTEGER"
+		if i == 0 {
+			aff[i] = "INTEGER"
+		} else if i < coordEnd {
+			aff[i] = "REAL"
+		} else {
+			aff[i] = ""
+		}
 	}
 	return &Schema{Names: t.columns, Affinity: aff}
 }
@@ -161,8 +210,14 @@ func (t *RTreeTable) ShadowTables() []string {
 // so sqlite_schema contents match the reference.
 func (t *RTreeTable) ShadowDDL() []string {
 	q := func(n string) string { return `"` + strings.ReplaceAll(n, `"`, `""`) + `"` }
+	var rowidCols strings.Builder
+	rowidCols.WriteString("(rowid INTEGER PRIMARY KEY,nodeno")
+	for i := 0; i < t.nAux; i++ {
+		fmt.Fprintf(&rowidCols, ",a%d", i)
+	}
+	rowidCols.WriteByte(')')
 	return []string{
-		"CREATE TABLE " + q(t.name+"_rowid") + "(rowid INTEGER PRIMARY KEY,nodeno)",
+		"CREATE TABLE " + q(t.name+"_rowid") + rowidCols.String(),
 		"CREATE TABLE " + q(t.name+"_node") + "(nodeno INTEGER PRIMARY KEY,data)",
 		"CREATE TABLE " + q(t.name+"_parent") + "(nodeno INTEGER PRIMARY KEY,parentnode)",
 	}
@@ -423,6 +478,7 @@ func (t *RTreeTable) loadLocked(ctx context.Context) error {
 	pgr := t.store.ReadHandle()
 	t.nodes = make(map[int64]*rtNode)
 	t.rowidLeaf = make(map[int64]int64)
+	t.rowidAux = make(map[int64][]format.Value)
 	t.parent = make(map[int64]int64)
 	t.nextNode = 1
 	t.treeHeight = 0
@@ -476,6 +532,13 @@ func (t *RTreeTable) loadLocked(ctx context.Context) error {
 		}
 		leaf.height = 0
 		t.rowidLeaf[rowID] = nodeno
+		if t.nAux > 0 {
+			var tail []format.Value
+			if len(rec.Values) > 2 {
+				tail = rec.Values[2:]
+			}
+			t.rowidAux[rowID] = cloneAuxValues(tail, t.nAux)
+		}
 		if rowID > t.maxRowID {
 			t.maxRowID = rowID
 		}
@@ -575,6 +638,7 @@ func readShadow(ctx context.Context, pgr pager.Pager, root int64, fn func(rowID 
 type rtDirty struct {
 	nodes      map[int64]*rtNode
 	rowid      map[int64]int64
+	rowidAux   map[int64][]format.Value
 	parent     map[int64]int64
 	delNodes   []int64
 	delRowids  []int64
@@ -583,10 +647,41 @@ type rtDirty struct {
 
 func newRTDirty() *rtDirty {
 	return &rtDirty{
-		nodes:  make(map[int64]*rtNode),
-		rowid:  make(map[int64]int64),
-		parent: make(map[int64]int64),
+		nodes:    make(map[int64]*rtNode),
+		rowid:    make(map[int64]int64),
+		rowidAux: make(map[int64][]format.Value),
+		parent:   make(map[int64]int64),
 	}
+}
+
+func cloneAuxValues(vals []format.Value, n int) []format.Value {
+	if n <= 0 {
+		return nil
+	}
+	out := make([]format.Value, n)
+	for i := 0; i < n; i++ {
+		if i < len(vals) {
+			v := vals[i]
+			if len(v.Bytes) > 0 {
+				v.Bytes = append([]byte(nil), v.Bytes...)
+			}
+			out[i] = v
+		} else {
+			out[i] = format.Value{Kind: format.ValueNull}
+		}
+	}
+	return out
+}
+
+func (t *RTreeTable) extractAux(row []format.Value) []format.Value {
+	if t.nAux <= 0 {
+		return nil
+	}
+	start := 1 + t.dims*2
+	if start >= len(row) {
+		return cloneAuxValues(nil, t.nAux)
+	}
+	return cloneAuxValues(row[start:], t.nAux)
 }
 
 // Insert adds a row. The id column may be NULL, in which case
@@ -608,6 +703,7 @@ func (t *RTreeTable) InsertReturningRowID(ctx context.Context, row []format.Valu
 	if err != nil {
 		return 0, err
 	}
+	aux := t.extractAux(row)
 	mutated := false
 	defer func() {
 		if retErr != nil && mutated {
@@ -633,6 +729,10 @@ func (t *RTreeTable) InsertReturningRowID(ctx context.Context, row []format.Valu
 	mutated = true
 	if err := t.insertCellLocked(ctx, rtCell{key: id, coord: coords}, d); err != nil {
 		return 0, err
+	}
+	if t.nAux > 0 {
+		t.rowidAux[id] = aux
+		d.rowidAux[id] = aux
 	}
 	if err := t.flushLocked(ctx, d); err != nil {
 		return 0, err
@@ -1041,7 +1141,9 @@ func (t *RTreeTable) deleteRowidLocked(ctx context.Context, rowid int64, d *rtDi
 	leaf.cells = append(leaf.cells[:idx], leaf.cells[idx+1:]...)
 	d.nodes[leafNo] = leaf
 	delete(t.rowidLeaf, rowid)
+	delete(t.rowidAux, rowid)
 	delete(d.rowid, rowid)
+	delete(d.rowidAux, rowid)
 	d.delRowids = append(d.delRowids, rowid)
 	if rowid == t.maxRowID {
 		t.maxRowID = 0
@@ -1155,6 +1257,7 @@ func (t *RTreeTable) Update(ctx context.Context, oldRowID int64, row []format.Va
 	if err != nil {
 		return err
 	}
+	aux := t.extractAux(row)
 	mutated := false
 	defer func() {
 		if retErr != nil && mutated {
@@ -1183,6 +1286,10 @@ func (t *RTreeTable) Update(ctx context.Context, oldRowID int64, row []format.Va
 	}
 	if err := t.insertCellLocked(ctx, rtCell{key: id, coord: coords}, d); err != nil {
 		return err
+	}
+	if t.nAux > 0 {
+		t.rowidAux[id] = aux
+		d.rowidAux[id] = aux
 	}
 	if err := t.flushLocked(ctx, d); err != nil {
 		return err
@@ -1239,10 +1346,19 @@ func (t *RTreeTable) flushLocked(ctx context.Context, d *rtDirty) error {
 			}
 		}
 		for rowID, nodeno := range d.rowid {
-			payload := format.EncodeRecord([]format.Value{
-				{Kind: format.ValueInt, Int: rowID},
-				{Kind: format.ValueInt, Int: nodeno},
-			})
+			vals := make([]format.Value, 0, 2+t.nAux)
+			vals = append(vals,
+				format.Value{Kind: format.ValueInt, Int: rowID},
+				format.Value{Kind: format.ValueInt, Int: nodeno},
+			)
+			if t.nAux > 0 {
+				aux, ok := d.rowidAux[rowID]
+				if !ok {
+					aux = t.rowidAux[rowID]
+				}
+				vals = append(vals, cloneAuxValues(aux, t.nAux)...)
+			}
+			payload := format.EncodeRecord(vals)
 			if err := write(rowidRoot, rowID, payload); err != nil {
 				return fmt.Errorf("vtab: rtree %q: write %s_rowid(%d): %w", t.name, t.name, rowID, err)
 			}
@@ -1362,7 +1478,11 @@ func (t *RTreeTable) OpenWithConstraints(ctx context.Context, info *IndexInfo) (
 			if node.height == 0 {
 				for _, c := range node.cells {
 					if rtRowMatches(c.key, c.coord, cons, t) {
-						rows = append(rows, rtRow{id: c.key, coord: c.coord})
+						row := rtRow{id: c.key, coord: c.coord}
+						if t.nAux > 0 {
+							row.aux = cloneAuxValues(t.rowidAux[c.key], t.nAux)
+						}
+						rows = append(rows, row)
 					}
 				}
 			} else {
@@ -1381,6 +1501,7 @@ func (t *RTreeTable) OpenWithConstraints(ctx context.Context, info *IndexInfo) (
 type rtRow struct {
 	id    int64
 	coord []float32
+	aux   []format.Value
 }
 
 // rtCursor iterates a snapshot of matching rows; safe against concurrent
@@ -1397,11 +1518,12 @@ func (c *rtCursor) Next(ctx context.Context) (*Row, error) {
 	}
 	r := c.rows[c.pos]
 	c.pos++
-	vals := make([]format.Value, 0, 1+len(r.coord))
+	vals := make([]format.Value, 0, 1+len(r.coord)+len(r.aux))
 	vals = append(vals, format.Value{Kind: format.ValueInt, Int: r.id})
 	for _, f := range r.coord {
 		vals = append(vals, format.Value{Kind: format.ValueFloat, Float: float64(f)})
 	}
+	vals = append(vals, r.aux...)
 	return &Row{RowID: r.id, Values: vals}, nil
 }
 

@@ -96,8 +96,12 @@ func TestTracker_OperationsBeforeBeginRejected(t *testing.T) {
 	tr, _ := NewTracker(dir, "kv.db")
 	defer tr.Close()
 	require.Error(t, tr.AppendBlock(context.Background(), BlockUpload{}))
+	require.Error(t, tr.AppendBlocks(context.Background(), []BlockUpload{{ID: "AA"}}))
 	require.Error(t, tr.MarkManifestPutStarted(context.Background()))
 	require.Error(t, tr.MarkManifestPutDone(context.Background(), "x"))
+	gen := TargetGen{IMaxDbID: 1, DBVersion: []DBVersionEntry{{DBID: 1, Version: 1}}}
+	require.NoError(t, tr.Begin(context.Background(), "tx", "E0", gen, 0))
+	require.NoError(t, tr.AppendBlocks(context.Background(), nil))
 }
 
 func TestTracker_PersistAtomicity(t *testing.T) {

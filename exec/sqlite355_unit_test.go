@@ -849,3 +849,109 @@ func TestSQLite355_RemainingExecCoverageBranches(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestSQLite355_AlterNotNullEdges(t *testing.T) {
+	ctx := context.Background()
+	wp, _ := newExecTestDB(t, false)
+	cat := analyzer.NewCatalog()
+	wcat := WrapCatalog(cat)
+
+	run := func(fn func(tx *pager.Tx) error) error {
+		tx, err := wp.Begin(ctx, pager.TxWrite)
+		if err != nil {
+			return err
+		}
+		if err := fn(tx); err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+		return tx.Commit(ctx)
+	}
+
+	// Create rowid table (with valid generated col and bad generated col) + WITHOUT ROWID table.
+	for _, ddl := range []string{
+		"CREATE TABLE wt(k INT PRIMARY KEY, v INT) WITHOUT ROWID",
+		"CREATE TABLE gt(id INT PRIMARY KEY, a INT, g INT GENERATED ALWAYS AS (a + 1) VIRTUAL)",
+	} {
+		st, err := sqlparser.Parse(ddl)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := run(func(tx *pager.Tx) error {
+			_, err := (&CreateTableExec{Tx: tx, Catalog: wcat, SchemaRoot: 1, PageSize: 4096, Stmt: st[0].(*ast.CreateTableStmt)}).Run(ctx)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Seed rows.
+	if err := run(func(tx *pager.Tx) error {
+		if _, err := (&InsertExec{Tx: tx, Table: cat.Lookup("wt"), PageSize: 4096, Cols: []int{0, 1}, Rows: [][]Eval{{constIntEval(1), constIntEval(2)}}}).Run(ctx); err != nil {
+			return err
+		}
+		_, err := (&InsertExec{Tx: tx, Table: cat.Lookup("gt"), PageSize: 4096, Cols: []int{0, 1}, Rows: [][]Eval{{constIntEval(1), constIntEval(10)}}}).Run(ctx)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	alter := func(sql string, schemaRoot pager.PageNo) error {
+		st, err := sqlparser.Parse(sql)
+		if err != nil {
+			return err
+		}
+		return run(func(tx *pager.Tx) error {
+			_, err := (&AlterTableExec{Tx: tx, Catalog: wcat, SchemaRoot: schemaRoot, PageSize: 4096, Stmt: st[0].(*ast.AlterTableStmt)}).Run(ctx)
+			return err
+		})
+	}
+
+	// Missing column errors.
+	if err := alter("ALTER TABLE wt ALTER missing SET NOT NULL", 1); err == nil {
+		t.Fatal("expected missing col error on SET NOT NULL")
+	}
+	if err := alter("ALTER TABLE wt ALTER missing DROP NOT NULL", 1); err == nil {
+		t.Fatal("expected missing col error on DROP NOT NULL")
+	}
+	// WITHOUT ROWID SET NOT NULL success.
+	if err := alter("ALTER TABLE wt ALTER v SET NOT NULL", 1); err != nil {
+		t.Fatalf("WITHOUT ROWID SET NOT NULL: %v", err)
+	}
+	// Generated column valid eval and compile error and runtime eval error.
+	if err := alter("ALTER TABLE gt ALTER g SET NOT NULL", 1); err != nil {
+		t.Fatalf("generated col SET NOT NULL: %v", err)
+	}
+	gt := cat.Lookup("gt")
+	origGen := gt.Columns[2].Generated
+	gt.Columns[2].Generated = &ast.FuncCall{Name: "json", Args: []ast.Expr{&ast.Literal{Kind: ast.LitString, Str: "{"}}}
+	if err := run(func(tx *pager.Tx) error {
+		ae := &AlterTableExec{Tx: tx, Catalog: wcat, SchemaRoot: 1, PageSize: 4096, Stmt: &ast.AlterTableStmt{AlterCol: "g"}}
+		_, err := ae.alterSetNotNull(ctx, gt, nil, 0, true)
+		return err
+	}); err == nil {
+		t.Fatal("expected eval error for malformed json generated func")
+	}
+	gt.Columns[2].Generated = &ast.SubqueryExpr{}
+	if err := alter("ALTER TABLE gt ALTER g SET NOT NULL", 1); err == nil {
+		t.Fatal("expected compile error for unsupported generated expr")
+	}
+	gt.Columns[2].Generated = origGen
+
+	// replaceSchemaRow failure via direct calls with invalid SchemaRoot=9999.
+	wt := cat.Lookup("wt")
+	oldRow := []format.Value{{}, {}, {}, {}, {Kind: format.ValueText, Bytes: []byte("CREATE TABLE wt(k INT PRIMARY KEY, v INT NOT NULL) WITHOUT ROWID")}}
+	if err := run(func(tx *pager.Tx) error {
+		ae := &AlterTableExec{Tx: tx, Catalog: wcat, SchemaRoot: 9999, PageSize: 4096, Stmt: &ast.AlterTableStmt{AlterCol: "v"}}
+		_, err := ae.alterSetNotNull(ctx, wt, oldRow, 1, false)
+		return err
+	}); err == nil {
+		t.Fatal("expected replaceSchemaRow error on SET NOT NULL")
+	}
+	if err := run(func(tx *pager.Tx) error {
+		ae := &AlterTableExec{Tx: tx, Catalog: wcat, SchemaRoot: 9999, PageSize: 4096, Stmt: &ast.AlterTableStmt{AlterCol: "v"}}
+		_, err := ae.alterDropNotNull(ctx, wt, oldRow, 1, false)
+		return err
+	}); err == nil {
+		t.Fatal("expected replaceSchemaRow error on DROP NOT NULL")
+	}
+}
